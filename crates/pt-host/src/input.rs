@@ -93,12 +93,17 @@ pub fn keycode_named(conn: &RustConnection, name: &str) -> Result<u8> {
 /// The keycode of the key that carries `keysym`, going by physical position first and by symbol
 /// second.
 pub fn game_keycode(conn: &RustConnection, keysym: u32) -> Result<u8> {
-    if let Some(name) = key_name_of(keysym)
-        && let Ok(keycode) = keycode_named(conn, name)
-    {
-        return Ok(keycode);
+    let physical = key_name_of(keysym).and_then(|name| keycode_named(conn, name).ok());
+    // `keycode_of` is a round trip, so it stays a closure and only runs when the name gave nothing.
+    choose_keycode(physical, || keycode_of(conn, keysym))
+}
+
+/// Picks the physical keycode when the keymap has the key, and asks for the symbol otherwise.
+fn choose_keycode(physical: Option<u8>, symbol: impl FnOnce() -> Result<u8>) -> Result<u8> {
+    match physical {
+        Some(keycode) => Ok(keycode),
+        None => symbol(),
     }
-    keycode_of(conn, keysym)
 }
 
 /// Translates a keysym into a keycode of the current keymap.
@@ -138,4 +143,39 @@ fn fake_key(conn: &RustConnection, root: Window, kind: u8, keycode: u8) -> Resul
         .check()?;
     conn.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keys_the_app_presses_have_physical_names() {
+        // Row B third key and row C third key: the same position on every layout.
+        assert_eq!(key_name_of(KEYSYM_C), Some(KEY_C));
+        assert_eq!(key_name_of(0x0064), Some(KEY_D));
+        // Control is looked up by symbol: every layout carries it, and it is not a letter.
+        assert_eq!(key_name_of(KEYSYM_CONTROL_L), None);
+    }
+
+    #[test]
+    fn the_physical_key_wins_over_the_symbol() {
+        assert_eq!(choose_keycode(Some(54), || Ok(99)).unwrap(), 54);
+    }
+
+    #[test]
+    fn a_layout_without_the_symbol_still_finds_the_key() {
+        // The regression: a pure Russian layout has no `d` keysym anywhere, so the symbol lookup
+        // fails and the injection used to give up instead of pressing the key that is right there.
+        assert_eq!(
+            choose_keycode(Some(40), || Err(Error::Keycode(0x0064))).unwrap(),
+            40
+        );
+    }
+
+    #[test]
+    fn an_unnamed_key_falls_back_to_its_symbol() {
+        assert_eq!(choose_keycode(None, || Ok(27)).unwrap(), 27);
+        assert!(choose_keycode(None, || Err(Error::Keycode(0x0063))).is_err());
+    }
 }
