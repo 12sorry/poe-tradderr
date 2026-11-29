@@ -1,0 +1,417 @@
+//! Minimal client for the official trade site.
+//!
+//! Only the two calls a price check needs are implemented: search (`POST /api/trade/search/…`) and
+//! fetch the first page of listings (`GET /api/trade/fetch/…`). Both are public: no login, no
+//! cookies. Rate limiting is handled by the site with a `429`; the message is passed through to the
+//! panel instead of retrying behind the player's back.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::query::SearchRequest;
+
+/// The international trade site. Every realm shares it; the localized domains (ru, tw, kr) serve the
+/// same listings with translated item names.
+pub const BASE: &str = "https://www.pathofexile.com";
+
+/// The trade site asks for a contact address in the user agent, so a misbehaving client can be
+/// blocked without blocking everyone behind the same IP.
+pub const USER_AGENT: &str = concat!(
+    "poe-tradderr/",
+    env!("CARGO_PKG_VERSION"),
+    " (Linux overlay; +https://github.com/12sorry/poe-tradderr)"
+);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("network error: {0}")]
+    Network(#[from] ureq::Error),
+    #[error("the trade site answered {code}: {message}")]
+    Api { code: u16, message: String },
+    #[error("cannot read the trade site response: {0}")]
+    Decode(#[from] serde_json::Error),
+    #[error("no trade league is available")]
+    NoLeague,
+}
+
+/// Cloning shares the connection pool, so a price check can hand its own client to a worker thread.
+#[derive(Clone)]
+pub struct Client {
+    agent: ureq::Agent,
+    base: String,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        Self::with_base(BASE)
+    }
+
+    /// A client against another host, which is what tests use.
+    pub fn with_base(base: impl Into<String>) -> Self {
+        let config = ureq::Agent::config_builder()
+            .user_agent(USER_AGENT)
+            .timeout_global(Some(Duration::from_secs(20)))
+            // Error bodies carry the reason in JSON (`{"error":{"code":…}}`), so they are read here.
+            .http_status_as_error(false)
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(config),
+            base: base.into(),
+        }
+    }
+
+    /// Picks the league to search: the current challenge league, or Standard between leagues.
+    pub fn default_league(&self) -> Result<String, Error> {
+        let leagues = self.leagues()?;
+        let candidates: Vec<&League> = leagues
+            .iter()
+            .filter(|league| {
+                // Hardcore, SSF and Ruthless are separate economies; the site's default pick is the
+                // softcore challenge league.
+                league.id != "Hardcore"
+                    && !league.id.contains("Ruthless")
+                    && !league.rules.iter().any(|rule| {
+                        rule.id == "NoParties" || (rule.id == "HardMode" && !league.event)
+                    })
+            })
+            .collect();
+
+        candidates
+            .iter()
+            .find(|league| league.id != "Standard")
+            .or_else(|| candidates.first())
+            .map(|league| league.id.clone())
+            .ok_or(Error::NoLeague)
+    }
+
+    fn leagues(&self) -> Result<Vec<League>, Error> {
+        let url = format!("{}/api/leagues?type=main&realm=pc", self.base);
+        let response = self.agent.get(&url).call()?;
+        read_json(response)
+    }
+
+    /// Runs a search and returns the first page of listing ids.
+    pub fn search(&self, league: &str, request: &SearchRequest) -> Result<SearchResult, Error> {
+        let url = format!("{}/api/trade/search/{}", self.base, encode_segment(league));
+        let body = serde_json::to_vec(request)?;
+        let response = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(&body)?;
+        read_json(response)
+    }
+
+    /// Fetches up to ten listings at once, which is what the site allows per request.
+    pub fn fetch(&self, query_id: &str, ids: &[String]) -> Result<Vec<Pricing>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let joined = ids
+            .iter()
+            .map(|id| encode_segment(id))
+            .collect::<Vec<_>>()
+            .join(",");
+        let url = format!(
+            "{}/api/trade/fetch/{}?query={}",
+            self.base,
+            joined,
+            encode_segment(query_id)
+        );
+        let response = self.agent.get(&url).call()?;
+        let fetched: FetchResponse = read_json(response)?;
+        Ok(fetched
+            .result
+            .into_iter()
+            .flatten()
+            .map(Pricing::from_listing)
+            .collect())
+    }
+
+    /// Convenience for the MVP: fetch the first page of a search.
+    pub fn price_check(
+        &self,
+        league: &str,
+        request: &SearchRequest,
+    ) -> Result<SearchOutcome, Error> {
+        let found = self.search(league, request)?;
+        let ids: Vec<String> = found.result.iter().take(10).cloned().collect();
+        let listings = self.fetch(&found.id, &ids)?;
+        Ok(SearchOutcome {
+            url: self.search_url(league, &found.id),
+            league: league.to_owned(),
+            query_id: found.id,
+            total: found.total,
+            listings,
+        })
+    }
+
+    pub fn search_url(&self, league: &str, query_id: &str) -> String {
+        format!(
+            "{}/trade/search/{}/{}",
+            self.base,
+            encode_segment(league),
+            encode_segment(query_id)
+        )
+    }
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn read_json<T: DeserializeOwned>(
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<T, Error> {
+    let status = response.status().as_u16();
+    let text = response.body_mut().read_to_string()?;
+    if !(200..300).contains(&status) {
+        return Err(Error::Api {
+            code: status,
+            message: api_message(&text),
+        });
+    }
+    serde_json::from_str(&text).map_err(Error::Decode)
+}
+
+/// Pulls `error.message` out of a trade site error body, falling back to the raw text.
+fn api_message(body: &str) -> String {
+    #[derive(Deserialize)]
+    struct Wrapper {
+        error: Inner,
+    }
+    #[derive(Deserialize)]
+    struct Inner {
+        message: String,
+    }
+
+    match serde_json::from_str::<Wrapper>(body) {
+        Ok(wrapper) => wrapper.error.message,
+        Err(_) => {
+            let body = body.trim();
+            if body.is_empty() {
+                String::from("empty response")
+            } else {
+                body.chars().take(300).collect()
+            }
+        }
+    }
+}
+
+/// Percent-encodes a URL path segment. League names contain spaces (`HC SSF Covens`) and query ids
+/// are base64, so everything outside the unreserved set is escaped.
+fn encode_segment(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct League {
+    pub id: String,
+    #[serde(default)]
+    pub event: bool,
+    #[serde(default)]
+    pub rules: Vec<LeagueRule>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LeagueRule {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchResult {
+    pub id: String,
+    #[serde(default)]
+    pub complexity: Option<u32>,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub result: Vec<String>,
+}
+
+/// One price check: the search, its first page and the URL a browser should open.
+#[derive(Debug, Clone)]
+pub struct SearchOutcome {
+    pub league: String,
+    pub query_id: String,
+    pub total: u32,
+    pub listings: Vec<Pricing>,
+    pub url: String,
+}
+
+/// A listing, reduced to what the panel shows.
+#[derive(Debug, Clone)]
+pub struct Pricing {
+    pub amount: Option<f64>,
+    pub currency: Option<String>,
+    pub account: String,
+    pub character: Option<String>,
+    pub status: AccountStatus,
+    pub item_level: Option<u32>,
+    pub stack_size: Option<u32>,
+    pub corrupted: bool,
+    pub indexed: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountStatus {
+    Online,
+    Afk,
+    Offline,
+}
+
+impl AccountStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Afk => "afk",
+            Self::Offline => "offline",
+        }
+    }
+}
+
+impl Pricing {
+    pub fn price(&self) -> Option<String> {
+        let amount = self.amount?;
+        let currency = self.currency.as_deref()?;
+        Some(if amount.fract() == 0.0 {
+            format!("{amount:.0} {currency}")
+        } else {
+            format!("{amount:.2} {currency}")
+        })
+    }
+
+    fn from_listing(listing: Listing) -> Self {
+        let status = if listing.listing.fee.is_some() {
+            // Instantly buyable listings are always online.
+            AccountStatus::Online
+        } else {
+            match listing.listing.account.online.as_ref() {
+                Some(online) if online.status.as_deref() == Some("afk") => AccountStatus::Afk,
+                Some(_) => AccountStatus::Online,
+                None => AccountStatus::Offline,
+            }
+        };
+
+        Self {
+            amount: listing.listing.price.as_ref().map(|price| price.amount),
+            currency: listing
+                .listing
+                .price
+                .as_ref()
+                .map(|price| price.currency.clone()),
+            account: listing.listing.account.name,
+            character: listing.listing.account.last_character_name,
+            status,
+            // Gems and currency answer `ilvl: 0`, which says nothing; the panel leaves it out.
+            item_level: listing.item.ilvl.filter(|level| *level > 0),
+            stack_size: listing.item.stack_size,
+            corrupted: listing.item.corrupted,
+            indexed: listing.listing.indexed,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FetchResponse {
+    #[serde(default)]
+    result: Vec<Option<Listing>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Listing {
+    listing: ListingInfo,
+    item: ListedItem,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListingInfo {
+    #[serde(default)]
+    indexed: String,
+    #[serde(default)]
+    price: Option<Price>,
+    #[serde(default)]
+    fee: Option<f64>,
+    account: Account,
+}
+
+#[derive(Debug, Deserialize)]
+struct Price {
+    amount: f64,
+    currency: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Account {
+    name: String,
+    #[serde(rename = "lastCharacterName", default)]
+    last_character_name: Option<String>,
+    #[serde(default)]
+    online: Option<Online>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Online {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedItem {
+    #[serde(default)]
+    ilvl: Option<u32>,
+    #[serde(rename = "stackSize", default)]
+    stack_size: Option<u32>,
+    #[serde(default)]
+    corrupted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn league_names_are_path_encoded() {
+        assert_eq!(encode_segment("HC SSF Covens"), "HC%20SSF%20Covens");
+        assert_eq!(encode_segment("Covens"), "Covens");
+    }
+
+    #[test]
+    fn error_bodies_are_unwrapped() {
+        let body = r#"{"error":{"code":2,"message":"Invalid query"}}"#;
+        assert_eq!(api_message(body), "Invalid query");
+        assert_eq!(
+            api_message("<html>cloudflare</html>"),
+            "<html>cloudflare</html>"
+        );
+    }
+
+    #[test]
+    fn prices_keep_their_currency() {
+        let pricing = Pricing {
+            amount: Some(3.5),
+            currency: Some(String::from("divine")),
+            account: String::from("someone"),
+            character: None,
+            status: AccountStatus::Online,
+            item_level: None,
+            stack_size: None,
+            corrupted: false,
+            indexed: String::new(),
+        };
+        assert_eq!(pricing.price().as_deref(), Some("3.50 divine"));
+    }
+}

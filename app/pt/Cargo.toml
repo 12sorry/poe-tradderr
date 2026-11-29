@@ -18,6 +18,7 @@ ksni.workspace = true
 pt-data.workspace = true
 pt-host.workspace = true
 pt-item.workspace = true
+pt-trade.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

@@ -166,6 +166,19 @@ fn quality_and_sockets() {
         })
     );
     assert_eq!(item.item_level, Some(86));
+
+    // Only 5- and 6-links are recorded: a shorter link group says nothing about the item's price,
+    // and the trade query must not filter on it.
+    let Some(item) = parse("en", "linked_armour.txt") else {
+        return;
+    };
+    assert_eq!(
+        item.sockets,
+        Some(Sockets {
+            white: 2,
+            linked: Some(6)
+        })
+    );
 }
 
 #[test]

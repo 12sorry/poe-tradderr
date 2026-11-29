@@ -78,18 +78,68 @@ Known gaps, in the order they matter:
 | Advanced mod descriptions (`{ ... }` blocks with tier and tags) are not parsed yet. | No tier/tag data, and veiled mods are only recognised by their `Veiled Prefix`/`Veiled Suffix` lines. |
 | Pseudo stats (total resistance, total life, …) are not computed. | The trade query will not include them until M3. |
 
+## Trade search
+
+`pt-trade` has two modules and no async runtime:
+
+- `query` builds the JSON body of `POST /api/trade/search/<league>` from an [`Item`].
+- `api` is the client: `default_league`, `search`, `fetch` (ten ids at a time) and `price_check`, which does all three
+  and returns the first page of listings plus the URL a browser should open.
+
+The request is a plain `Serialize` struct, so `--price` prints it and the tests diff its fields instead of parsing
+JSON strings. Two calls, both unauthenticated: no account, no cookies, no embedded browser.
+
+What the query contains, ported from `pathofexile-trade.ts` and `create-stat-filters.ts`:
+
+| Part | Rule |
+|---|---|
+| identity | `type` = base type; for uniques also `name`, and the base comes from the unique's data entry |
+| category / rarity | craftable Normal/Magic/Rare items get `rarity = nonunique` and the `CATEGORY_TO_TRADE_ID` category |
+| state | `corrupted = false` when the item is not corrupted; `twice_corrupted = false` when it is but not twice; `mirrored`/`fractured_item`/`split` = false only for an uncorrupted, unfractured, unmirrored item — and `split` only outside Standard |
+| gems | `gem_level.min` at max level, `quality.min` when the quality is worth filtering |
+| sockets | `links.min` for 5- and 6-links. White sockets are deliberately not filtered: they are what makes two otherwise equal items differ |
+| currency of price | `chaos_divine` only for non-craftable items — a rare is regularly the cheapest in alchemy orbs |
+| stats | one `and` group; a printed line that resolves to several trade ids becomes a `count(min 1)` group |
+
+Rolls are relaxed the way the site's default preset does it: ±10 % around the printed value, clamped to the roll's
+range. A plain `+72 to maximum Life` has no printed range, so `min == max == 72` and it is searched exactly; a
+`Adds 10 to 20 Fire Damage` is averaged to 15 and searched as ≥13. Uniques relax by 10 % of the *range* instead,
+because the range is the part that varies between copies. `{div_by_100}`, `{empty}` and `{empty_if_100}` are applied
+per trade id, and `inverted` stats flip the sign and swap their bounds before they are sent.
+
+The league is read once per process from `/api/leagues?type=main&realm=pc`: hardcore, ruthless, SSF and hard-mode
+realms are dropped, and the first league that is not `Standard` wins — currently `Covens`. `PT_LEAGUE` overrides it.
+Searches always go to the English site (`www.pathofexile.com` with `ref_name`), not the localized domains, so one code
+path serves `en`, `ru`, `cmn-Hant` and `ko`; only the item names on the site differ.
+
+The overlay never embeds the trade site. It shows the ten cheapest listings (price, account, online state, item level)
+and a button that hands the search URL to `xdg-open`.
+
+Known gaps:
+
+| Gap | Effect |
+|---|---|
+| Currency, divination cards and other bulk items are rejected with a message. | The currency exchange is a different API and is not implemented. |
+| Pseudo stats (total resistance, total life), influences and anointments/oils are not searched. | The query uses fewer filters than upstream's, so results are broader. |
+| A unique stat without a printed range is sent as an exact filter, where upstream hides it. | Harmless for fixed stats; could narrow a variable one. |
+| No rate-limit smoothing: a `429` is shown as text. | Upstream queues and waits instead. |
+| No currency conversion (divine ↔ chaos). | The panel shows the price in the listed currency. |
+
+
 ## Milestones
 
 - **M0 — spike (done)**: layer-shell panel over the game, game window discovery, XTest `Ctrl+C`, X11 clipboard read and
   write, global `Ctrl+D` hotkey (XInput2 raw events), tray icon (show/hide/quit), headless `--status` /
   `--capture-once` entry points, dev probes (`clipboard_probe`, `xtest_probe`, `grab_probe`, `rawkey_probe`,
   `hotkey_probe`).
-- **M1 — data and parser (in progress)**: `cargo data-sync`, `pt-data` (items, stats, client strings), `pt-item`
-  (sections, name plate, base type, properties, flags, modifier/stat matching), fixture corpus in `en` and `ru`,
+- **M1 — data and parser (done)**: `cargo data-sync`, `pt-data` (items, stats, client strings), `pt-item` (sections,
+  name plate, base type, properties, flags, modifier/stat matching), fixture corpus in `en` and `ru`,
   `--parse <file> [lang]` entry point. Still missing: advanced mod descriptions, pseudo stats, the remaining
   item-specific section parsers, and the oracle diff against the TypeScript parser.
-- **M2 — trade and MVP UI**: item → search request → results list in a layer surface, `xdg-open` for the trade site.
-- **M3 — price-check parity**: filters (3274 lines), stat matching, advanced mod descriptions.
+- **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel lists the ten
+  cheapest listings, `--price <file> [lang]` runs the same path headless, `Open in browser` hands the search URL to
+  `xdg-open`.
+- **M3 — price-check parity**: filters (3274 lines), advanced mod descriptions, pseudo stats, bulk exchange.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.

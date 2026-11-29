@@ -1,0 +1,17 @@
+//! Price checks against the official Path of Exile trade site.
+//!
+//! Two pieces:
+//!
+//! - [`query`] turns a parsed [`pt_item::Item`] into the JSON body of a trade search: base type,
+//!   rarity/category filters, the stat filters derived from the matched modifiers, and the relaxed
+//!   roll bounds.
+//! - [`api`] performs the search and fetches the first page of listings.
+//!
+//! The trade site is the only network dependency; no account, no cookies and no in-app browser are
+//! involved, the overlay simply opens the search URL in the player's browser.
+
+pub mod api;
+pub mod query;
+
+pub use api::{AccountStatus, Client, Error, Pricing, SearchOutcome, SearchResult};
+pub use query::{BuildError, Filters, Query, SearchRequest, StatFilter, StatGroup, build_query};

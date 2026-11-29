@@ -20,6 +20,7 @@ use pt_data::Data;
 use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
 use pt_item::Item;
+use pt_trade::SearchOutcome;
 
 const GAME_TITLE: &str = "Path of Exile";
 /// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
@@ -43,6 +44,7 @@ fn main() -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         Some("--status" | "--capture-once") => return run_headless(&args),
         Some("--parse") => return run_parse(&args),
+        Some("--price") => return run_price(&args),
         Some(other) => anyhow::bail!("unknown argument {other:?}"),
         None => {}
     }
@@ -109,6 +111,47 @@ fn run_parse(args: &[String]) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
     let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
     print_item(&item);
+    Ok(())
+}
+
+/// `--price <file> [lang]`: parses item text from disk and runs a real trade search.
+///
+/// This is the whole price check without the overlay, which makes it the fastest way to see the
+/// query the panel would send and what the trade site answers.
+fn run_price(args: &[String]) -> anyhow::Result<()> {
+    let Some(path) = args.get(1) else {
+        anyhow::bail!("usage: poetradderr --price <item.txt> [lang]");
+    };
+    let lang = args.get(2).map(String::as_str).unwrap_or("en");
+    let text = std::fs::read_to_string(path)?;
+    let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
+    print_item(&item);
+
+    let client = pt_trade::Client::new();
+    let league = search_league(&client).map_err(anyhow::Error::msg)?;
+    let request = pt_trade::build_query(&item, &league).map_err(anyhow::Error::msg)?;
+    println!("--- query ---");
+    println!("{}", request.to_pretty_json()?);
+
+    let outcome = client
+        .price_check(&league, &request)
+        .map_err(anyhow::Error::msg)?;
+    println!("--- {} ---", outcome.league);
+    for (index, listing) in outcome.listings.iter().enumerate() {
+        println!(
+            "{:>2}. {:<16} {:<20} {:<8} ilvl {}",
+            index + 1,
+            listing.price().unwrap_or_else(|| String::from("no price")),
+            listing.account,
+            listing.status.label(),
+            listing
+                .item_level
+                .map(|level| level.to_string())
+                .unwrap_or_else(|| String::from("-")),
+        );
+    }
+    println!("{} listings of {}", outcome.listings.len(), outcome.total);
+    println!("{}", outcome.url);
     Ok(())
 }
 
@@ -198,6 +241,33 @@ fn has_snapshot(dir: &Path) -> bool {
     dir.join("en/items.ndjson").exists()
 }
 
+/// The league every price check searches: `PT_LEAGUE` if the player set it, otherwise the current
+/// challenge league, looked up once per run and then kept.
+///
+/// The trade site organizes listings per league and a league only changes when a new one launches,
+/// so re-reading `/api/leagues` before every price check would buy nothing.
+static TRADE_LEAGUE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn search_league(client: &pt_trade::Client) -> Result<String, String> {
+    if let Some(league) = std::env::var_os("PT_LEAGUE") {
+        let league = league.to_string_lossy().trim().to_owned();
+        if !league.is_empty() {
+            return Ok(league);
+        }
+    }
+
+    let cache = TRADE_LEAGUE.get_or_init(|| Mutex::new(None));
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(league) = cache.as_ref() {
+        return Ok(league.clone());
+    }
+
+    let league = client.default_league().map_err(|error| error.to_string())?;
+    tracing::info!(%league, "price checks search this league");
+    *cache = Some(league.clone());
+    Ok(league)
+}
+
 /// What the panel knows about the game right now.
 #[derive(Debug, Clone)]
 struct GameSnapshot {
@@ -221,11 +291,27 @@ struct App {
     /// The captured text after `pt-item` read it. The error is kept rather than dropped so the
     /// panel can say what went wrong with the text it just got.
     parsed: Option<Result<Item, String>>,
+    /// The trade site client. Cloning it shares the connection pool with the worker threads.
+    client: pt_trade::Client,
+    trade: TradeState,
+    /// Counts captures so a search that finishes late cannot overwrite a newer one.
+    search: u64,
     status: String,
     busy: bool,
     /// Whether the panel is mapped and clickable. Hiding keeps the surface alive but makes it
     /// fully transparent and lets every click through to the game.
     visible: bool,
+}
+
+/// What the panel knows about the trade search for the item it parsed.
+#[derive(Debug, Clone)]
+enum TradeState {
+    /// Nothing to search yet.
+    Idle,
+    Searching,
+    Ready(Box<SearchOutcome>),
+    /// The item cannot be searched, or the site answered with an error.
+    Failed(String),
 }
 
 #[to_layer_message]
@@ -237,6 +323,10 @@ enum Message {
     CopyCaptured,
     Refreshed(Result<GameSnapshot, String>),
     Captured(Outcome),
+    /// A search finished; the number is the capture it belongs to.
+    Searched(u64, Result<SearchOutcome, String>),
+    /// Opens the search on the trade site in the player's browser.
+    OpenSearch,
     /// A global hotkey fired while the game had the focus.
     Hotkey(Combo),
     /// Sent by the tray icon's left click.
@@ -261,6 +351,9 @@ impl App {
             snapshot: None,
             captured: None,
             parsed: None,
+            client: pt_trade::Client::new(),
+            trade: TradeState::Idle,
+            search: 0,
             status: String::new(),
             busy: false,
             visible: true,
@@ -314,6 +407,21 @@ impl App {
                 self.snapshot = None;
             }
         }
+    }
+
+    /// Starts the trade search for the item the panel just parsed.
+    fn start_search(&mut self) -> Task<Message> {
+        let Some(Ok(item)) = self.parsed.as_ref() else {
+            self.trade = TradeState::Idle;
+            return Task::none();
+        };
+        self.search += 1;
+        self.trade = TradeState::Searching;
+        let search = self.search;
+        Task::perform(
+            price_check(self.client.clone(), item.clone()),
+            move |result| Message::Searched(search, result),
+        )
     }
 
     fn start_capture(&mut self) -> Task<Message> {
@@ -385,12 +493,43 @@ impl App {
                         };
                         self.parsed = Some(parsed);
                         self.captured = Some(captured);
+                        return self.start_search();
                     }
                     Err(error) => {
                         self.status = error;
                         self.parsed = None;
                         self.captured = None;
+                        self.trade = TradeState::Idle;
                     }
+                }
+                Task::none()
+            }
+            Message::Searched(search, result) => {
+                // A capture that finished while this search was in flight owns the panel now.
+                if search != self.search {
+                    return Task::none();
+                }
+                self.trade = match result {
+                    Ok(outcome) => {
+                        self.status = format!("{} listings in {}", outcome.total, outcome.league);
+                        TradeState::Ready(Box::new(outcome))
+                    }
+                    Err(error) => {
+                        self.status = String::from("the trade search failed");
+                        TradeState::Failed(error)
+                    }
+                };
+                Task::none()
+            }
+            Message::OpenSearch => {
+                if let TradeState::Ready(outcome) = &self.trade {
+                    self.status = match std::process::Command::new("xdg-open")
+                        .arg(&outcome.url)
+                        .spawn()
+                    {
+                        Ok(_) => String::from("opened the trade site in the browser"),
+                        Err(error) => format!("cannot open a browser: {error}"),
+                    };
                 }
                 Task::none()
             }
@@ -477,7 +616,9 @@ impl App {
             .spacing(8)
             .into(),
             None => match &self.parsed {
-                Some(Ok(item)) => item_view(item),
+                Some(Ok(item)) => column![item_view(item), trade_view(&self.trade)]
+                    .spacing(12)
+                    .into(),
                 Some(Err(error)) => column![
                     text("cannot read the item text").size(14),
                     text(error).size(12),
@@ -661,6 +802,81 @@ fn item_view(item: &Item) -> Element<'_, Message> {
     column![name, properties, lines].spacing(10).into()
 }
 
+/// The trade side of the panel: the cheapest listings for the parsed item, or why there are none.
+fn trade_view(state: &TradeState) -> Element<'_, Message> {
+    let frame = match state {
+        TradeState::Idle => return column![].into(),
+        TradeState::Searching => column![
+            text("searching the trade site...")
+                .size(13)
+                .style(iced::widget::text::secondary),
+        ],
+        TradeState::Failed(error) => {
+            column![text("not searched").size(14), text(error.clone()).size(12),]
+        }
+        TradeState::Ready(outcome) => {
+            let mut rows = column![].spacing(3);
+            if outcome.listings.is_empty() {
+                rows = rows.push(
+                    text("nothing found with these filters")
+                        .size(12)
+                        .style(iced::widget::text::secondary),
+                );
+            }
+            for listing in &outcome.listings {
+                rows = rows.push(
+                    row![
+                        text(listing.price().unwrap_or_else(|| String::from("no price")))
+                            .size(13)
+                            .font(Font::MONOSPACE)
+                            .width(Length::Fixed(130.0)),
+                        text(listing.account.clone()).size(12).width(Length::Fill),
+                        text(listing.status.label())
+                            .size(11)
+                            .style(iced::widget::text::secondary),
+                        text(
+                            listing
+                                .item_level
+                                .map(|level| format!("ilvl {level}"))
+                                .unwrap_or_default()
+                        )
+                        .size(11)
+                        .style(iced::widget::text::secondary),
+                    ]
+                    .spacing(8),
+                );
+            }
+
+            column![
+                row![
+                    text(format!(
+                        "{} of {} listings in {}",
+                        outcome.listings.len(),
+                        outcome.total,
+                        outcome.league
+                    ))
+                    .size(12),
+                    button("Open in browser")
+                        .padding(2)
+                        .on_press(Message::OpenSearch),
+                ]
+                .spacing(8),
+                rows,
+            ]
+        }
+    };
+
+    // A quiet divider keeps the prices from looking like part of the item text.
+    column![
+        text("cheapest on the trade site")
+            .size(11)
+            .style(iced::widget::text::secondary),
+        frame,
+    ]
+    .spacing(4)
+    .into()
+}
+
 fn snapshot(host: &mut Host) -> GameSnapshot {
     let display = host.display().to_owned();
     match host.game() {
@@ -706,6 +922,19 @@ async fn capture(host: Arc<Mutex<Host>>) -> Outcome {
 
 async fn refresh(host: Arc<Mutex<Host>>) -> Result<GameSnapshot, String> {
     run_blocking(move || snapshot(&mut lock(&host))).await
+}
+
+/// Runs the whole price check off the UI thread: league, query body, search and first page.
+async fn price_check(client: pt_trade::Client, item: Item) -> Result<SearchOutcome, String> {
+    run_blocking(move || {
+        let league = search_league(&client)?;
+        let request = pt_trade::build_query(&item, &league).map_err(|error| error.to_string())?;
+        client
+            .price_check(&league, &request)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .and_then(|result| result)
 }
 
 async fn run_blocking<T, F>(work: F) -> Result<T, String>

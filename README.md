@@ -3,8 +3,9 @@
 Native Linux price checker for Path of Exile. Rust rewrite of [Awakened PoE Trade](https://github.com/SnosMe/awakened-poe-trade):
 no Electron, no X11 windows for the overlay — the overlay is a real Wayland `wlr-layer-shell` surface.
 
-Status: early. The overlay, the game window lookup, the clipboard and the key injection are being built first (see
-[docs/architecture.md](docs/architecture.md)); the item parser and the trade client follow.
+Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, trade search and a list of the
+cheapest listings. What is still missing is upstream's depth: filters, pseudo stats, the currency exchange and the
+other widgets (see [docs/architecture.md](docs/architecture.md)).
 
 ## How it works
 
@@ -35,10 +36,19 @@ cargo run -p poetradderr          # overlay + tray icon
 cargo run -p poetradderr -- --status        # print the game window it found
 cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
 cargo run -p poetradderr -- --parse item.txt [lang]  # parse item text from disk, no game needed
+cargo run -p poetradderr -- --price item.txt [lang]  # parse and search the live trade site
 ```
 
 The panel shows what the parser made of the captured item: name, base type, the properties the trade query will use,
-and every modifier line with the stat it resolved to. `--parse` prints the same plus the trade ids.
+and every modifier line with the stat it resolved to. Below that is the trade search: the ten cheapest listings for
+the item (price, account, online state), and a button that opens the same search on the trade site in your browser. The
+overlay never embeds the site.
+
+`--parse` prints the parse result plus the trade ids. `--price` does the whole price check in the terminal: it prints
+the request body it sends and then the listings, which is the fastest way to see why a search came back empty.
+
+The league is picked automatically (the current challenge league, currently `Covens`); set `PT_LEAGUE` to search
+another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`.
 
 Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` into `data/` (`PT_DATA_DIR`
 overrides the location; otherwise `./data` and then `data/` next to the executable are tried).
@@ -77,8 +87,17 @@ cargo data-sync --rev <git-rev>
 ```
 app/pt            binary: wiring, app state, iced views
 crates/pt-host    Linux host: X11 game window, clipboard, input injection, hotkeys
+crates/pt-item    parser: copied text -> Item + matched trade stats
+crates/pt-trade   trade site: search query body, league picker, search + fetch
 xtask             build/data tasks (cargo xtask ...)
 data              game data, gitignored, fetched by `cargo data-sync`
+```
+
+## Tests
+
+```shell
+cargo test --workspace                              # no network
+PT_LIVE=1 cargo test -p pt-trade --test live        # against the real trade site
 ```
 
 ## License

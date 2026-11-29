@@ -1,0 +1,685 @@
+//! The JSON body of a trade search, built from a parsed item.
+//!
+//! This is a reduced port of the upstream `pathofexile-trade.ts`: the same field names, the same
+//! "10 % around the roll" relaxation the site's default preset uses, and the same way stat ids are
+//! grouped. What is left out is everything that needs more than one item: pseudo stats (total
+//! resistance, total life), influenced-item pseudo stats, bulk exchange and the UI filter toggles.
+//!
+//! The query is deliberately a plain data structure so it can be printed, diffed in tests and sent
+//! to `xdg-open` as a trade site URL.
+
+use pt_item::{Item, MatchedStat, ModifierType, Rarity, Roll};
+use serde::Serialize;
+
+/// How far around the printed roll the default search relaxes, in percent.
+///
+/// This is the upstream default (`searchStatRange: 10`) and it is what makes a price check useful:
+/// exact rolls would only ever find identical items.
+pub const SEARCH_PERCENT: f64 = 10.0;
+
+/// A complete search request: `POST /api/trade/search/<league>`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchRequest {
+    pub query: Query,
+    pub sort: Sort,
+}
+
+impl SearchRequest {
+    /// The request body as pretty JSON, which is what `--price` prints and what makes a bug report
+    /// readable.
+    pub fn to_pretty_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// The trade site always sorts price checks by price, cheapest first.
+    pub fn sorted_by_price(query: Query) -> Self {
+        Self {
+            query,
+            sort: Sort {
+                price: String::from("asc"),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Query {
+    pub status: Status,
+    /// The unique name, when the item is unique.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The base type (or the unique's base).
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub base_type: Option<String>,
+    pub stats: Vec<StatGroup>,
+    pub filters: Filters,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Status {
+    pub option: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Sort {
+    pub price: String,
+}
+
+/// One group of stat filters. `kind` is `and` (all of them must match) or `count` (at least
+/// `value.min` of them must match, used when one printed line maps to several trade ids).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatGroup {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+    pub filters: Vec<StatFilter>,
+}
+
+impl StatGroup {
+    fn and() -> Self {
+        Self {
+            kind: String::from("and"),
+            value: None,
+            filters: Vec::new(),
+        }
+    }
+
+    fn count(min: f64, filters: Vec<StatFilter>) -> Self {
+        Self {
+            kind: String::from("count"),
+            value: Some(Value {
+                min: Some(min),
+                ..Value::default()
+            }),
+            filters,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatFilter {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+}
+
+/// A filter value: a range or a select option.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Value {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Filters {
+    #[serde(flatten)]
+    pub groups: std::collections::BTreeMap<&'static str, FilterGroup>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct FilterGroup {
+    pub filters: std::collections::BTreeMap<&'static str, Value>,
+}
+
+impl Filters {
+    fn set_option(&mut self, group: &'static str, key: &'static str, option: &str) {
+        self.groups
+            .entry(group)
+            .or_default()
+            .filters
+            .insert(key, Value::option(option));
+    }
+
+    fn set_min(&mut self, group: &'static str, key: &'static str, min: f64) {
+        self.groups
+            .entry(group)
+            .or_default()
+            .filters
+            .insert(key, Value::min(min));
+    }
+
+    fn set_bool(&mut self, group: &'static str, key: &'static str, value: bool) {
+        self.set_option(group, key, if value { "true" } else { "false" });
+    }
+}
+
+impl Value {
+    fn option(option: &str) -> Self {
+        Self {
+            option: Some(option.to_owned()),
+            ..Self::default()
+        }
+    }
+
+    fn min(min: f64) -> Self {
+        Self {
+            min: Some(min),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum BuildError {
+    /// The item is traded through the bulk exchange, which this build does not speak yet.
+    #[error("{0}")]
+    Unsupported(&'static str),
+}
+
+/// Builds the search request for an item.
+///
+/// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
+/// permanent leagues, because split items do not exist there.
+pub fn build_query(item: &Item, league: &str) -> Result<SearchRequest, BuildError> {
+    if let Some(category) = item.category.as_deref()
+        && matches!(category, "Currency" | "Divination Card")
+    {
+        return Err(BuildError::Unsupported(
+            "currency and divination cards are priced on the bulk exchange, which is not supported yet",
+        ));
+    }
+
+    let mut filters = Filters::default();
+    let unique = item.rarity == Some(Rarity::Unique);
+    let craftable = item.info.craftable.is_some();
+    let corrupted = item.corruption.is_some();
+
+    if unique {
+        // The name and the base type identify a unique; a rarity filter would only add noise.
+    } else if craftable {
+        filters.set_option("type_filters", "rarity", "nonunique");
+        if let Some(category) = item.category.as_deref().and_then(category_trade_id) {
+            filters.set_option("type_filters", "category", category);
+        }
+    } else if let Some(rarity) = item.rarity {
+        filters.set_option("type_filters", "rarity", rarity.trade_name());
+    }
+
+    if !item.is_unmodifiable && (craftable || unique) {
+        if let Some(corruption) = item.corruption {
+            if !corruption.twice {
+                filters.set_bool("misc_filters", "twice_corrupted", false);
+            }
+        } else {
+            filters.set_bool("misc_filters", "corrupted", false);
+        }
+    }
+
+    // Items that are neither corrupted nor mirrored are not mirrored/fractured/split. These three
+    // only exclude, so they are applied to ordinary items and left off the special ones.
+    if craftable && !corrupted {
+        if !item.is_mirrored {
+            filters.set_bool("misc_filters", "mirrored", false);
+        }
+        if !item.is_fractured && !item.is_mirrored {
+            filters.set_bool("misc_filters", "fractured_item", false);
+        }
+        if !item.is_fractured
+            && !item.is_mirrored
+            && !item.is_synthesised
+            && item.influences.is_empty()
+            && league != "Standard"
+        {
+            filters.set_bool("misc_filters", "split", false);
+        }
+    }
+
+    if item.category.as_deref() == Some("Gem") {
+        if let Some(level) = item.gem_level {
+            let gem = item.info.gem.as_ref();
+            if gem.and_then(|gem| gem.max_level) == Some(level) {
+                filters.set_min("misc_filters", "gem_level", f64::from(level));
+            }
+        }
+        if let Some(quality) = item.quality {
+            let disabled = match item.info.gem.as_ref() {
+                Some(gem) if gem.max_level == Some(1) => false,
+                Some(gem) if gem.max_level == Some(20) && !gem.transfigured => quality < 16,
+                _ => quality < 20,
+            };
+            if !disabled {
+                filters.set_min("misc_filters", "quality", f64::from(quality));
+            }
+        }
+    }
+
+    // Only 5- and 6-links are worth a filter; the parser records those and leaves everything else
+    // `None`. White sockets are not filtered by default: the site only offers that as a manual
+    // toggle, because a white socket is often exactly what makes two otherwise equal items differ.
+    if let Some(sockets) = item.sockets
+        && let Some(links) = sockets.linked
+    {
+        filters.set_min("socket_filters", "links", f64::from(links));
+    }
+
+    if let Some(stack) = item.stack_size
+        && stack.value > 1
+    {
+        filters.set_min("misc_filters", "stack_size", f64::from(stack.value));
+    }
+
+    // Items that cannot be crafted are traded in bulk on the currency exchange, so a price check
+    // for one only makes sense in chaos or divine. A rare, on the other hand, is priced in whatever
+    // the seller wants, and the cheapest listing of a rare is regularly in alchemy orbs.
+    if !unique && !craftable {
+        filters.set_option("trade_filters", "price", "chaos_divine");
+    }
+
+    let mut groups = vec![StatGroup::and()];
+    for modifier in &item.mods {
+        if modifier.kind == ModifierType::Veiled {
+            continue;
+        }
+        for stat in &modifier.stats {
+            let Some(group) = stat_to_group(stat, modifier.kind, item) else {
+                continue;
+            };
+            if group.kind == "and" {
+                for filter in group.filters {
+                    let group = &mut groups[0];
+                    if !group
+                        .filters
+                        .iter()
+                        .any(|existing| existing.id == filter.id && existing.value == filter.value)
+                    {
+                        group.filters.push(filter);
+                    }
+                }
+            } else {
+                groups.push(group);
+            }
+        }
+    }
+
+    Ok(SearchRequest::sorted_by_price(Query {
+        status: Status {
+            option: String::from("available"),
+        },
+        name: unique.then(|| item.info.ref_name.clone()),
+        base_type: if unique {
+            item.info.unique.as_ref().map(|unique| unique.base.clone())
+        } else {
+            Some(item.info.ref_name.clone())
+        },
+        stats: groups,
+        filters,
+    }))
+}
+
+/// Turns one matched stat into a stat group.
+///
+/// A stat with a single trade id becomes a normal `and` filter. A stat group (one printed line,
+/// several trade ids) becomes a `count` group: at least one of the ids has to match.
+fn stat_to_group(stat: &MatchedStat, kind: ModifierType, item: &Item) -> Option<StatGroup> {
+    // Option stats (anointments, oils, …) are searched by a site-side option id that comes from
+    // modifier metadata this parser does not keep yet.
+    if stat.trade.option {
+        return None;
+    }
+
+    let ids = stat
+        .trade
+        .ids
+        .get(kind.as_str())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if ids.is_empty() {
+        return None;
+    }
+
+    let filters: Vec<StatFilter> = ids
+        .iter()
+        .map(|id| {
+            let parsed = TradeId::parse(id, stat.roll);
+            let value = match (parsed.drop_roll, stat.roll) {
+                (true, _) => None,
+                (false, Some(roll)) => Some(stat_value(
+                    roll,
+                    stat.better,
+                    item.rarity,
+                    stat.trade.inverted,
+                    parsed.divisor,
+                )),
+                (false, None) => None,
+            };
+            StatFilter {
+                id: parsed.id.to_owned(),
+                value,
+            }
+        })
+        .collect();
+
+    if filters.len() == 1 {
+        Some(StatGroup {
+            kind: String::from("and"),
+            value: None,
+            filters,
+        })
+    } else {
+        Some(StatGroup::count(1.0, filters))
+    }
+}
+
+/// The trade id prefixes the data carries. `{div_by_100}` marks a stat the site stores divided by
+/// 100, `{empty}` a stat that is a flag, and `{empty_if_100}` a flag only at 100 %.
+struct TradeId<'a> {
+    id: &'a str,
+    divisor: f64,
+    drop_roll: bool,
+}
+
+impl<'a> TradeId<'a> {
+    fn parse(id: &'a str, roll: Option<Roll>) -> Self {
+        let mut this = Self {
+            id,
+            divisor: 1.0,
+            drop_roll: false,
+        };
+        let Some(rest) = id.strip_prefix('{') else {
+            return this;
+        };
+        let Some(end) = rest.find('}') else {
+            return this;
+        };
+        this.id = &rest[end + 1..];
+        match &rest[..end] {
+            "div_by_100" => this.divisor = 100.0,
+            "empty" => this.drop_roll = true,
+            // The flag only exists when the printed value is exactly 100.
+            "empty_if_100" => this.drop_roll = roll.is_some_and(|roll| roll.value == 100.0),
+            hint => tracing::warn!(hint, "unknown trade id prefix"),
+        }
+        this
+    }
+}
+
+/// The `min`/`max` the query sends for a stat, following `create-stat-filters.ts`:
+///
+/// - the search is relaxed by [`SEARCH_PERCENT`] around the printed value;
+/// - uniques are relaxed by the same percentage of their roll *range* instead, because a unique's
+///   roll range is what makes one copy more valuable than another;
+/// - the relaxation is clamped to the stat's real range, which is only known when the line prints
+///   one (`Adds 10 to 20 Fire Damage`); a plain `+72 to maximum Life` has `min == max == 72`, so it
+///   is searched exactly, the same way the upstream overlay does;
+/// - a stat where higher is better only sends `min`, one where lower is better only sends `max`.
+fn stat_value(
+    roll: Roll,
+    better: i32,
+    rarity: Option<Rarity>,
+    inverted: bool,
+    divisor: f64,
+) -> Value {
+    let dp = roll.dp;
+
+    let (min, max) = if better == 0 {
+        // Nothing is better, so the item has to match the printed value exactly.
+        (Some(roll.value), Some(roll.value))
+    } else {
+        let (mut min, mut max) = if rarity == Some(Rarity::Unique) && roll.min < roll.max {
+            let range = roll.max - roll.min;
+            (
+                percent_delta(roll.value, range, -SEARCH_PERCENT, false, dp),
+                percent_delta(roll.value, range, SEARCH_PERCENT, true, dp),
+            )
+        } else {
+            (
+                percent_roll(roll.value, -SEARCH_PERCENT, false, dp),
+                percent_roll(roll.value, SEARCH_PERCENT, true, dp),
+            )
+        };
+
+        // Never ask for rolls outside the range the game allows.
+        min = min.max(percent_roll(roll.min, 0.0, false, dp));
+        max = max.min(percent_roll(roll.max, 0.0, true, dp));
+
+        if better > 0 {
+            (Some(min), None)
+        } else {
+            (None, Some(max))
+        }
+    };
+
+    // `trade.inverted` stats are published by the site with the opposite sign.
+    let sign = if inverted { -1.0 } else { 1.0 };
+    let a = min.map(|value| value * sign / divisor);
+    let b = max.map(|value| value * sign / divisor);
+    if inverted {
+        Value {
+            min: b,
+            max: a,
+            ..Value::default()
+        }
+    } else {
+        Value {
+            min: a,
+            max: b,
+            ..Value::default()
+        }
+    }
+}
+
+/// Upstream `decimalPlaces`: `dp` stats keep at most two decimals, and never any above 10.
+fn decimal_places(value: f64, dp: bool) -> i32 {
+    if !dp || value.abs() >= 10.0 {
+        0
+    } else if value.abs() < 2.3 {
+        2
+    } else {
+        1
+    }
+}
+
+fn percent_roll(value: f64, percent: f64, ceil: bool, dp: bool) -> f64 {
+    let factor = 10f64.powi(decimal_places(value, dp));
+    let res = value + value.abs() * percent / 100.0;
+    let scaled = (res + f64::EPSILON) * factor;
+    if ceil {
+        scaled.ceil() / factor
+    } else {
+        scaled.floor() / factor
+    }
+}
+
+fn percent_delta(value: f64, delta: f64, percent: f64, ceil: bool, dp: bool) -> f64 {
+    let factor = 10f64.powi(decimal_places(value, dp));
+    let res = value + delta * percent / 100.0;
+    let scaled = (res + f64::EPSILON) * factor;
+    if ceil {
+        scaled.ceil() / factor
+    } else {
+        scaled.floor() / factor
+    }
+}
+
+/// The trade site's category ids, ported from `CATEGORY_TO_TRADE_ID`.
+pub fn category_trade_id(category: &str) -> Option<&'static str> {
+    Some(match category {
+        "Map" => "map",
+        "Abyss Jewel" => "jewel.abyss",
+        "Amulet" => "accessory.amulet",
+        "Belt" => "accessory.belt",
+        "Body Armour" => "armour.chest",
+        "Boots" => "armour.boots",
+        "Bow" => "weapon.bow",
+        "Claw" => "weapon.claw",
+        "Dagger" => "weapon.dagger",
+        "Fishing Rod" => "weapon.rod",
+        "Flask" => "flask",
+        "Gloves" => "armour.gloves",
+        "Helmet" => "armour.helmet",
+        "Jewel" => "jewel",
+        "One-Handed Axe" => "weapon.oneaxe",
+        "One-Handed Mace" => "weapon.onemace",
+        "One-Handed Sword" => "weapon.onesword",
+        "Quiver" => "armour.quiver",
+        "Ring" => "accessory.ring",
+        "Rune Dagger" => "weapon.runedagger",
+        "Sceptre" => "weapon.sceptre",
+        "Shield" => "armour.shield",
+        "Staff" => "weapon.staff",
+        "Two-Handed Axe" => "weapon.twoaxe",
+        "Two-Handed Mace" => "weapon.twomace",
+        "Two-Handed Sword" => "weapon.twosword",
+        "Wand" => "weapon.wand",
+        "Warstaff" => "weapon.warstaff",
+        "Cluster Jewel" => "jewel.cluster",
+        "Heist Blueprint" => "heistmission.blueprint",
+        "Heist Contract" => "heistmission.contract",
+        "Heist Tool" => "heistequipment.heisttool",
+        "Heist Brooch" => "heistequipment.heistreward",
+        "Heist Gear" => "heistequipment.heistweapon",
+        "Heist Cloak" => "heistequipment.heistutility",
+        "Trinket" => "accessory.trinket",
+        "Sanctum Relic" => "sanctum.relic",
+        "Tincture" => "tincture",
+        "Charm" => "azmeri.charm",
+        "Idol" => "idol",
+        "Graft" => "graft",
+        "Chart" => "chart",
+        "Head Viscera" => "viscera.head",
+        "Torso Viscera" => "viscera.body",
+        "Lower Limb Viscera" => "viscera.leg",
+        "Upper Limb Viscera" => "viscera.arm",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roll(value: f64, min: f64, max: f64, dp: bool) -> Roll {
+        Roll {
+            unscalable: false,
+            dp,
+            value,
+            min,
+            max,
+            legacy: false,
+        }
+    }
+
+    #[test]
+    fn ranges_grow_by_ten_percent_and_stay_inside_the_real_range() {
+        let value = stat_value(
+            roll(72.0, 60.0, 80.0, false),
+            1,
+            Some(Rarity::Rare),
+            false,
+            1.0,
+        );
+        assert_eq!(value.min, Some(64.0));
+        assert_eq!(value.max, None);
+
+        // A top roll cannot relax upwards past the maximum.
+        let value = stat_value(
+            roll(80.0, 60.0, 80.0, false),
+            -1,
+            Some(Rarity::Rare),
+            false,
+            1.0,
+        );
+        assert_eq!(value.min, None);
+        assert_eq!(value.max, Some(80.0));
+    }
+
+    #[test]
+    fn uniques_relax_by_a_share_of_the_range() {
+        // +/- 10% of a 0..40 range is +/- 4, not +/- 10% of the roll.
+        let value = stat_value(
+            roll(30.0, 20.0, 60.0, false),
+            1,
+            Some(Rarity::Unique),
+            false,
+            1.0,
+        );
+        assert_eq!(value.min, Some(26.0));
+    }
+
+    #[test]
+    fn a_roll_without_a_printed_range_is_searched_exactly() {
+        // "+72 to maximum Life" carries no bounds, so `min` and `max` are the roll itself and the
+        // 10% relaxation is clamped away. This is what the upstream overlay sends too.
+        let value = stat_value(
+            roll(72.0, 72.0, 72.0, false),
+            1,
+            Some(Rarity::Rare),
+            false,
+            1.0,
+        );
+        assert_eq!(value.min, Some(72.0));
+        assert_eq!(value.max, None);
+    }
+
+    #[test]
+    fn stats_the_site_publishes_divided_by_hundred() {
+        let value = stat_value(
+            roll(72.0, 60.0, 80.0, false),
+            1,
+            Some(Rarity::Rare),
+            false,
+            100.0,
+        );
+        assert_eq!(value.min, Some(0.64));
+    }
+
+    #[test]
+    fn inverted_stats_swap_the_bounds() {
+        // "50% less Critical Strike Chance": the site publishes it as -50 increased chance, and a
+        // higher printed value is worse, so the search needs `min = -55` (at most 55% less).
+        let value = stat_value(
+            roll(50.0, 40.0, 60.0, false),
+            -1,
+            Some(Rarity::Rare),
+            true,
+            1.0,
+        );
+        assert_eq!(value.min, Some(-55.0));
+        assert_eq!(value.max, None);
+
+        // The mirror case: higher printed value is better, so the published values have to stay
+        // below the relaxed bound.
+        let value = stat_value(
+            roll(50.0, 25.0, 50.0, false),
+            1,
+            Some(Rarity::Rare),
+            true,
+            1.0,
+        );
+        assert_eq!(value.min, None);
+        assert_eq!(value.max, Some(-45.0));
+    }
+
+    #[test]
+    fn trade_id_prefixes_are_stripped() {
+        let parsed = TradeId::parse("{div_by_100}explicit.stat_1", None);
+        assert_eq!(parsed.id, "explicit.stat_1");
+        assert_eq!(parsed.divisor, 100.0);
+
+        let parsed = TradeId::parse("{empty}explicit.stat_2", None);
+        assert!(parsed.drop_roll);
+
+        let parsed = TradeId::parse(
+            "{empty_if_100}explicit.stat_3",
+            Some(roll(100.0, 100.0, 100.0, false)),
+        );
+        assert!(parsed.drop_roll);
+        let parsed = TradeId::parse(
+            "{empty_if_100}explicit.stat_3",
+            Some(roll(50.0, 1.0, 100.0, false)),
+        );
+        assert!(!parsed.drop_roll);
+    }
+
+    #[test]
+    fn the_body_uses_the_field_names_the_site_expects() {
+        let json = serde_json::to_value(Value::option("nonunique")).expect("serialises");
+        assert_eq!(json["option"], "nonunique");
+        assert!(json.get("min").is_none());
+    }
+}

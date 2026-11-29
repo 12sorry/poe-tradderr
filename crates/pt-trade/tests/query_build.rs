@@ -1,0 +1,206 @@
+//! The trade query for real captured items.
+//!
+//! These tests read the committed fixtures and the downloaded game data; they skip when `data/` is
+//! missing, like the parser fixtures do.
+
+use std::path::{Path, PathBuf};
+
+use pt_data::Data;
+use pt_item::Item;
+use pt_trade::query::{build_query, category_trade_id};
+use pt_trade::{BuildError, SearchRequest};
+
+fn data_root() -> PathBuf {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).to_owned()
+}
+
+fn data(lang: &str) -> Option<Data> {
+    let root = data_root();
+    if !root.join(lang).join("items.ndjson").exists() {
+        return None;
+    }
+    Some(Data::load(root, lang).expect("the snapshot loads"))
+}
+
+fn item(lang: &str, name: &str) -> Option<Item> {
+    let data = data(lang)?;
+    let path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pt-item/tests/items"
+    ))
+    .join(lang)
+    .join(name);
+    let text = std::fs::read_to_string(path).expect("the fixture is committed");
+    Some(pt_item::parse(&text, &data).expect("the fixture parses"))
+}
+
+/// Every stat filter of the request, in group order.
+fn stat_filters(request: &SearchRequest) -> Vec<(&str, Option<f64>, Option<f64>)> {
+    request
+        .query
+        .stats
+        .iter()
+        .flat_map(|group| &group.filters)
+        .map(|filter| {
+            (
+                filter.id.as_str(),
+                filter.value.as_ref().and_then(|value| value.min),
+                filter.value.as_ref().and_then(|value| value.max),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_rare_ring_searches_its_base_and_its_mods() {
+    let Some(item) = item("en", "rare_ring.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the ring can be searched");
+    let query = &request.query;
+
+    assert_eq!(query.base_type.as_deref(), Some("Gold Ring"));
+    assert!(query.name.is_none());
+    assert_eq!(query.status.option, "available");
+
+    let type_filters = &query.filters.groups["type_filters"].filters;
+    assert_eq!(type_filters["rarity"].option.as_deref(), Some("nonunique"));
+    assert_eq!(
+        type_filters["category"].option.as_deref(),
+        Some("accessory.ring")
+    );
+
+    let misc = &query.filters.groups["misc_filters"].filters;
+    // The fixture is corrupted, so the mirrored/fractured/split filters are left off: a corrupted
+    // item has to be compared with corrupted copies, whatever else they are.
+    assert_eq!(misc["twice_corrupted"].option.as_deref(), Some("false"));
+    assert!(!misc.contains_key("corrupted"));
+    assert!(!misc.contains_key("mirrored"));
+    // A craftable rare is priced in whatever the seller wants, so no currency filter is sent.
+    assert!(!query.filters.groups.contains_key("trade_filters"));
+
+    let stats = stat_filters(&request);
+    // The fixture prints no roll ranges, so `min` and `max` of the roll are the roll itself and the
+    // 10% relaxation is clamped away: each stat is searched at its printed value.
+    assert!(
+        stats.contains(&("explicit.stat_3299347043", Some(72.0), None)),
+        "{stats:?}"
+    );
+    // Implicits are searched like any other modifier.
+    assert!(
+        stats.contains(&("implicit.stat_2901986750", Some(18.0), None)),
+        "{stats:?}"
+    );
+    assert!(
+        stats.contains(&("explicit.stat_4220027924", Some(38.0), None)),
+        "{stats:?}"
+    );
+    // `#% increased Rarity of Items found` only exists as a pseudo stat, so it is not searched:
+    // the item cannot be filtered by a stat the trade site computes from all the mods.
+    assert!(
+        !stats
+            .iter()
+            .any(|(id, _, _)| id.contains("pseudo_increased_rarity")),
+        "{stats:?}"
+    );
+
+    // Everything matched fits in the default `and` group.
+    assert_eq!(query.stats.len(), 1);
+    assert_eq!(query.stats[0].kind, "and");
+    assert!(query.stats[0].value.is_none());
+}
+
+#[test]
+fn a_unique_searches_by_name_and_base() {
+    let Some(item) = item("en", "unique_belt.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the belt can be searched");
+    let query = &request.query;
+
+    assert_eq!(query.name.as_deref(), Some("Headhunter"));
+    assert_eq!(query.base_type.as_deref(), Some("Leather Belt"));
+    // A unique is identified by its name, and cheap/expensive copies are all worth comparing.
+    assert!(!query.filters.groups.contains_key("type_filters"));
+    assert!(!query.filters.groups.contains_key("trade_filters"));
+    assert_eq!(
+        query.filters.groups["misc_filters"].filters["corrupted"]
+            .option
+            .as_deref(),
+        Some("false")
+    );
+}
+
+#[test]
+fn a_gem_searches_its_level_and_quality() {
+    let Some(item) = item("en", "gem.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the gem can be searched");
+    let query = &request.query;
+
+    assert_eq!(query.base_type.as_deref(), Some("Fireball"));
+    assert!(query.name.is_none());
+    let misc = &query.filters.groups["misc_filters"].filters;
+    assert_eq!(misc["gem_level"].min, Some(20.0));
+    assert_eq!(misc["quality"].min, Some(20.0));
+}
+
+#[test]
+fn currency_is_reported_as_unsupported() {
+    let Some(item) = item("en", "currency.txt") else {
+        return;
+    };
+    let error = build_query(&item, "Covens").expect_err("currency is not searched as an item");
+    assert!(matches!(error, BuildError::Unsupported(_)));
+    assert!(error.to_string().contains("bulk exchange"));
+}
+
+#[test]
+fn a_short_link_group_is_not_filtered() {
+    let Some(item) = item("en", "six_link.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    // "B-B-W-W G" is a four-link, and white sockets are only filtered on request.
+    assert!(!request.query.filters.groups.contains_key("socket_filters"));
+}
+
+#[test]
+fn a_six_link_becomes_a_link_filter() {
+    let Some(item) = item("en", "linked_armour.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let sockets = &request.query.filters.groups["socket_filters"].filters;
+    assert_eq!(sockets["links"].min, Some(6.0));
+}
+
+#[test]
+fn the_body_serialises_the_way_the_trade_site_expects() {
+    let Some(item) = item("en", "rare_ring.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the ring can be searched");
+    let json = serde_json::to_value(&request).expect("serialises");
+
+    assert_eq!(json["sort"]["price"], "asc");
+    assert_eq!(json["query"]["status"]["option"], "available");
+    assert_eq!(json["query"]["type"], "Gold Ring");
+    assert!(json["query"].get("name").is_none());
+    assert_eq!(
+        json["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
+        "accessory.ring"
+    );
+    assert!(json["query"]["stats"].is_array());
+}
+
+#[test]
+fn categories_outside_the_map_are_not_sent() {
+    assert_eq!(category_trade_id("Ring"), Some("accessory.ring"));
+    assert_eq!(
+        category_trade_id("Two-Handed Sword"),
+        Some("weapon.twosword")
+    );
+    assert_eq!(category_trade_id("Something New"), None);
+}

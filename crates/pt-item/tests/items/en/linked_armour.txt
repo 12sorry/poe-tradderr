@@ -1,0 +1,13 @@
+Item Class: Body Armours
+Rarity: Rare
+Dread Mantle
+Vaal Regalia
+--------
+Quality: +20% (augmented)
+Energy Shield: 220 (augmented)
+--------
+Sockets: B-B-W-W-G-G
+--------
+Item Level: 86
+--------
++100 to maximum Life

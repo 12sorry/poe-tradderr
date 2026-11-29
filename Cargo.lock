@@ -2600,6 +2600,7 @@ dependencies = [
  "pt-data",
  "pt-host",
  "pt-item",
+ "pt-trade",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2698,6 +2699,19 @@ name = "pt-item"
 version = "0.1.0"
 dependencies = [
  "pt-data",
+]
+
+[[package]]
+name = "pt-trade"
+version = "0.1.0"
+dependencies = [
+ "pt-data",
+ "pt-item",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
