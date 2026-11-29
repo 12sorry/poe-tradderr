@@ -48,7 +48,7 @@ fn the_site_accepts_the_query_we_build() {
     };
     let client = Client::new();
     let league = client.default_league().expect("a league is available");
-    let request = build_query(&item, &league, &data).expect("the ring can be searched");
+    let request = build_query(&item, &league, &data);
 
     let found = client
         .search(&league, &request)
@@ -81,8 +81,7 @@ fn the_site_accepts_crafted_and_fractured_ids() {
         &pt_trade::stat_choices(&item),
         &pt_trade::property_choices(&item),
         &[],
-    )
-    .expect("the ring can be searched");
+    );
     assert!(
         request
             .query
@@ -96,6 +95,26 @@ fn the_site_accepts_crafted_and_fractured_ids() {
     let found = client
         .search(&league, &request)
         .expect("the trade site accepts crafted and fractured ids");
+    assert!(!found.id.is_empty());
+}
+
+/// A divination card is searched by its name as the `type`, with the price filter every stackable
+/// gets. This is the query the panel will send, not a hand-written one.
+#[test]
+fn the_site_accepts_a_divination_card_search() {
+    if !live() {
+        return;
+    }
+    let Some((data, item)) = parsed_fixture("divination_card.txt") else {
+        return;
+    };
+    let client = Client::new();
+    let league = client.default_league().expect("a league is available");
+    let request = build_query(&item, &league, &data);
+
+    let found = client
+        .search(&league, &request)
+        .expect("the trade site accepts a card query");
     assert!(!found.id.is_empty());
 }
 

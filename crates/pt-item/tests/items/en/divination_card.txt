@@ -1,0 +1,7 @@
+Item Class: Divination Cards
+Rarity: Divination Card
+The Doctor
+--------
+Stack Size: 1/8
+--------
+A Doctor card

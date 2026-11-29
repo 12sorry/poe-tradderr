@@ -185,7 +185,7 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
     let data = game_data(lang).map_err(anyhow::Error::msg)?;
     let client = pt_trade::Client::new();
     let league = search_league(&client).map_err(anyhow::Error::msg)?;
-    let request = pt_trade::build_query(&item, &league, &data).map_err(anyhow::Error::msg)?;
+    let request = pt_trade::build_query(&item, &league, &data);
     println!("--- query ---");
     println!("{}", request.to_pretty_json()?);
 
@@ -1972,8 +1972,7 @@ async fn price_check(
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
         let league = search_league(&client)?;
-        let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo)
-            .map_err(|error| error.to_string())?;
+        let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo);
         client
             .price_check_notified(&league, &request, &mut notice)
             .map_err(|error| error_text(&error))

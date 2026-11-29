@@ -2,8 +2,8 @@
 //!
 //! This is a reduced port of the upstream `pathofexile-trade.ts`: the same field names, the same
 //! "10 % around the roll" relaxation the site's default preset uses, and the same way stat ids are
-//! grouped. The pseudo totals built from several lines live in [`crate::pseudo`]; what is left out
-//! here is bulk exchange and the influenced-item pseudo stats.
+//! grouped. The pseudo totals built from several lines live in [`crate::pseudo`], and currency is
+//! priced by [`crate::bulk`] instead of this module.
 //!
 //! The query is deliberately a plain data structure so it can be printed, diffed in tests and sent
 //! to `xdg-open` as a trade site URL.
@@ -203,13 +203,6 @@ impl Value {
             ..Self::default()
         }
     }
-}
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum BuildError {
-    /// The item is traded through the bulk exchange, which this build does not speak yet.
-    #[error("{0}")]
-    Unsupported(&'static str),
 }
 
 /// One line of the item, as a search filter the player can switch on and narrow.
@@ -469,7 +462,7 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
 ///
 /// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
 /// permanent leagues, because split items do not exist there.
-pub fn build_query(item: &Item, league: &str, data: &Data) -> Result<SearchRequest, BuildError> {
+pub fn build_query(item: &Item, league: &str, data: &Data) -> SearchRequest {
     let (stats, pseudo) = default_choices(item, data);
     build_query_full(item, league, &stats, &property_choices(item), &pseudo)
 }
@@ -479,11 +472,7 @@ pub fn build_query(item: &Item, league: &str, data: &Data) -> Result<SearchReque
 ///
 /// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
 /// permanent leagues, because split items do not exist there.
-pub fn build_query_with(
-    item: &Item,
-    league: &str,
-    choices: &[StatChoice],
-) -> Result<SearchRequest, BuildError> {
+pub fn build_query_with(item: &Item, league: &str, choices: &[StatChoice]) -> SearchRequest {
     build_query_full(item, league, choices, &property_choices(item), &[])
 }
 
@@ -494,15 +483,7 @@ pub fn build_query_full(
     choices: &[StatChoice],
     properties: &[PropertyChoice],
     pseudo: &[PseudoChoice],
-) -> Result<SearchRequest, BuildError> {
-    if let Some(category) = item.category.as_deref()
-        && matches!(category, "Currency" | "Divination Card")
-    {
-        return Err(BuildError::Unsupported(
-            "currency and divination cards are priced on the bulk exchange, which is not supported yet",
-        ));
-    }
-
+) -> SearchRequest {
     let mut filters = Filters::default();
     let unique = item.rarity == Some(Rarity::Unique);
     let craftable = item.info.craftable.is_some();
@@ -646,7 +627,7 @@ pub fn build_query_full(
         filters.set_range(group, key, property.min, property.max);
     }
 
-    Ok(SearchRequest::sorted_by_price(Query {
+    SearchRequest::sorted_by_price(Query {
         status: Status {
             option: String::from("available"),
         },
@@ -658,7 +639,7 @@ pub fn build_query_full(
         },
         stats: groups,
         filters,
-    }))
+    })
 }
 
 /// Turns one matched stat into a stat group.

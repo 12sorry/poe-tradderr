@@ -196,6 +196,36 @@ fn currency_stack_size() {
     );
 }
 
+/// A divination card prints no base line: its name is the whole item, and the name is what the
+/// trade site searches it by.
+#[test]
+fn divination_card_resolves_by_name() {
+    for lang in ["en", "ru"] {
+        let Some(item) = parse(lang, "divination_card.txt") else {
+            return;
+        };
+        assert_eq!(item.category.as_deref(), Some("Divination Card"), "{lang}");
+        assert_eq!(
+            item.name,
+            if lang == "en" {
+                "The Doctor"
+            } else {
+                "Доктор"
+            }
+        );
+        assert_eq!(item.info.ref_name, "The Doctor", "{lang}");
+        assert_eq!(
+            item.info.trade_tag, None,
+            "{lang}: cards are not on the exchange"
+        );
+        assert_eq!(
+            item.stack_size,
+            Some(StackSize { value: 1, max: 8 }),
+            "{lang}"
+        );
+    }
+}
+
 #[test]
 fn quality_and_sockets() {
     let Some(item) = parse("en", "six_link.txt") else {

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use pt_data::Data;
 use pt_item::Item;
+use pt_trade::SearchRequest;
 use pt_trade::query::{build_query, build_query_full, build_query_with, category_trade_id};
-use pt_trade::{BuildError, SearchRequest};
 
 fn data_root() -> PathBuf {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).to_owned()
@@ -58,7 +58,7 @@ fn a_rare_ring_searches_its_base_and_its_mods() {
     let Some((data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the ring can be searched");
+    let request = build_query(&item, "Covens", &data);
     let query = &request.query;
 
     assert_eq!(query.base_type.as_deref(), Some("Gold Ring"));
@@ -117,7 +117,7 @@ fn a_unique_searches_by_name_and_base() {
     let Some((data, item)) = item("en", "unique_belt.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the belt can be searched");
+    let request = build_query(&item, "Covens", &data);
     let query = &request.query;
 
     assert_eq!(query.name.as_deref(), Some("Headhunter"));
@@ -138,7 +138,7 @@ fn a_gem_searches_its_level_and_quality() {
     let Some((data, item)) = item("en", "gem.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the gem can be searched");
+    let request = build_query(&item, "Covens", &data);
     let query = &request.query;
 
     assert_eq!(query.base_type.as_deref(), Some("Fireball"));
@@ -148,15 +148,56 @@ fn a_gem_searches_its_level_and_quality() {
     assert_eq!(misc["quality"].min, Some(20.0));
 }
 
+/// A divination card is an ordinary item search: its name is the `type`, and there is no rarity
+/// filter because the trade site has no rarity for cards.
 #[test]
-fn currency_is_reported_as_unsupported() {
-    let Some((data, item)) = item("en", "currency.txt") else {
+fn a_divination_card_is_searched_by_name() {
+    let Some((data, item)) = item("en", "divination_card.txt") else {
         return;
     };
-    let error =
-        build_query(&item, "Covens", &data).expect_err("currency is not searched as an item");
-    assert!(matches!(error, BuildError::Unsupported(_)));
-    assert!(error.to_string().contains("bulk exchange"));
+    let request = build_query(&item, "Covens", &data);
+    let query = &request.query;
+
+    assert_eq!(query.base_type.as_deref(), Some("The Doctor"));
+    assert!(query.name.is_none());
+    assert!(
+        !query
+            .filters
+            .groups
+            .get("type_filters")
+            .is_some_and(|group| group.filters.contains_key("rarity")),
+        "cards have no rarity on the trade site"
+    );
+    assert_eq!(
+        query.filters.groups["trade_filters"].filters["price"]
+            .option
+            .as_deref(),
+        Some("chaos_divine")
+    );
+}
+
+/// An untagged stackable (one the site sells but does not list in the bulk section) is still a
+/// normal item search by its type, rather than an error.
+#[test]
+fn an_untagged_stackable_is_searched_by_type() {
+    let Some((data, _)) = item("en", "currency.txt") else {
+        return;
+    };
+    let text = "\
+Item Class: Stackable Currency
+Rarity: Currency
+Albino Rhoa Feather
+--------
+Stack Size: 1/10
+";
+    let item = pt_item::parse(text, &data).expect("the feather parses");
+    assert_eq!(item.info.trade_tag, None);
+
+    let request = build_query(&item, "Covens", &data);
+    assert_eq!(
+        request.query.base_type.as_deref(),
+        Some("Albino Rhoa Feather")
+    );
 }
 
 #[test]
@@ -164,7 +205,7 @@ fn a_short_link_group_is_not_filtered() {
     let Some((data, item)) = item("en", "six_link.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data);
     // "B-B-W-W G" is a four-link, and white sockets are only filtered on request.
     assert!(!request.query.filters.groups.contains_key("socket_filters"));
 }
@@ -174,7 +215,7 @@ fn a_six_link_becomes_a_link_filter() {
     let Some((data, item)) = item("en", "linked_armour.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data);
     let sockets = &request.query.filters.groups["socket_filters"].filters;
     assert_eq!(sockets["links"].min, Some(6.0));
 }
@@ -184,7 +225,7 @@ fn the_body_serialises_the_way_the_trade_site_expects() {
     let Some((data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the ring can be searched");
+    let request = build_query(&item, "Covens", &data);
     let json = serde_json::to_value(&request).expect("serialises");
 
     assert_eq!(json["sort"]["price"], "asc");
@@ -240,7 +281,7 @@ fn the_panel_edits_become_filters() {
         .expect("the ring prints fire resistance");
     fire.min = Some(30.0);
 
-    let request = build_query_with(&item, "Covens", &choices).expect("the ring can be searched");
+    let request = build_query_with(&item, "Covens", &choices);
     let stats = stat_filters(&request);
 
     assert!(
@@ -256,7 +297,7 @@ fn the_panel_edits_become_filters() {
 
     // A fresh capture asks for the totals instead of the lines they sum, so the same item searched
     // with the defaults carries the two pseudo filters and none of the four printed lines.
-    let request = build_query(&item, "Covens", &data).expect("the ring can be searched");
+    let request = build_query(&item, "Covens", &data);
     assert_eq!(
         stat_filters(&request),
         vec![
@@ -319,8 +360,7 @@ Mirrored
         &pt_trade::stat_choices(&helm),
         &pt_trade::property_choices(&helm),
         &pseudo,
-    )
-    .expect("the helmet can be searched");
+    );
     let stats = stat_filters(&request);
 
     assert!(
@@ -401,8 +441,7 @@ fn advanced_mod_types_keep_their_id_family() {
         &pt_trade::stat_choices(&item),
         &pt_trade::property_choices(&item),
         &[],
-    )
-    .expect("the ring can be searched");
+    );
 
     let stats = stat_filters(&request);
     for family in ["implicit.", "crafted.", "fractured."] {
@@ -425,7 +464,7 @@ fn a_cleared_range_searches_the_stat_alone() {
         choice.max = None;
     }
 
-    let request = build_query_with(&item, "Covens", &choices).expect("the ring can be searched");
+    let request = build_query_with(&item, "Covens", &choices);
     for (id, min, max) in stat_filters(&request) {
         assert_eq!((min, max), (None, None), "{id} still filters a roll");
     }
@@ -438,7 +477,7 @@ fn the_property_block_becomes_defence_filters() {
     let Some((data, item)) = item("ru", "magic_body_armour.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data);
     let armour = &request.query.filters.groups["armour_filters"].filters;
 
     assert_eq!(armour["ar"].min, Some(378.0));
@@ -454,7 +493,7 @@ fn a_weapon_searches_its_dps() {
     let Some((data, item)) = item("en", "rare_axe.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the axe can be searched");
+    let request = build_query(&item, "Covens", &data);
     let weapon = &request.query.filters.groups["weapon_filters"].filters;
 
     // (250 + 50) * 1.5 = 450, and 250 * 1.5 = 375, both relaxed by 10%.
@@ -471,7 +510,7 @@ fn whole_numbers_are_written_as_integers() {
     let Some((data, item)) = item("en", "linked_armour.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data);
     let json = serde_json::to_value(&request).expect("serialises");
 
     assert_eq!(
@@ -506,8 +545,7 @@ fn item_level_is_an_optional_property_filter() {
         &pt_trade::stat_choices(&item),
         &properties,
         &[],
-    )
-    .expect("the ring can be searched");
+    );
     assert!(
         !request.query.filters.groups.contains_key("misc_filters") || {
             let misc = &request.query.filters.groups["misc_filters"].filters;
@@ -522,8 +560,7 @@ fn item_level_is_an_optional_property_filter() {
         &pt_trade::stat_choices(&item),
         &properties,
         &[],
-    )
-    .expect("the ring can be searched");
+    );
     let misc = &request.query.filters.groups["misc_filters"].filters;
     assert_eq!(misc["ilvl"].min, Some(82.0));
 }
