@@ -1,0 +1,16 @@
+Item Class: Skill Gems
+Rarity: Gem
+Fireball
+--------
+Level: 20
+Quality: +20% (augmented)
+--------
+Cast Time: 0.75 sec
+--------
+Projectile, Spell, AoE, Fire
+Level: 20
+Cost: 25 Mana
+--------
+Deals 1096 to 1644 Fire Damage
+--------
+Place into an item socket of the right colour to gain this skill. Right click to remove from a socket.

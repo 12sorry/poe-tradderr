@@ -1,0 +1,206 @@
+//! Integration tests over the fixture corpus in `tests/items/<lang>/`.
+//!
+//! Each fixture is real item text in the shape the game copies. The expectations are written out
+//! per file instead of being derived from the parser, so a regression shows up as a diff rather than
+//! as silently agreeing with itself.
+
+use std::path::{Path, PathBuf};
+
+use pt_data::Data;
+use pt_item::{Corruption, Influence, Item, ParseError, Rarity, Sockets, StackSize};
+
+fn data_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
+}
+
+fn items_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/items")
+}
+
+/// Loads the game data for `lang`, skipping the test when the gitignored snapshot is absent.
+fn data(lang: &str) -> Option<Data> {
+    if !data_root().join(lang).join("items.ndjson").exists() {
+        return None;
+    }
+    Some(Data::load(data_root(), lang).expect("the snapshot loads"))
+}
+
+fn parse(lang: &str, name: &str) -> Option<Item> {
+    let data = data(lang)?;
+    let path = items_root().join(lang).join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("cannot read {}: {error}", path.display());
+    });
+    Some(pt_item::parse(&text, &data).unwrap_or_else(|error| {
+        panic!("{} does not parse: {error}", path.display());
+    }))
+}
+
+#[test]
+fn rare_ring_english() {
+    let Some(item) = parse("en", "rare_ring.txt") else {
+        return;
+    };
+
+    assert_eq!(item.rarity, Some(Rarity::Rare));
+    assert_eq!(item.name, "Doom Glance");
+    assert_eq!(item.base_type.as_deref(), Some("Gold Ring"));
+    assert_eq!(item.info.ref_name, "Gold Ring");
+    assert_eq!(item.category.as_deref(), Some("Ring"));
+    assert_eq!(item.item_level, Some(82));
+    assert_eq!(item.corruption, Some(Corruption { twice: false }));
+    assert_eq!(item.influences, []);
+    let stats: Vec<(&str, f64)> = item
+        .mods
+        .iter()
+        .flat_map(|modifier| &modifier.stats)
+        .map(|stat| {
+            (
+                stat.stat.as_str(),
+                stat.roll.map(|roll| roll.value).unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        stats.contains(&("+# to maximum Life", 72.0)),
+        "explicit modifiers are matched: {stats:?}"
+    );
+    assert!(
+        stats.contains(&("+#% to all Elemental Resistances", 18.0)),
+        "the implicit is matched too: {stats:?}"
+    );
+}
+
+#[test]
+fn rare_ring_russian() {
+    let Some(item) = parse("ru", "rare_ring.txt") else {
+        return;
+    };
+
+    assert_eq!(item.rarity, Some(Rarity::Rare));
+    assert_eq!(item.base_type.as_deref(), Some("Золотое кольцо"));
+    // Both languages resolve to the same database record, which is what the trade query needs.
+    assert_eq!(item.info.ref_name, "Gold Ring");
+    assert_eq!(item.category.as_deref(), Some("Ring"));
+    assert_eq!(item.item_level, Some(82));
+    assert_eq!(item.corruption, Some(Corruption { twice: false }));
+}
+
+#[test]
+fn unique_belt_english_and_russian() {
+    let Some(english) = parse("en", "unique_belt.txt") else {
+        return;
+    };
+    assert_eq!(english.rarity, Some(Rarity::Unique));
+    assert_eq!(english.search_name(), "Headhunter");
+    assert_eq!(english.info.ref_name, "Headhunter");
+    assert_eq!(english.category.as_deref(), Some("Belt"));
+
+    let Some(russian) = parse("ru", "unique_belt.txt") else {
+        return;
+    };
+    assert_eq!(russian.rarity, Some(Rarity::Unique));
+    assert_eq!(russian.info.ref_name, "Abberath's Hooves");
+    assert_eq!(russian.category.as_deref(), Some("Boots"));
+    assert_eq!(russian.item_level, Some(80));
+}
+
+#[test]
+fn gem_level_and_quality() {
+    let Some(english) = parse("en", "gem.txt") else {
+        return;
+    };
+    assert_eq!(english.category.as_deref(), Some("Gem"));
+    assert_eq!(english.info.namespace, "GEM");
+    assert_eq!(english.gem_level, Some(20));
+    assert_eq!(english.quality, Some(20));
+
+    let Some(russian) = parse("ru", "gem.txt") else {
+        return;
+    };
+    assert_eq!(russian.info.ref_name, "Fireball");
+    assert_eq!(russian.gem_level, Some(20));
+    assert_eq!(russian.quality, Some(20));
+}
+
+#[test]
+fn currency_stack_size() {
+    let Some(english) = parse("en", "currency.txt") else {
+        return;
+    };
+    assert_eq!(english.category.as_deref(), Some("Currency"));
+    assert_eq!(english.info.ref_name, "Chaos Orb");
+    assert_eq!(english.info.trade_tag.as_deref(), Some("chaos"));
+    assert_eq!(
+        english.stack_size,
+        Some(StackSize {
+            value: 123,
+            max: 10
+        })
+    );
+
+    let Some(russian) = parse("ru", "currency.txt") else {
+        return;
+    };
+    assert_eq!(russian.info.ref_name, "Chaos Orb");
+    assert_eq!(
+        russian.stack_size,
+        Some(StackSize {
+            value: 123,
+            max: 10
+        })
+    );
+}
+
+#[test]
+fn quality_and_sockets() {
+    let Some(item) = parse("en", "six_link.txt") else {
+        return;
+    };
+    assert_eq!(item.quality, Some(20));
+    assert_eq!(
+        item.sockets,
+        Some(Sockets {
+            white: 2,
+            linked: None
+        })
+    );
+    assert_eq!(item.item_level, Some(86));
+}
+
+#[test]
+fn influence_and_state_markers() {
+    let Some(data) = data("en") else {
+        return;
+    };
+    let text = "\
+Item Class: Helmets
+Rarity: Rare
+Corpse Crown
+Hubris Circlet
+--------
+Item Level: 84
+--------
++50 to maximum Life
+--------
+Shaper Item
+Crusader Item
+--------
+Mirrored
+";
+    let item = pt_item::parse(text, &data).expect("the helmet parses");
+    assert_eq!(item.influences, [Influence::Shaper, Influence::Crusader]);
+    assert!(item.is_mirrored);
+    assert_eq!(item.item_level, Some(84));
+}
+
+#[test]
+fn text_truncated_before_the_name_is_rejected() {
+    let Some(data) = data("en") else {
+        return;
+    };
+    assert_eq!(
+        pt_item::parse("Item Class: Rings\nRarity: Rare\n", &data).err(),
+        Some(ParseError::TruncatedNamePlate)
+    );
+}

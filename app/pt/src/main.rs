@@ -1,11 +1,13 @@
 //! Native Linux overlay for Path of Exile.
 //!
-//! This is the M0 spike: a layer-shell panel on top of the game, which can send `Ctrl+C` to the
-//! game through XTest and read the item text the game puts into the clipboard.
+//! A layer-shell panel on top of the game: `Ctrl+D` (or the button) sends `Ctrl+C` to the game,
+//! reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
 mod tray;
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Color, Element, Font, Length, Subscription, Task};
@@ -14,8 +16,10 @@ use iced_exwlshell::layershell::application;
 use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize};
 use iced_exwlshell::settings::LayerShellSettings;
 use iced_exwlshell::to_layer_message;
+use pt_data::Data;
 use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
+use pt_item::Item;
 
 const GAME_TITLE: &str = "Path of Exile";
 /// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
@@ -35,10 +39,10 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    match std::env::args().nth(1) {
-        Some(flag) if flag == "--status" || flag == "--capture-once" => {
-            return run_headless(&flag);
-        }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--status" | "--capture-once") => return run_headless(&args),
+        Some("--parse") => return run_parse(&args),
         Some(other) => anyhow::bail!("unknown argument {other:?}"),
         None => {}
     }
@@ -59,7 +63,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Command line entry points that exercise the host without starting the overlay.
-fn run_headless(argument: &str) -> anyhow::Result<()> {
+fn run_headless(args: &[String]) -> anyhow::Result<()> {
     let mut host = Host::connect(GAME_TITLE)?;
     let display = host.display().to_owned();
     {
@@ -77,7 +81,7 @@ fn run_headless(argument: &str) -> anyhow::Result<()> {
     }
     println!("focused: {}", host.is_game_focused()?);
 
-    if argument == "--status" {
+    if args[0] == "--status" {
         return Ok(());
     }
 
@@ -87,9 +91,111 @@ fn run_headless(argument: &str) -> anyhow::Result<()> {
         captured.text.len(),
         captured.language
     );
+    match parse_item(&captured.text, captured.language) {
+        Ok(item) => print_item(&item),
+        Err(error) => println!("parsed: {error}"),
+    }
     println!("--- item text ---");
     println!("{}", captured.text);
     Ok(())
+}
+
+/// `--parse <file> [lang]`: parses item text from disk, no game and no X11 needed.
+fn run_parse(args: &[String]) -> anyhow::Result<()> {
+    let Some(path) = args.get(1) else {
+        anyhow::bail!("usage: poetradderr --parse <item.txt> [lang]");
+    };
+    let lang = args.get(2).map(String::as_str).unwrap_or("en");
+    let text = std::fs::read_to_string(path)?;
+    let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
+    print_item(&item);
+    Ok(())
+}
+
+fn print_item(item: &Item) {
+    println!("name       {}", item.name);
+    println!("base       {}", item.base_type.as_deref().unwrap_or("-"));
+    println!("rarity     {:?}", item.rarity);
+    println!("category   {}", item.category.as_deref().unwrap_or("-"));
+    println!("ref        {}", item.info.ref_name);
+    println!("item level {:?}", item.item_level);
+    println!("quality    {:?}", item.quality);
+    println!("stack      {:?}", item.stack_size);
+    println!("sockets    {:?}", item.sockets);
+    println!("influences {:?}", item.influences);
+    for modifier in &item.mods {
+        println!("{:?} modifiers:", modifier.kind);
+        for stat in &modifier.stats {
+            let roll = stat.roll.map(|roll| roll.value);
+            println!(
+                "  {:<45} {:<10} {:?}",
+                stat.display(),
+                format!("{roll:?}"),
+                stat.trade
+                    .ids
+                    .get(modifier.kind.as_str())
+                    .map(|ids| ids.join(","))
+                    .unwrap_or_default()
+            );
+        }
+        for line in &modifier.unknown {
+            println!("  ? {line}");
+        }
+    }
+}
+
+/// The game data is loaded once per client language, because the player can switch languages.
+static GAME_DATA: OnceLock<Mutex<HashMap<String, Arc<Data>>>> = OnceLock::new();
+
+/// Parses item text in the client language it was copied in.
+fn parse_item(text: &str, lang: &str) -> Result<Item, String> {
+    let data = game_data(lang)?;
+    pt_item::parse(text, &data).map_err(|error| error.to_string())
+}
+
+fn game_data(lang: &str) -> Result<Arc<Data>, String> {
+    let cache = GAME_DATA.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(data) = cache.get(lang) {
+        return Ok(Arc::clone(data));
+    }
+
+    let root = data_root();
+    let data = Arc::new(
+        Data::load(&root, lang)
+            .map_err(|error| format!("cannot load game data from {}: {error}", root.display()))?,
+    );
+    cache.insert(lang.to_owned(), Arc::clone(&data));
+    Ok(data)
+}
+
+/// Where `cargo data-sync` put the snapshots. `PT_DATA_DIR` wins, then `./data` (running from the
+/// repository), then `data` next to the executable (packaged layout).
+fn data_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PT_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+
+    let local = PathBuf::from("data");
+    if has_snapshot(&local) {
+        return local;
+    }
+
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned))
+    {
+        let next_to_exe = dir.join("data");
+        if has_snapshot(&next_to_exe) {
+            return next_to_exe;
+        }
+    }
+
+    local
+}
+
+fn has_snapshot(dir: &Path) -> bool {
+    dir.join("en/items.ndjson").exists()
 }
 
 /// What the panel knows about the game right now.
@@ -112,6 +218,9 @@ struct App {
     connection_error: Option<String>,
     snapshot: Option<GameSnapshot>,
     captured: Option<CapturedItem>,
+    /// The captured text after `pt-item` read it. The error is kept rather than dropped so the
+    /// panel can say what went wrong with the text it just got.
+    parsed: Option<Result<Item, String>>,
     status: String,
     busy: bool,
     /// Whether the panel is mapped and clickable. Hiding keeps the surface alive but makes it
@@ -151,6 +260,7 @@ impl App {
             connection_error: None,
             snapshot: None,
             captured: None,
+            parsed: None,
             status: String::new(),
             busy: false,
             visible: true,
@@ -268,14 +378,19 @@ impl App {
                 }
                 match outcome.captured {
                     Ok(captured) => {
-                        self.status = format!(
-                            "captured {} bytes, client language {}",
-                            captured.text.len(),
-                            captured.language
-                        );
+                        let parsed = parse_item(&captured.text, captured.language);
+                        self.status = match &parsed {
+                            Ok(item) => format!("{} - {}", item.name, item.category_hint()),
+                            Err(error) => error.clone(),
+                        };
+                        self.parsed = Some(parsed);
                         self.captured = Some(captured);
                     }
-                    Err(error) => self.status = error,
+                    Err(error) => {
+                        self.status = error;
+                        self.parsed = None;
+                        self.captured = None;
+                    }
                 }
                 Task::none()
             }
@@ -306,41 +421,76 @@ impl App {
 
         let header = column![
             text("Poe Traderr").size(22),
-            text("M0 spike: layer-shell overlay + X11 game access").size(12),
+            text("Ctrl+D in game to check the item under the cursor").size(12),
         ]
         .spacing(2);
 
-        let body: Element<'_, Message> = match (&self.connection_error, &self.snapshot) {
-            (Some(error), _) => column![
+        // A one-line window summary: small enough to keep, and it is the fastest way to see why a
+        // capture would go to the wrong window.
+        let window_line: Element<'_, Message> = match &self.snapshot {
+            Some(snapshot) => column![
+                row![
+                    text(snapshot.title.clone()).size(11),
+                    text(format!(
+                        "{} · {}x{} at {},{} · {}",
+                        snapshot.display,
+                        snapshot.width,
+                        snapshot.height,
+                        snapshot.x,
+                        snapshot.y,
+                        if snapshot.focused {
+                            "focused"
+                        } else {
+                            "background"
+                        }
+                    ))
+                    .size(11)
+                    .style(iced::widget::text::secondary),
+                    button("Refresh").padding(2).on_press(Message::Refresh),
+                ]
+                .spacing(8),
+                text(format!(
+                    "class {}",
+                    snapshot.class.as_deref().unwrap_or("-")
+                ))
+                .size(10)
+                .style(iced::widget::text::secondary),
+            ]
+            .spacing(1)
+            .into(),
+            None => row![
+                text("no game window yet")
+                    .size(11)
+                    .style(iced::widget::text::secondary),
+                button("Look again").padding(2).on_press(Message::Reconnect),
+            ]
+            .spacing(8)
+            .into(),
+        };
+
+        let body: Element<'_, Message> = match &self.connection_error {
+            Some(error) => column![
                 text("game window not found").size(14),
                 text(error).size(12).font(Font::MONOSPACE),
                 button("Look again").on_press(Message::Reconnect),
             ]
             .spacing(8)
             .into(),
-            (None, Some(snapshot)) => column![
-                field("display", snapshot.display.clone()),
-                field("window", snapshot.title.clone()),
-                field(
-                    "class",
-                    snapshot.class.clone().unwrap_or_else(|| String::from("-"))
-                ),
-                field(
-                    "geometry",
-                    format!(
-                        "{}x{} at {},{}",
-                        snapshot.width, snapshot.height, snapshot.x, snapshot.y
-                    ),
-                ),
-                field("focused", snapshot.focused.to_string()),
-            ]
-            .spacing(4)
-            .into(),
-            (None, None) => text("connecting...").size(12).into(),
+            None => match &self.parsed {
+                Some(Ok(item)) => item_view(item),
+                Some(Err(error)) => column![
+                    text("cannot read the item text").size(14),
+                    text(error).size(12),
+                ]
+                .spacing(6)
+                .into(),
+                None => text("no item captured yet").size(12).into(),
+            },
         };
 
+        let body = scrollable(container(body).width(Length::Fill).padding(8)).height(Length::Fill);
+
         let controls = row![
-            button("Refresh").on_press(Message::Refresh),
             button(if self.busy {
                 "Capturing..."
             } else {
@@ -352,29 +502,16 @@ impl App {
         ]
         .spacing(8);
 
-        let captured_view: Element<'_, Message> = match &self.captured {
-            Some(captured) => scrollable(
-                container(text(&captured.text).font(Font::MONOSPACE).size(12))
-                    .width(Length::Fill)
-                    .padding(8),
-            )
-            .height(Length::Fill)
-            .into(),
-            None => container(text("no item captured yet").size(12))
-                .height(Length::Fill)
-                .into(),
-        };
-
         container(
             column![
                 header,
+                window_line,
                 body,
                 text(&self.status).size(12),
                 controls,
-                text("Ctrl+D in game - price check   Esc - hide   Ctrl+Q - quit")
+                text("Esc - hide   Ctrl+Q - quit")
                     .size(11)
                     .style(iced::widget::text::secondary),
-                captured_view
             ]
             .spacing(12)
             .padding(16),
@@ -459,6 +596,69 @@ fn field(label: &'static str, value: String) -> Element<'static, Message> {
     ]
     .spacing(8)
     .into()
+}
+
+/// The parsed item: name plate, the values the trade query will use, and the remaining lines.
+fn item_view(item: &Item) -> Element<'_, Message> {
+    let name = column![
+        text(item.name.clone()).size(20),
+        text(item.category_hint())
+            .size(12)
+            .style(iced::widget::text::secondary),
+    ]
+    .spacing(2);
+
+    let mut properties =
+        column![field("base", item.base_type.clone().unwrap_or_default())].spacing(2);
+    if let Some(level) = item.item_level {
+        properties = properties.push(field("item level", level.to_string()));
+    }
+    if let Some(quality) = item.quality {
+        properties = properties.push(field("quality", format!("{quality}%")));
+    }
+    if let Some(level) = item.gem_level {
+        properties = properties.push(field("gem level", level.to_string()));
+    }
+    if let Some(stack) = item.stack_size {
+        properties = properties.push(field("stack", format!("{}/{}", stack.value, stack.max)));
+    }
+    if !item.influences.is_empty() {
+        let names: Vec<&str> = item
+            .influences
+            .iter()
+            .map(|influence| influence.trade_name())
+            .collect();
+        properties = properties.push(field("influences", names.join(", ")));
+    }
+
+    let mut lines = column![].spacing(2);
+    for modifier in &item.mods {
+        for stat in &modifier.stats {
+            let line = text(stat.display()).size(12).font(Font::MONOSPACE);
+            let line = if modifier.kind == pt_item::ModifierType::Implicit {
+                line.style(iced::widget::text::secondary)
+            } else {
+                line
+            };
+            lines = lines.push(line);
+        }
+        for unknown in &modifier.unknown {
+            lines = lines.push(
+                text(unknown.clone())
+                    .size(11)
+                    .style(iced::widget::text::secondary),
+            );
+        }
+    }
+    for line in item.leftover_lines() {
+        lines = lines.push(
+            text(line.to_owned())
+                .size(11)
+                .style(iced::widget::text::secondary),
+        );
+    }
+
+    column![name, properties, lines].spacing(10).into()
 }
 
 fn snapshot(host: &mut Host) -> GameSnapshot {

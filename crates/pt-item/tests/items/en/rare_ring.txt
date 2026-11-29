@@ -1,0 +1,18 @@
+Item Class: Rings
+Rarity: Rare
+Doom Glance
+Gold Ring
+--------
+Requirements:
+Level: 64
+--------
+Item Level: 82
+--------
++18% to all Elemental Resistances (implicit)
+--------
++72 to maximum Life
++45% to Fire Resistance
++38% to Cold Resistance
++15% increased Rarity of Items found
+--------
+Corrupted

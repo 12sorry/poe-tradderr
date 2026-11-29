@@ -1,0 +1,7 @@
+Item Class: Stackable Currency
+Rarity: Currency
+Chaos Orb
+--------
+Stack Size: 123/10
+--------
+Reforges a rare item with new random modifiers

@@ -1,0 +1,15 @@
+Item Class: Belts
+Rarity: Unique
+Headhunter
+Leather Belt
+--------
+Requirements:
+Level: 40
+--------
+Item Level: 80
+--------
++40 to maximum Life
+--------
+Cannot be Knocked Back
+--------
+Has 1 Abyssal Socket

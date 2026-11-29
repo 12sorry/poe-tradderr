@@ -34,7 +34,14 @@ cargo build
 cargo run -p poetradderr          # overlay + tray icon
 cargo run -p poetradderr -- --status        # print the game window it found
 cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
+cargo run -p poetradderr -- --parse item.txt [lang]  # parse item text from disk, no game needed
 ```
+
+The panel shows what the parser made of the captured item: name, base type, the properties the trade query will use,
+and every modifier line with the stat it resolved to. `--parse` prints the same plus the trade ids.
+
+Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` into `data/` (`PT_DATA_DIR`
+overrides the location; otherwise `./data` and then `data/` next to the executable are tried).
 
 Hotkeys:
 

@@ -46,14 +46,48 @@ Verified while building the M0 spike:
 | Tray integration | `ksni` (StatusNotifierItem) works with quickshell and KDE trays; `Activate` toggles the panel. |
 | Can a global hotkey be grabbed while the game has focus? | Not with `XGrabKey` — Wine holds an active keyboard grab. XInput2 raw key events do arrive, and they leave the key to the game. |
 
+## Item parsing
+
+Two crates, split so the game data can be tested without the parser:
+
+- `pt-data` reads `data/<lang>/`: `items.ndjson` (base types, uniques, gems, …), `stats.ndjson` (trade stats and
+  matcher strings) and `client_strings.js`. The last one is a JavaScript object literal upstream feeds to the browser,
+  so it has a small parser of its own (single-quoted strings, regex literals, arrays) instead of a JSON conversion step.
+  Lookups are plain hash maps: 4.7k items and 9.9k stats are small enough that upstream's FNV binary-search indexes
+  would only add a generator.
+- `pt-item` turns copied text into an `Item`: section split, name plate, base type resolution, item level, quality,
+  sockets, stack size, influences, state markers, then modifier matching.
+
+Everything literal comes from `client_strings.js`, so `en`, `ru`, `cmn-Hant` and `ko` are handled by the same code.
+
+Modifier matching is a port of `renderer/src/parser/stat-translations.ts`: replace the numbers in a line with `#`, try
+variants that keep some numbers literal, look the result up in the stat matchers filtered by modifier type, then read
+the roll (with the `min(1-10)` range notation and legacy-roll detection). Multi-line modifiers are matched by trying
+spans of increasing length. Stat groups (one printed line, several trade stats) are resolved by item category, by
+value, or by merging the trade ids, depending on the group's `resolve.strat`.
+
+Measured on the real snapshots (release build): 28 ms to load `en`, 12 µs per item parse. Data is loaded once per
+client language and cached.
+
+Known gaps, in the order they matter:
+
+| Gap | Effect |
+|---|---|
+| The implicit marker `(implicit)` is hardcoded in English, exactly like upstream. Whether the `ru` client writes it in English is unverified. | A localized marker would leave implicit mods as unknown lines. |
+| Crafted and fractured mods carry no marker in plain copied text (upstream gets them from advanced mod descriptions). | Those mods are searched as explicit ones. |
+| Advanced mod descriptions (`{ ... }` blocks with tier and tags) are not parsed yet. | No tier/tag data, and veiled mods are only recognised by their `Veiled Prefix`/`Veiled Suffix` lines. |
+| Pseudo stats (total resistance, total life, …) are not computed. | The trade query will not include them until M3. |
+
 ## Milestones
 
 - **M0 — spike (done)**: layer-shell panel over the game, game window discovery, XTest `Ctrl+C`, X11 clipboard read and
   write, global `Ctrl+D` hotkey (XInput2 raw events), tray icon (show/hide/quit), headless `--status` /
   `--capture-once` entry points, dev probes (`clipboard_probe`, `xtest_probe`, `grab_probe`, `rawkey_probe`,
   `hotkey_probe`).
-- **M1 — data and parser**: `cargo data-sync` (done), Rust port of `renderer/src/parser` (2534 lines), one-time oracle
-  from the TypeScript parser to diff against.
+- **M1 — data and parser (in progress)**: `cargo data-sync`, `pt-data` (items, stats, client strings), `pt-item`
+  (sections, name plate, base type, properties, flags, modifier/stat matching), fixture corpus in `en` and `ru`,
+  `--parse <file> [lang]` entry point. Still missing: advanced mod descriptions, pseudo stats, the remaining
+  item-specific section parsers, and the oracle diff against the TypeScript parser.
 - **M2 — trade and MVP UI**: item → search request → results list in a layer surface, `xdg-open` for the trade site.
 - **M3 — price-check parity**: filters (3274 lines), stat matching, advanced mod descriptions.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.

@@ -1,0 +1,868 @@
+//! Item text parser.
+//!
+//! Path of Exile copies an item as a plain-text block: a name plate followed by sections separated
+//! by `--------`. This crate turns that text into a structured [`Item`], resolving the base type
+//! against the game data ([`pt_data::Data`]).
+//!
+//! The parser follows the upstream one (`renderer/src/parser/Parser.ts`) step by step, so the two can
+//! be diffed while the rest of the pipeline is ported. It handles the name plate, base type
+//! resolution, item level, quality, sockets, stack size, influences, the "state" markers (corrupted,
+//! mirrored, split, …) and modifier matching against the trade stats ([`stats`]).
+//!
+//! Item text is localized, so every literal comes from `client_strings.js` rather than from this
+//! crate. That is what makes the parser work for `ru`, `cmn-Hant` and `ko` without special cases.
+
+pub mod stats;
+
+use std::fmt;
+
+use pt_data::{BaseType, ClientStrings, Data};
+
+pub use stats::{MatchedStat, Modifier, ModifierType, Roll};
+
+/// What the game prints on the rarity line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rarity {
+    Normal,
+    Magic,
+    Rare,
+    Unique,
+}
+
+impl Rarity {
+    /// The name the trade site uses in `filters.type_filters.filters.rarity`.
+    pub fn trade_name(self) -> &'static str {
+        match self {
+            Rarity::Normal => "normal",
+            Rarity::Magic => "magic",
+            Rarity::Rare => "rare",
+            Rarity::Unique => "unique",
+        }
+    }
+
+    /// The name the game prints on the rarity line, in English.
+    pub fn label(self) -> &'static str {
+        match self {
+            Rarity::Normal => "Normal",
+            Rarity::Magic => "Magic",
+            Rarity::Rare => "Rare",
+            Rarity::Unique => "Unique",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Influence {
+    Crusader,
+    Elder,
+    Hunter,
+    Redeemer,
+    Shaper,
+    Warlord,
+}
+
+impl Influence {
+    /// The key the trade site uses in `filters.misc_filters.filters.influence`.
+    pub fn trade_name(self) -> &'static str {
+        match self {
+            Influence::Crusader => "crusader",
+            Influence::Elder => "elder",
+            Influence::Hunter => "hunter",
+            Influence::Redeemer => "redeemer",
+            Influence::Shaper => "shaper",
+            Influence::Warlord => "warlord",
+        }
+    }
+}
+
+/// How corrupt the item is. `twice` is the "Twice Corrupted" marker from the current league.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Corruption {
+    pub twice: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sockets {
+    /// Number of white sockets, which the trade filter asks for separately.
+    pub white: usize,
+    /// Longest link, only reported for 5 and 6 (the values the trade site has filters for).
+    pub linked: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackSize {
+    pub value: u32,
+    pub max: u32,
+}
+
+/// A parsed item.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub rarity: Option<Rarity>,
+    /// Trade category, e.g. `Ring` or `Two-Handed Axe`.
+    pub category: Option<String>,
+    pub name: String,
+    pub base_type: Option<String>,
+    /// The database record the item was resolved to.
+    pub info: BaseType,
+    pub item_level: Option<u32>,
+    pub quality: Option<i32>,
+    pub gem_level: Option<u32>,
+    pub stack_size: Option<StackSize>,
+    pub sockets: Option<Sockets>,
+    pub influences: Vec<Influence>,
+    pub is_unidentified: bool,
+    pub corruption: Option<Corruption>,
+    pub is_unmodifiable: bool,
+    pub is_mirrored: bool,
+    pub is_split: bool,
+    pub is_synthesised: bool,
+    pub is_fractured: bool,
+    pub is_veiled: bool,
+    pub is_foil: bool,
+    pub talisman_tier: Option<u32>,
+    /// Modifier sections, with each line resolved against the trade stats.
+    pub mods: Vec<Modifier>,
+    /// Sections that are neither properties nor modifiers: requirements, gem help text, flavour.
+    pub leftover_sections: Vec<Vec<String>>,
+    pub raw: String,
+}
+
+impl Item {
+    /// The name to search for: uniques are searched by name, everything else by base type.
+    pub fn search_name(&self) -> &str {
+        match self.rarity {
+            Some(Rarity::Unique) => &self.name,
+            _ => self.base_type.as_deref().unwrap_or(&self.name),
+        }
+    }
+
+    /// A short human label, e.g. `Rare Ring` or `Unique Belt`.
+    pub fn category_hint(&self) -> String {
+        match (self.rarity, self.category.as_deref()) {
+            (Some(rarity), Some(category)) => format!("{} {category}", rarity.label()),
+            (Some(rarity), None) => rarity.label().to_owned(),
+            (None, Some(category)) => category.to_owned(),
+            (None, None) => String::from("Item"),
+        }
+    }
+
+    /// Every line the structural parsers did not claim, in the order the game printed them.
+    pub fn leftover_lines(&self) -> impl Iterator<Item = &str> {
+        self.leftover_sections
+            .iter()
+            .flat_map(|section| section.iter().map(String::as_str))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// The text is not item text at all (no `Item Class:` line).
+    NotAnItem,
+    /// The name plate is cut off: the game always prints at least a name.
+    TruncatedNamePlate,
+    /// Item text the parser recognised but could not resolve to a base type.
+    UnknownItem { name: String },
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ParseError::NotAnItem => f.write_str("the clipboard does not contain item text"),
+            ParseError::TruncatedNamePlate => f.write_str("the item name is missing"),
+            ParseError::UnknownItem { name } => {
+                write!(
+                    f,
+                    "unknown base type {name:?}; game data is probably outdated"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parses one item block.
+pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
+    let strings = data.strings();
+    let mut sections = to_sections(text);
+
+    if sections.is_empty() {
+        return Err(ParseError::NotAnItem);
+    }
+
+    // Items the character cannot use carry an extra line, and the game moves the name plate down.
+    let cannot_use = strings.text("CANNOT_USE_ITEM").ok();
+    if sections[0].get(2).map(String::as_str) == cannot_use {
+        sections[0].pop();
+        let first = std::mem::take(&mut sections[0]);
+        sections[1].splice(0..0, first);
+        sections.remove(0);
+    }
+    if sections.is_empty() {
+        return Err(ParseError::NotAnItem);
+    }
+
+    let mut item = Item {
+        rarity: None,
+        category: None,
+        name: String::new(),
+        base_type: None,
+        info: BaseType {
+            name: String::new(),
+            ref_name: String::new(),
+            namespace: String::new(),
+            icon: String::new(),
+            w: None,
+            h: None,
+            trade_tag: None,
+            exchangeable: false,
+            craftable: None,
+            unique: None,
+            gem: None,
+            disc: None,
+        },
+        item_level: None,
+        quality: None,
+        gem_level: None,
+        stack_size: None,
+        sockets: None,
+        influences: Vec::new(),
+        is_unidentified: false,
+        corruption: None,
+        is_unmodifiable: false,
+        is_mirrored: false,
+        is_split: false,
+        is_synthesised: false,
+        is_fractured: false,
+        is_veiled: false,
+        is_foil: false,
+        talisman_tier: None,
+        mods: Vec::new(),
+        leftover_sections: Vec::new(),
+        raw: text.to_owned(),
+    };
+
+    parse_name_plate(&mut sections[0], &mut item, strings)?;
+    sections.remove(0);
+
+    resolve_base_type(&mut item, data)?;
+
+    let mut leftover = Vec::new();
+    let mut mods = Vec::new();
+    for section in &sections {
+        if item.quality.is_none() {
+            // Equipment prints "Quality: +20% (augmented)" next to its defence values; the section
+            // itself is still needed for the armour/weapon numbers, so only the value is taken.
+            item.quality = quality_of(section, strings);
+        }
+        if parse_property_section(section, &mut item, strings) {
+            continue;
+        }
+
+        let (kind, matched, unknown) =
+            stats::match_modifiers(section, data, item.category.as_deref());
+        if matched.is_empty() {
+            // Requirements, gem descriptions and flavour text end up here.
+            leftover.push(section.clone());
+        } else {
+            mods.push(Modifier {
+                kind,
+                stats: matched,
+                unknown,
+            });
+        }
+    }
+    item.mods = mods;
+    item.leftover_sections = leftover;
+
+    Ok(item)
+}
+
+/// Splits the text into sections on the `--------` separators. Blank sections are dropped, which is
+/// what upstream does too: the game never prints a meaningful empty section.
+pub fn to_sections(text: &str) -> Vec<Vec<String>> {
+    let text = text.replace('\u{200b}', ""); // gem icons are zero-width spaces
+
+    let mut lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+
+    let mut sections: Vec<Vec<String>> = vec![Vec::new()];
+    for line in lines {
+        if line == "--------" {
+            sections.push(Vec::new());
+        } else {
+            sections
+                .last_mut()
+                .expect("sections always has at least one entry")
+                .push(line.to_owned());
+        }
+    }
+
+    // Upstream only drops sections with no lines at all; dropping sections that consist of nothing
+    // but empty lines is stricter and costs nothing, since the game never prints an empty section.
+    sections.retain(|section| section.iter().any(|line| !line.is_empty()));
+    sections
+}
+
+fn parse_name_plate(
+    section: &mut Vec<String>,
+    item: &mut Item,
+    strings: &ClientStrings,
+) -> Result<(), ParseError> {
+    let item_class = strings.text("ITEM_CLASS").unwrap_or("Item Class: ");
+    let rarity_prefix = strings.text("RARITY").unwrap_or("Rarity: ");
+
+    let mut lines = section.drain(..);
+    let Some(class) = lines.next() else {
+        return Err(ParseError::NotAnItem);
+    };
+    if !class.starts_with(item_class) {
+        return Err(ParseError::NotAnItem);
+    }
+
+    let mut rarity_text = None;
+    let mut line = lines.next();
+    if let Some(rest) = line
+        .as_deref()
+        .and_then(|line| line.strip_prefix(rarity_prefix))
+    {
+        rarity_text = Some(rest.to_owned());
+        line = lines.next();
+    }
+
+    let Some(name) = line else {
+        return Err(ParseError::TruncatedNamePlate);
+    };
+    item.name = strip_markup(&name);
+
+    if let Some(base) = lines.next() {
+        let base = strip_markup(&base);
+        if !base.is_empty() {
+            item.base_type = Some(base);
+        }
+    }
+
+    item.rarity = match rarity_text.as_deref() {
+        Some(text) if text == strings.text("RARITY_CURRENCY").unwrap_or("Currency") => {
+            item.category = Some(String::from("Currency"));
+            None
+        }
+        Some(text) if text == strings.text("RARITY_DIVCARD").unwrap_or("Divination Card") => {
+            item.category = Some(String::from("Divination Card"));
+            None
+        }
+        Some(text) if text == strings.text("RARITY_GEM").unwrap_or("Gem") => {
+            item.category = Some(String::from("Gem"));
+            None
+        }
+        Some(text) if text == strings.text("RARITY_NORMAL").unwrap_or("Normal") => {
+            Some(Rarity::Normal)
+        }
+        Some(text) if text == strings.text("RARITY_QUEST").unwrap_or("Quest") => {
+            Some(Rarity::Normal)
+        }
+        Some(text) if text == strings.text("RARITY_MAGIC").unwrap_or("Magic") => {
+            Some(Rarity::Magic)
+        }
+        Some(text) if text == strings.text("RARITY_RARE").unwrap_or("Rare") => Some(Rarity::Rare),
+        Some(text) if text == strings.text("RARITY_UNIQUE").unwrap_or("Unique") => {
+            Some(Rarity::Unique)
+        }
+        _ => None,
+    };
+
+    Ok(())
+}
+
+/// Removes the in-game markup the client leaves in copied text, e.g. `<<set:MS>>`.
+fn strip_markup(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+
+    while let Some(start) = rest.find("<<") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find(">>") {
+            Some(end) => rest = &rest[start + end + 2..],
+            None => {
+                // Unbalanced markup: keep it rather than silently eating the name.
+                out.push_str(&rest[start..]);
+                return out;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Upstream `findInDatabase`: which namespace to look in depends on the item.
+fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
+    let category = item.category.as_deref();
+    let candidates: &[BaseType] = match (item.rarity, category) {
+        (_, Some("Divination Card")) => data.item_by_name("DIVINATION_CARD", &item.name),
+        (_, Some("Captured Beast")) => data.item_by_name(
+            "CAPTURED_BEAST",
+            item.base_type.as_deref().unwrap_or(&item.name),
+        ),
+        (_, Some("Gem")) => data.item_by_name("GEM", &item.name),
+        (_, Some("Metamorph Sample")) => data.item_by_name("ITEM", &item.name),
+        (Some(Rarity::Unique), _) if !item.is_unidentified => {
+            data.item_by_name("UNIQUE", &item.name)
+        }
+        _ => data.item_by_name("ITEM", item.base_type.as_deref().unwrap_or(&item.name)),
+    };
+
+    let Some(first) = candidates.first() else {
+        return Err(ParseError::UnknownItem {
+            name: item.search_name().to_owned(),
+        });
+    };
+
+    // A unique can share its name with variants for several bases (relics, foils, …). The copied
+    // base type line picks the right one.
+    let chosen = if first.unique.is_some() {
+        let Some(base) = item.base_type.as_deref() else {
+            return Err(ParseError::UnknownItem {
+                name: item.name.clone(),
+            });
+        };
+        let Some(base_ref) = data.item_by_name("ITEM", base).first() else {
+            return Err(ParseError::UnknownItem {
+                name: base.to_owned(),
+            });
+        };
+        candidates
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .unique
+                    .as_ref()
+                    .is_some_and(|unique| unique.base == base_ref.ref_name)
+            })
+            .unwrap_or(first)
+    } else {
+        first
+    };
+
+    item.info = chosen.clone();
+
+    if item.category.is_none() {
+        item.category = chosen.category().map(str::to_owned).or_else(|| {
+            let base = chosen.unique.as_ref()?.base.as_str();
+            let base = data.item_by_ref("ITEM", base).first()?;
+            base.category().map(str::to_owned)
+        });
+    }
+
+    Ok(())
+}
+
+/// Runs the section parsers in upstream order and reports whether the section was consumed.
+fn parse_property_section(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    let first = section.first().map(String::as_str).unwrap_or("");
+
+    if parse_item_level(section, item, strings) {
+        return true;
+    }
+    if parse_talisman_tier(first, item, strings) {
+        return true;
+    }
+    if parse_gem(section, item, strings) {
+        return true;
+    }
+    if parse_stack_size(first, item, strings) {
+        return true;
+    }
+    if parse_sockets(first, item, strings) {
+        return true;
+    }
+    if parse_corruption(first, item, strings) {
+        return true;
+    }
+    if parse_unidentified(first, item, strings) {
+        return true;
+    }
+    if parse_influence(section, item, strings) {
+        return true;
+    }
+    if parse_marker(section, item, strings) {
+        return true;
+    }
+
+    false
+}
+
+fn text_of<'a>(strings: &'a ClientStrings, key: &str, fallback: &'a str) -> &'a str {
+    strings.text(key).unwrap_or(fallback)
+}
+
+fn parse_item_level(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    // A filled coffin prints "Corpse Level:" instead of "Item Level:".
+    let prefix = if item.info.ref_name == "Filled Coffin" {
+        text_of(strings, "CORPSE_LEVEL", "Corpse Level: ")
+    } else {
+        text_of(strings, "ITEM_LEVEL", "Item Level: ")
+    };
+
+    for line in section {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            item.item_level = rest.trim().parse().ok();
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_talisman_tier(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
+    let prefix = text_of(strings, "TALISMAN_TIER", "Talisman Tier: ");
+    match first.strip_prefix(prefix) {
+        Some(rest) => {
+            item.talisman_tier = rest.trim().parse().ok();
+            true
+        }
+        None => false,
+    }
+}
+
+fn parse_gem(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    if item.category.as_deref() != Some("Gem") {
+        return false;
+    }
+
+    // Upstream reads the level from the second line of the section, which only holds for the order
+    // the game happened to print back then. Scanning the section works for both orders and for the
+    // extra "(Max)" suffix some gems carry.
+    let prefix = text_of(strings, "GEM_LEVEL", "Level: ");
+    let Some(line) = section.iter().find(|line| line.starts_with(prefix)) else {
+        return false;
+    };
+    let rest = &line[prefix.len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    item.gem_level = digits.parse().ok();
+    // A later section repeats the level line (the skill description) without a quality line, so
+    // only fill the value in when this section actually carries one.
+    if item.quality.is_none() {
+        item.quality = quality_of(section, strings);
+    }
+    true
+}
+
+fn parse_stack_size(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
+    let allowed = item.rarity == Some(Rarity::Normal)
+        || matches!(
+            item.category.as_deref(),
+            Some("Currency" | "Divination Card")
+        );
+    if !allowed {
+        return false;
+    }
+
+    let prefix = text_of(strings, "STACK_SIZE", "Stack Size: ");
+    let Some(rest) = first.strip_prefix(prefix) else {
+        return false;
+    };
+
+    // Some locales use a thousands separator and some print "448/40": keep digits and the slash.
+    let cleaned: String = rest
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '/')
+        .collect();
+    let mut parts = cleaned.split('/');
+    let (Some(value), Some(max)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    item.stack_size = Some(StackSize {
+        value: value.parse().unwrap_or(0),
+        max: max.parse().unwrap_or(0),
+    });
+    true
+}
+
+fn parse_sockets(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
+    let prefix = text_of(strings, "SOCKETS", "Sockets: ");
+    let Some(rest) = first.strip_prefix(prefix) else {
+        return false;
+    };
+
+    let sockets = rest.trim_end();
+    let white = sockets.matches('W').count();
+
+    // The link layout is drawn with spaces and dashes. Everything that is not a space becomes a
+    // socket, so the shape can be matched literally.
+    let shape: String = sockets
+        .chars()
+        .map(|c| if c == ' ' || c == '-' { c } else { '#' })
+        .collect();
+
+    let linked = match shape.as_str() {
+        "#-#-#-#-#-#" => Some(6),
+        "# #-#-#-#-#" | "#-#-#-#-# #" | "#-#-#-#-#" => Some(5),
+        _ => None,
+    };
+
+    item.sockets = Some(Sockets { white, linked });
+    true
+}
+
+fn parse_corruption(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
+    if first == text_of(strings, "TWICE_CORRUPTED", "Twice Corrupted") {
+        item.corruption = Some(Corruption { twice: true });
+        return true;
+    }
+    if first == text_of(strings, "CORRUPTED", "Corrupted") {
+        item.corruption = Some(Corruption { twice: false });
+        return true;
+    }
+    if first == text_of(strings, "UNMODIFIABLE", "Unmodifiable") {
+        item.corruption = Some(Corruption { twice: false });
+        item.is_unmodifiable = true;
+        return true;
+    }
+    false
+}
+
+fn parse_unidentified(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
+    if first == text_of(strings, "UNIDENTIFIED", "Unidentified") {
+        item.is_unidentified = true;
+        return true;
+    }
+    false
+}
+
+fn parse_influence(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    if section.len() > 2 {
+        return false;
+    }
+
+    let before = item.influences.len();
+    for line in section {
+        let influence = [
+            ("INFLUENCE_SHAPER", Influence::Shaper),
+            ("INFLUENCE_ELDER", Influence::Elder),
+            ("INFLUENCE_CRUSADER", Influence::Crusader),
+            ("INFLUENCE_HUNTER", Influence::Hunter),
+            ("INFLUENCE_REDEEMER", Influence::Redeemer),
+            ("INFLUENCE_WARLORD", Influence::Warlord),
+        ]
+        .into_iter()
+        .find(|(key, _)| line == text_of(strings, key, "\u{0}"));
+
+        if let Some((_, influence)) = influence {
+            item.influences.push(influence);
+        }
+    }
+
+    item.influences.len() > before
+}
+
+/// Single-line markers: mirrored, split, synthesised, veiled, foil.
+///
+/// A marker only claims the section when the marker *is* the section. A veiled item prints its
+/// hidden modifier on the lines under the `Veiled Prefix` marker, and those lines still have to be
+/// matched as a modifier.
+fn parse_marker(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    let Some(first) = section.first().map(String::as_str) else {
+        return false;
+    };
+    let single_line = section.len() == 1;
+
+    let markers: [(&str, &str); 5] = [
+        ("MIRRORED", "Mirrored"),
+        ("SPLIT", "Split"),
+        ("VEILED_PREFIX", "Veiled Prefix"),
+        ("VEILED_SUFFIX", "Veiled Suffix"),
+        ("FOIL_UNIQUE", "Foil Unique"),
+    ];
+    for (key, fallback) in markers {
+        if first != text_of(strings, key, fallback) {
+            continue;
+        }
+        match key {
+            "MIRRORED" => item.is_mirrored = true,
+            "SPLIT" if single_line => item.is_split = true,
+            "SPLIT" => return false,
+            "FOIL_UNIQUE" if single_line => item.is_foil = true,
+            "FOIL_UNIQUE" => return false,
+            "VEILED_PREFIX" | "VEILED_SUFFIX" if single_line => item.is_veiled = true,
+            _ => return false,
+        }
+        return true;
+    }
+
+    if single_line && first == text_of(strings, "SECTION_SYNTHESISED", "Synthesised Item") {
+        item.is_synthesised = true;
+        return true;
+    }
+
+    false
+}
+
+fn quality_of(section: &[String], strings: &ClientStrings) -> Option<i32> {
+    let prefix = text_of(strings, "QUALITY", "Quality: ");
+    section.iter().find_map(|line| {
+        let rest = line.strip_prefix(prefix)?;
+        // "+20% (augmented)"
+        let digits: String = rest
+            .trim_start_matches(['+', '-'])
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RARE_RING: &str = "\
+Item Class: Rings
+Rarity: Rare
+Doom Glance
+Gold Ring
+--------
+Requirements:
+Level: 64
+--------
+Item Level: 82
+--------
++18% to all Elemental Resistances (implicit)
+--------
++72 to maximum Life
++45% to Fire Resistance
++38% to Cold Resistance
+--------
+Corrupted
+";
+
+    fn data() -> Option<Data> {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
+        if !root.join("en/items.ndjson").exists() {
+            // The snapshot is gitignored; `cargo data-sync` fetches it.
+            return None;
+        }
+        Some(Data::load(root, "en").expect("the snapshot loads"))
+    }
+
+    #[test]
+    fn splits_sections_and_drops_separators() {
+        let sections = to_sections("a\n--------\nb\n--------\n\n--------\nc\n");
+        assert_eq!(sections, vec![vec!["a"], vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn parses_a_rare_ring() {
+        let Some(data) = data() else { return };
+        let item = parse(RARE_RING, &data).expect("the ring parses");
+
+        assert_eq!(item.rarity, Some(Rarity::Rare));
+        assert_eq!(item.name, "Doom Glance");
+        assert_eq!(item.base_type.as_deref(), Some("Gold Ring"));
+        assert_eq!(item.info.ref_name, "Gold Ring");
+        assert_eq!(item.category.as_deref(), Some("Ring"));
+        assert_eq!(item.item_level, Some(82));
+        assert_eq!(item.corruption, Some(Corruption { twice: false }));
+        // Two modifier sections were matched; the requirements block is neither a property nor a
+        // modifier, so it stays as a leftover.
+        assert_eq!(item.mods.len(), 2);
+        assert_eq!(item.mods[0].kind, ModifierType::Implicit);
+        assert_eq!(item.mods[1].kind, ModifierType::Explicit);
+        assert_eq!(item.mods[1].stats.len(), 3);
+        assert_eq!(
+            item.mods
+                .iter()
+                .flat_map(|modifier| &modifier.stats)
+                .map(|stat| stat.stat.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "+#% to all Elemental Resistances",
+                "+# to maximum Life",
+                "+#% to Fire Resistance",
+                "+#% to Cold Resistance",
+            ]
+        );
+        assert_eq!(item.leftover_sections.len(), 1);
+        assert!(item.leftover_lines().any(|line| line == "Requirements:"));
+    }
+
+    #[test]
+    fn parses_links_and_white_sockets() {
+        let Some(data) = data() else { return };
+        let text = "\
+Item Class: Body Armours
+Rarity: Rare
+Dread Mantle
+Vaal Regalia
+--------
+Quality: +20% (augmented)
+--------
+Item Level: 86
+--------
+Sockets: G-G-G-G-G-G
+--------
++100 to maximum Life
+";
+        let item = parse(text, &data).expect("the armour parses");
+        assert_eq!(
+            item.sockets,
+            Some(Sockets {
+                white: 0,
+                linked: Some(6)
+            })
+        );
+
+        let text = text.replace("G-G-G-G-G-G", "B-B-W-W G");
+        let item = parse(&text, &data).expect("the armour parses");
+        assert_eq!(
+            item.sockets,
+            Some(Sockets {
+                white: 2,
+                linked: None
+            })
+        );
+    }
+
+    #[test]
+    fn parses_a_unique_by_name() {
+        let Some(data) = data() else { return };
+        let text = "\
+Item Class: Rings
+Rarity: Unique
+Headhunter
+Leather Belt
+--------
+Item Level: 80
+--------
++40 to maximum Life
+";
+        // Leather Belt is a belt, not a ring: the parser trusts the base type line.
+        let item = parse(text, &data).expect("the unique parses");
+        assert_eq!(item.rarity, Some(Rarity::Unique));
+        assert_eq!(item.category.as_deref(), Some("Belt"));
+        assert_eq!(item.search_name(), "Headhunter");
+    }
+
+    #[test]
+    fn rejects_text_that_is_not_an_item() {
+        let Some(data) = data() else { return };
+        assert_eq!(
+            parse("just some text", &data).err(),
+            Some(ParseError::NotAnItem)
+        );
+    }
+
+    #[test]
+    fn strips_client_markup_from_names() {
+        assert_eq!(
+            strip_markup("<<set:MS>>Doom <<set:S>>Glance"),
+            "Doom Glance"
+        );
+        assert_eq!(strip_markup("no markup"), "no markup");
+        assert_eq!(strip_markup("<<broken"), "<<broken");
+    }
+}

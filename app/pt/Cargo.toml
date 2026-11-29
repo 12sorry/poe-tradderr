@@ -15,7 +15,9 @@ anyhow.workspace = true
 iced.workspace = true
 iced_exwlshell.workspace = true
 ksni.workspace = true
+pt-data.workspace = true
 pt-host.workspace = true
+pt-item.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
