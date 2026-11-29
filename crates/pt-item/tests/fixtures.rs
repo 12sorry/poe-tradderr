@@ -251,6 +251,60 @@ fn magic_item_base_type_from_name_russian() {
     assert_eq!(stats, ["+173 to maximum Life", "+35% to Chaos Resistance"]);
 }
 
+/// The game separates some magic item names and some modifier words with a non-breaking space and
+/// uses a thousands separator inside large property values. Both are normalised while the text is
+/// split, so an item copied from the Russian client parses like the English one.
+#[test]
+fn non_breaking_spaces_and_thousands_separators() {
+    let Some(named) = parse("ru", "magic_body_armour_nbsp.txt") else {
+        return;
+    };
+    assert_eq!(
+        named.name,
+        "Нетленный Пластинчатый доспех триумфатора Бэмита"
+    );
+    assert_eq!(
+        named.base_type.as_deref(),
+        Some("Пластинчатый доспех триумфатора")
+    );
+    assert_eq!(named.info.ref_name, "Triumphant Lamellar");
+
+    let Some(ring) = parse("ru", "rare_ring_nbsp.txt") else {
+        return;
+    };
+    let stats: Vec<(&str, f64)> = ring
+        .mods
+        .iter()
+        .flat_map(|modifier| &modifier.stats)
+        .map(|stat| {
+            (
+                stat.stat.as_str(),
+                stat.roll.map(|roll| roll.value).unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert!(
+        stats.contains(&("+# to maximum Life", 72.0)),
+        "the NBSP inside the modifier does not stop the match: {stats:?}"
+    );
+    assert!(
+        stats.contains(&("+#% to Fire Resistance", 45.0)),
+        "the NBSP inside the modifier does not stop the match: {stats:?}"
+    );
+
+    let Some(armour) = parse("ru", "rare_body_armour_thousands.txt") else {
+        return;
+    };
+    assert_eq!(armour.properties.armour, Some(1234.0));
+
+    // A comma is the decimal separator in the Russian client; it must not be read as thousands.
+    let Some(axe) = parse("ru", "rare_axe_comma.txt") else {
+        return;
+    };
+    assert_eq!(axe.properties.attack_speed, Some(1.5));
+    assert_eq!(axe.properties.physical_damage, Some(400.0));
+}
+
 /// The defence and weapon numbers are the ones the trade site filters by, so they are read into
 /// their own block instead of being left in the ignored sections.
 #[test]

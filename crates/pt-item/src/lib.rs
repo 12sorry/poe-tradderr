@@ -308,7 +308,11 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
 /// Splits the text into sections on the `--------` separators. Blank sections are dropped, which is
 /// what upstream does too: the game never prints a meaningful empty section.
 pub fn to_sections(text: &str) -> Vec<Vec<String>> {
-    let text = text.replace('\u{200b}', ""); // gem icons are zero-width spaces
+    // The game prints U+200B inside gem icons and U+00A0/U+202F where a space must not break, both
+    // of which would otherwise make a name or a modifier line unmatchable.
+    let text = text
+        .replace('\u{200b}', "")
+        .replace(['\u{a0}', '\u{202f}'], " ");
 
     let mut lines: Vec<&str> = text
         .split('\n')
@@ -624,16 +628,40 @@ fn damage_range(text: &str) -> Vec<f64> {
 }
 
 /// The first number in `text`, with either decimal separator.
+///
+/// Large values come with thousands separators ("Armour: 1 234"), and the space between two digits
+/// is part of the number, not the end of it; a space anywhere else still ends the number, so
+/// "10 / 40" stays 10. The comma is the decimal separator in the Russian client ("1,5"), so it is
+/// never a thousands separator.
 fn number(text: &str) -> Option<f64> {
     let start = text.find(|c: char| c.is_ascii_digit())?;
     let text = &text[start..];
     let end = text
-        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
+        .find(|c: char| {
+            !(c.is_ascii_digit() || matches!(c, '.' | ',' | ' ' | '\u{a0}' | '\u{202f}'))
+        })
         .unwrap_or(text.len());
-    let text = &text[..end];
-    text.parse()
+
+    let mut digits = String::with_capacity(end);
+    let mut chars = text[..end].chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, ' ' | '\u{a0}' | '\u{202f}') {
+            let between_digits = digits
+                .chars()
+                .last()
+                .is_some_and(|last| last.is_ascii_digit())
+                && chars.peek().is_some_and(|next| next.is_ascii_digit());
+            if !between_digits {
+                break;
+            }
+            continue;
+        }
+        digits.push(c);
+    }
+    digits
+        .parse()
         .ok()
-        .or_else(|| text.replace(',', ".").parse().ok())
+        .or_else(|| digits.replace(',', ".").parse().ok())
 }
 
 /// Runs the section parsers in upstream order and reports whether the section was consumed.
@@ -927,6 +955,25 @@ Corrupted
     fn splits_sections_and_drops_separators() {
         let sections = to_sections("a\n--------\nb\n--------\n\n--------\nc\n");
         assert_eq!(sections, vec![vec!["a"], vec!["b"], vec!["c"]]);
+    }
+
+    #[test]
+    fn normalises_non_breaking_spaces() {
+        let sections = to_sections("a\u{a0}b\n--------\nc\u{202f}d\n");
+        assert_eq!(sections, vec![vec!["a b"], vec!["c d"]]);
+    }
+
+    #[test]
+    fn thousands_separators_belong_to_the_number() {
+        assert_eq!(number("Броня: 1 234"), Some(1234.0));
+        assert_eq!(number("Броня: 1\u{a0}234"), Some(1234.0));
+        assert_eq!(number("Armour: 12\u{202f}345"), Some(12_345.0));
+        // The comma is the decimal separator, never a thousands separator.
+        assert_eq!(number("1,5"), Some(1.5));
+        assert_eq!(number("1 234,5"), Some(1234.5));
+        // A space that does not sit between two digits still ends the number.
+        assert_eq!(number("10 / 40"), Some(10.0));
+        assert_eq!(number("no number"), None);
     }
 
     #[test]
