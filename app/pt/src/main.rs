@@ -743,13 +743,15 @@ impl App {
             }
             Message::OpenSearch => {
                 if let TradeState::Ready(outcome) = &self.trade {
-                    self.notice = Some(match std::process::Command::new("xdg-open")
-                        .arg(&outcome.url)
-                        .spawn()
-                    {
-                        Ok(_) => String::from("Opened the trade site in the browser"),
-                        Err(error) => format!("Cannot open a browser: {error}"),
-                    });
+                    self.notice = Some(
+                        match std::process::Command::new("xdg-open")
+                            .arg(&outcome.url)
+                            .spawn()
+                        {
+                            Ok(_) => String::from("Opened the trade site in the browser"),
+                            Err(error) => format!("Cannot open a browser: {error}"),
+                        },
+                    );
                     self.notice_is_error = false;
                 }
                 Task::none()
@@ -840,9 +842,11 @@ impl App {
             Task::done(Message::KeyboardInteractivityChange(
                 KeyboardInteractivity::OnDemand,
             )),
-            Task::done(Message::SetInputRegion(RegionActionCB::new(move |region| {
-                let _ = region.add(0, 0, PANEL_WIDTH, height);
-            }))),
+            Task::done(Message::SetInputRegion(RegionActionCB::new(
+                move |region| {
+                    let _ = region.add(0, 0, PANEL_WIDTH, height);
+                },
+            ))),
         ])
     }
 
@@ -876,9 +880,11 @@ impl App {
                 anchor: Anchor::Top | Anchor::Left,
                 size,
             }),
-            Task::done(Message::SetInputRegion(RegionActionCB::new(move |region| {
-                let _ = region.add(0, 0, PANEL_WIDTH, height);
-            }))),
+            Task::done(Message::SetInputRegion(RegionActionCB::new(
+                move |region| {
+                    let _ = region.add(0, 0, PANEL_WIDTH, height);
+                },
+            ))),
         ])
     }
 
@@ -1166,12 +1172,12 @@ impl App {
         let header = button(
             row![
                 text(if open { "▾" } else { "▸" }).size(10).color(DIM),
-                text("Filters").size(11).color(if open { TEXT } else { MUTED }),
+                text("Filters")
+                    .size(11)
+                    .color(if open { TEXT } else { MUTED }),
                 text(format!("{active} active")).size(10).color(ACCENT),
                 space().width(Length::Fill),
-                text(if open { "hide" } else { "edit" })
-                    .size(10)
-                    .color(DIM),
+                text(if open { "hide" } else { "edit" }).size(10).color(DIM),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center)
@@ -1210,10 +1216,7 @@ impl App {
                     .color(DIM)
                     .into()
             } else {
-                Row::with_children(chips)
-                    .spacing(6)
-                    .wrap()
-                    .into()
+                Row::with_children(chips).spacing(6).wrap().into()
             }
         };
 
@@ -1491,7 +1494,9 @@ fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
             .into()
     } else {
         column![
-            row![marker, label()].spacing(6).align_y(iced::Alignment::Center),
+            row![marker, label()]
+                .spacing(6)
+                .align_y(iced::Alignment::Center),
             row![space().width(Length::Fixed(21.0)), bounds()],
         ]
         .spacing(3)
@@ -1533,8 +1538,9 @@ fn chip_text(row: &FilterRow) -> String {
 /// A printed modifier starts with its own roll ("+35% to Fire Resistance"); the chip already shows
 /// the bound, so the roll and the filler words in front of the name are dropped.
 fn stat_name(printed: &str) -> String {
-    let name = printed
-        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | '%' | ' '));
+    let name = printed.trim_start_matches(|c: char| {
+        c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | '%' | ' ')
+    });
     let name = ["increased ", "reduced ", "more ", "less "]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
@@ -1664,7 +1670,10 @@ fn button_plain(_theme: &iced::Theme, status: button::Status) -> button::Style {
 fn button_chip(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let (background, border) = match status {
         button::Status::Hovered => (ACCENT_SOFT, ACCENT),
-        _ => (Color::from_rgb(0.13, 0.12, 0.19), Color::from_rgb(0.30, 0.26, 0.44)),
+        _ => (
+            Color::from_rgb(0.13, 0.12, 0.19),
+            Color::from_rgb(0.30, 0.26, 0.44),
+        ),
     };
     button::Style {
         background: Some(background.into()),
