@@ -21,17 +21,17 @@ jobs:
       - run: cargo test --workspace
 
   host:
-    # The X11 layer cannot be unit tested: the clipboard and the key injection need a server.
-    # Xvfb is enough for both, and switching its keymap to Russian runs the probes on a layout
-    # without a Latin group, which is the one that used to leave Ctrl+D dead.
+    # The X11 layer cannot be unit tested: the clipboard, the key injection and the hotkey
+    # listener need a server. Xvfb is one, and each probe asserts its own preconditions, so a
+    # server that behaves differently fails the probe instead of passing it.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb x11-xkb-utils
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
       - run: cargo build -p pt-host --examples
-      - name: Clipboard and injection probes
+      - name: Clipboard, injection and hotkey probes
         run: |
           Xvfb :99 -screen 0 1280x1024x24 &
           for _ in $(seq 1 100); do
@@ -39,8 +39,13 @@ jobs:
             sleep 0.1
           done
           export DISPLAY=:99
+          # Own CLIPBOARD, read the text back, release the selection, read again.
           cargo run -p pt-host --example clipboard_probe -- --set "ci probe"
+          # Resolve the physical C key, inject Ctrl+C, check the events and their modifiers.
           cargo run -p pt-host --example xtest_probe
-          # No Latin group: `c` is not a keysym anywhere, only the physical position is left.
-          setxkbmap -layout ru
-          cargo run -p pt-host --example xtest_probe
+          # The XInput2 listener sees an injected Ctrl+D and Ctrl+C.
+          cargo run -p pt-host --example hotkey_probe
+          # A Russian layout is not simulated here: Xvfb accepts every keymap write with exit 0
+          # (`xmodmap -e`, `setxkbmap`, `xkbcomp`) and keeps the US map, so a remap step would
+          # silently test nothing. The layout choice is covered by the unit tests in
+          # `pt_host::input`, and the real remap is the manual `xmodmap` recipe in the README.
