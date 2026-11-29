@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Poe Traderr
+GenericName=Path of Exile Price Checker
+Comment=Price check Path of Exile items with a native Wayland overlay
+Exec=poetradderr
+Icon=poetradderr
+Terminal=false
+Categories=Game;
+Keywords=path of exile;poe;trade;price;overlay;awakened;
+StartupNotify=false
+StartupWMClass=poetradderr

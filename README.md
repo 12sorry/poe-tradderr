@@ -51,7 +51,20 @@ The league is picked automatically (the current challenge league, currently `Cov
 another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`.
 
 Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` into `data/` (`PT_DATA_DIR`
-overrides the location; otherwise `./data` and then `data/` next to the executable are tried).
+overrides the location; otherwise `./data`, `data/` next to the executable, `<prefix>/share/poe-tradderr/data` and
+`~/.local/share/poe-tradderr/data` are tried, in that order).
+
+## Install
+
+```shell
+packaging/install.sh                    # binary + icon + desktop entry in ~/.local, data copied
+packaging/install.sh --link             # the same, but data is a symlink to this checkout
+PREFIX=/usr/local sudo packaging/install.sh
+```
+
+After that "Poe Traderr" shows up in the launcher with a tray-worthy icon, and `poetradderr` runs from anywhere.
+Re-running the script is the update path; `--link` avoids copying 17 MB of game data every time `cargo data-sync`
+pulls a new league.
 
 Hotkeys:
 

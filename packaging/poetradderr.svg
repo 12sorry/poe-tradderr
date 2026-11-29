@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Poe Traderr">
+  <title>Poe Traderr</title>
+  <!-- Dark tile, a gold coin, and a magnifier: a price check on a Path of Exile item. -->
+  <rect width="64" height="64" rx="13" fill="#17171d"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="12.25" fill="none" stroke="#2b2b35" stroke-width="1.5"/>
+  <circle cx="26" cy="27" r="13.5" fill="#c8a44a"/>
+  <circle cx="26" cy="27" r="13.5" fill="none" stroke="#8d6f2c" stroke-width="2"/>
+  <circle cx="26" cy="27" r="8" fill="none" stroke="#8d6f2c" stroke-width="2"/>
+  <circle cx="41" cy="42" r="11" fill="#17171d" fill-opacity="0.92"/>
+  <circle cx="41" cy="42" r="11" fill="none" stroke="#f2f2f6" stroke-width="3.5"/>
+  <path d="M49 50 L57 58" stroke="#f2f2f6" stroke-width="4.5" stroke-linecap="round"/>
+</svg>

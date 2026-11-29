@@ -212,8 +212,17 @@ fn game_data(lang: &str) -> Result<Arc<Data>, String> {
     Ok(data)
 }
 
-/// Where `cargo data-sync` put the snapshots. `PT_DATA_DIR` wins, then `./data` (running from the
-/// repository), then `data` next to the executable (packaged layout).
+/// Where `cargo data-sync` put the snapshots, in the order a launch from a desktop entry needs it:
+///
+/// 1. `PT_DATA_DIR`, for anything unusual;
+/// 2. `./data`, when started from the repository;
+/// 3. `data` next to the executable;
+/// 4. `<prefix>/share/poe-tradderr/data`, i.e. `/usr/local/bin/poetradderr` →
+///    `/usr/local/share/poe-tradderr/data`;
+/// 5. `$XDG_DATA_HOME/poe-tradderr/data`, i.e. a user install with the binary in `~/.local/bin`.
+///
+/// A desktop entry has no working directory to speak of, so the last two are what make a launcher
+/// click work at all; the first two keep `cargo run` and the repository as they were.
 fn data_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("PT_DATA_DIR") {
         return PathBuf::from(dir);
@@ -224,17 +233,43 @@ fn data_root() -> PathBuf {
         return local;
     }
 
-    if let Some(dir) = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(Path::to_owned))
-    {
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+
+    if let Some(dir) = &exe_dir {
         let next_to_exe = dir.join("data");
         if has_snapshot(&next_to_exe) {
             return next_to_exe;
         }
+
+        // `<prefix>/bin/poetradderr` next to `<prefix>/share/poe-tradderr/data`.
+        let shared = dir.join("../share/poe-tradderr/data");
+        if has_snapshot(&shared) {
+            return shared;
+        }
+    }
+
+    if let Some(dir) = xdg_data_home() {
+        let user = dir.join("poe-tradderr/data");
+        if has_snapshot(&user) {
+            return user;
+        }
     }
 
     local
+}
+
+/// `$XDG_DATA_HOME`, or `~/.local/share` when it is not set.
+fn xdg_data_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share"))
 }
 
 fn has_snapshot(dir: &Path) -> bool {
