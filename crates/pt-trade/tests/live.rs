@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use pt_data::Data;
-use pt_trade::{Client, build_query, build_query_full};
+use pt_trade::{Client, build_exchange_request, build_query, build_query_full};
 
 fn live() -> bool {
     std::env::var_os("PT_LIVE").is_some()
@@ -116,6 +116,42 @@ fn the_site_accepts_a_divination_card_search() {
         .search(&league, &request)
         .expect("the trade site accepts a card query");
     assert!(!found.id.is_empty());
+}
+
+/// The exchange endpoint speaks the same budget machinery as search and fetch, and the answer has
+/// to split into the buckets the panel draws.
+#[test]
+fn the_site_answers_a_bulk_exchange() {
+    if !live() {
+        return;
+    }
+    let Some((_data, item)) = parsed_fixture("currency.txt") else {
+        return;
+    };
+    let client = Client::new();
+    let league = client.default_league().expect("a league is available");
+    let request = build_exchange_request(&item).expect("a chaos orb is exchangeable");
+    assert_eq!(request.query.want, ["chaos"]);
+
+    let outcome = client
+        .exchange(&league, &request)
+        .expect("the exchange accepts the request");
+    assert_eq!(outcome.league, league);
+    assert!(outcome.url.contains("/trade/exchange/"));
+    for offer in &outcome.offers {
+        assert_eq!(offer.have, "divine", "chaos is only paid for in divine");
+        for listing in &offer.listings {
+            assert!(listing.rate().is_finite() && listing.rate() > 0.0);
+            assert!(listing.receive > 0.0);
+        }
+        // The client sorts every bucket by rate even though the site already sorts by it.
+        assert!(
+            offer
+                .listings
+                .windows(2)
+                .all(|pair| pair[0].rate() <= pair[1].rate())
+        );
+    }
 }
 
 #[test]

@@ -13,10 +13,15 @@
 //! involved, the overlay simply opens the search URL in the player's browser.
 
 pub mod api;
+pub mod bulk;
 pub mod pseudo;
 pub mod query;
 
 pub use api::{AccountStatus, Client, Error, Notice, Pricing, SearchOutcome, SearchResult};
+pub use bulk::{
+    BulkListing, BulkOffer, BulkOutcome, ExchangeQuery, ExchangeRequest, ExchangeSort,
+    build_exchange_request,
+};
 pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
     Filters, PropertyChoice, PropertyKind, Query, SearchRequest, StatChoice, StatFilter, StatGroup,

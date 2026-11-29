@@ -1,8 +1,8 @@
 //! Minimal client for the official trade site.
 //!
-//! Only the two calls a price check needs are implemented: search (`POST /api/trade/search/…`) and
-//! fetch the first page of listings (`GET /api/trade/fetch/…`). Both are public: no login, no
-//! cookies.
+//! Only the calls a price check needs are implemented: search (`POST /api/trade/search/…`), fetch
+//! the first page of listings (`GET /api/trade/fetch/…`) and the bulk exchange
+//! (`POST /api/trade/exchange/…`). All of them are public: no login, no cookies.
 //!
 //! The site punishes bursts with a `429`, so the client keeps its own budget and takes the numbers
 //! from the site: every response carries `X-Rate-Limit-Ip` (`5:10:60,…` for search, `12:4:10,…`
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::bulk::{BulkOutcome, ExchangeRequest, ExchangeResponse};
 use crate::query::SearchRequest;
 
 /// The international trade site. Every realm shares it; the localized domains (ru, tw, kr) serve the
@@ -77,6 +78,19 @@ const FETCH_RULES: [Rule; 2] = [
     },
 ];
 
+/// The exchange endpoint has a budget of its own: `5:15:60,10:90:300,30:300:1800`, five requests
+/// per fifteen seconds.
+const EXCHANGE_RULES: [Rule; 2] = [
+    Rule {
+        max: 5,
+        period: Duration::from_secs(15),
+    },
+    Rule {
+        max: 10,
+        period: Duration::from_secs(90),
+    },
+];
+
 /// The longest wait a `429` may ask for and still get an automatic retry.
 ///
 /// Waiting longer would hold the price check open for minutes; past this the panel shows the wait
@@ -116,12 +130,13 @@ impl Rule {
     }
 }
 
-/// The endpoint a request spends from the budget. The search and fetch endpoints have separate
-/// limits, so a fetch never delays the search that asked for it.
+/// The endpoint a request spends from the budget. The search, fetch and exchange endpoints have
+/// separate limits, so a fetch never delays the search that asked for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Search,
     Fetch,
+    Exchange,
 }
 
 impl Kind {
@@ -129,6 +144,7 @@ impl Kind {
         match self {
             Self::Search => 0,
             Self::Fetch => 1,
+            Self::Exchange => 2,
         }
     }
 
@@ -136,6 +152,7 @@ impl Kind {
         match self {
             Self::Search => SEARCH_RULES.to_vec(),
             Self::Fetch => FETCH_RULES.to_vec(),
+            Self::Exchange => EXCHANGE_RULES.to_vec(),
         }
     }
 }
@@ -147,15 +164,19 @@ impl Kind {
 /// a human but must not be violated by a script either.
 #[derive(Debug)]
 struct Budget {
-    rules: [Vec<Rule>; 2],
-    sent: [std::collections::VecDeque<Instant>; 2],
+    rules: [Vec<Rule>; 3],
+    sent: [std::collections::VecDeque<Instant>; 3],
     paused_until: Option<Instant>,
 }
 
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            rules: [Kind::Search.default_rules(), Kind::Fetch.default_rules()],
+            rules: [
+                Kind::Search.default_rules(),
+                Kind::Fetch.default_rules(),
+                Kind::Exchange.default_rules(),
+            ],
             sent: Default::default(),
             paused_until: None,
         }
@@ -429,6 +450,52 @@ impl Client {
         })
     }
 
+    /// Runs one bulk exchange search and splits the offers by the currency the seller pays.
+    pub fn exchange(&self, league: &str, request: &ExchangeRequest) -> Result<BulkOutcome, Error> {
+        self.exchange_notified(league, request, &mut |_| {})
+    }
+
+    /// The exchange with the same wait reporting as [`Client::price_check_notified`].
+    pub fn exchange_notified(
+        &self,
+        league: &str,
+        request: &ExchangeRequest,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<BulkOutcome, Error> {
+        let url = format!(
+            "{}/api/trade/exchange/{}",
+            self.base,
+            encode_segment(league)
+        );
+        let body = serde_json::to_vec(request)?;
+        let response = self.call(Kind::Exchange, notice, || {
+            let response = self
+                .agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .send(&body)?;
+            let (parsed, rules): (ExchangeResponse, _) = read_json(response)?;
+            Ok((parsed, rules))
+        })?;
+        let site_url = self.exchange_url(league, request);
+        Ok(BulkOutcome::from_response(
+            response,
+            league,
+            site_url,
+            &request.query.have,
+        ))
+    }
+
+    /// The exchange page that asks the same question, for "Open in browser".
+    pub fn exchange_url(&self, league: &str, request: &ExchangeRequest) -> String {
+        format!(
+            "{}/trade/exchange/{}?q={}",
+            self.base,
+            encode_segment(league),
+            encode_segment(&request.site_query())
+        )
+    }
+
     pub fn search_url(&self, league: &str, query_id: &str) -> String {
         format!(
             "{}/trade/search/{}/{}",
@@ -538,7 +605,7 @@ fn api_message(body: &str) -> String {
 
 /// Percent-encodes a URL path segment. League names contain spaces (`HC SSF Covens`) and query ids
 /// are base64, so everything outside the unreserved set is escaped.
-fn encode_segment(text: &str) -> String {
+pub(crate) fn encode_segment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         match byte {
@@ -702,7 +769,7 @@ impl Pricing {
 }
 
 /// Turns a number of seconds into "7 min ago".
-fn age_text(elapsed: i64) -> String {
+pub(crate) fn age_text(elapsed: i64) -> String {
     match elapsed {
         0..=59 => String::from("just now"),
         60..=3599 => format!("{} min ago", elapsed / 60),
@@ -715,7 +782,7 @@ fn age_text(elapsed: i64) -> String {
 ///
 /// Written out instead of pulling in a date crate: the format is fixed, it is always UTC, and it is
 /// the only date this build ever reads.
-fn unix_seconds(stamp: &str) -> Option<i64> {
+pub(crate) fn unix_seconds(stamp: &str) -> Option<i64> {
     let stamp = stamp.trim_end_matches('Z');
     let (date, time) = stamp.split_once('T')?;
     let mut date = date.split('-');
@@ -774,18 +841,18 @@ struct Price {
 }
 
 #[derive(Debug, Deserialize)]
-struct Account {
-    name: String,
+pub(crate) struct Account {
+    pub(crate) name: String,
     #[serde(rename = "lastCharacterName", default)]
     last_character_name: Option<String>,
     #[serde(default)]
-    online: Option<Online>,
+    pub(crate) online: Option<Online>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Online {
+pub(crate) struct Online {
     #[serde(default)]
-    status: Option<String>,
+    pub(crate) status: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

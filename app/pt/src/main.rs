@@ -29,7 +29,9 @@ use pt_data::Data;
 use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
 use pt_item::Item;
-use pt_trade::{PropertyChoice, PropertyKind, PseudoChoice, SearchOutcome, StatChoice};
+use pt_trade::{
+    BulkOutcome, PropertyChoice, PropertyKind, PseudoChoice, SearchOutcome, StatChoice,
+};
 
 const GAME_TITLE: &str = "Path of Exile";
 /// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
@@ -54,6 +56,8 @@ const PRICE_HEIGHT: i32 = 100;
 const ACTIONS_HEIGHT: i32 = 34;
 /// A price check shows the cheapest few; the browser link is the way to see the rest.
 const LISTINGS_SHOWN: usize = 5;
+/// The exchange has two currency buckets (divine and chaos); each shows this many offers.
+const BULK_LISTINGS_SHOWN: usize = 4;
 /// The expanded filter editor scrolls instead of growing past this height.
 const FILTER_SCROLL_HEIGHT: f32 = 240.0;
 /// How long a bound edit waits after the last keystroke before a search runs.
@@ -182,9 +186,36 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
     let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
     print_item(&item);
 
-    let data = game_data(lang).map_err(anyhow::Error::msg)?;
     let client = pt_trade::Client::new();
     let league = search_league(&client).map_err(anyhow::Error::msg)?;
+
+    // A stackable is answered by the exchange, where a listing has two sides instead of a price.
+    if let Some(exchange) = pt_trade::build_exchange_request(&item) {
+        println!("--- exchange ---");
+        println!("{}", exchange.to_pretty_json()?);
+        let outcome = client
+            .exchange(&league, &exchange)
+            .map_err(anyhow::Error::msg)?;
+        println!("--- {} ---", outcome.league);
+        for offer in &outcome.offers {
+            for listing in offer.listings.iter().take(LISTINGS_SHOWN) {
+                println!(
+                    "{:>10} {:<8} {:>6} / {:<6} stock {:<6} {}",
+                    format!("{:.4}", listing.rate()),
+                    offer.have,
+                    listing.pay,
+                    listing.receive,
+                    listing.stock,
+                    listing.listed().unwrap_or_default(),
+                );
+            }
+        }
+        println!("{} offers of {}", outcome.total, item.info.ref_name);
+        println!("{}", outcome.url);
+        return Ok(());
+    }
+
+    let data = game_data(lang).map_err(anyhow::Error::msg)?;
     let request = pt_trade::build_query(&item, &league, &data);
     println!("--- query ---");
     println!("{}", request.to_pretty_json()?);
@@ -468,6 +499,8 @@ enum TradeState {
     /// Nothing to search yet.
     Idle,
     Ready(Box<SearchOutcome>),
+    /// A stackable, priced by the bulk exchange instead of a listing search.
+    Bulk(Box<BulkOutcome>),
     /// The item cannot be searched, or the site answered with an error.
     Failed(String),
 }
@@ -488,6 +521,8 @@ enum Message {
     Copied,
     /// A search finished; the number is the capture it belongs to.
     Searched(u64, Result<SearchOutcome, String>),
+    /// A bulk exchange finished; the number is the capture it belongs to.
+    Exchanged(u64, Result<BulkOutcome, String>),
     /// The trade site made the running search wait, so the panel can say why it is slow.
     TradeNotice(u64, pt_trade::Notice),
     /// Opens the search on the trade site in the player's browser.
@@ -615,6 +650,24 @@ impl App {
             self.searching = false;
             return Task::none();
         };
+        // A stackable is priced where it is actually traded: every exchange offer names what the
+        // seller pays and what they want, so there is no query body to edit.
+        if let Some(exchange) = pt_trade::build_exchange_request(item) {
+            self.filter_revision += 1;
+            self.search += 1;
+            self.searching = true;
+            let search = self.search;
+            let client = self.client.clone();
+            return Task::stream(iced::stream::channel(4, async move |mut output| {
+                let mut reports = output.clone();
+                let notice = move |notice: pt_trade::Notice| {
+                    let _ = reports.try_send(Message::TradeNotice(search, notice));
+                };
+                let result = bulk_check(client, exchange, notice).await;
+                let _ = output.send(Message::Exchanged(search, result)).await;
+            }));
+        }
+
         let (choices, properties, pseudo) = match choices_of(&self.filters, &self.pseudo) {
             Ok(choices) => choices,
             Err(error) => {
@@ -838,23 +891,14 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Searched(search, result) => {
-                // A capture that finished while this search was in flight owns the panel now.
-                if search != self.search {
-                    return Task::none();
-                }
-                self.searching = false;
-                self.trade = match result {
-                    Ok(outcome) => TradeState::Ready(Box::new(outcome)),
-                    Err(error) => TradeState::Failed(error),
-                };
-                // The wait it announced is over, so the line would only be stale.
-                if self.notice_is_wait {
-                    self.notice = None;
-                    self.notice_is_wait = false;
-                }
-                Task::none()
-            }
+            Message::Searched(search, result) => self.answer(
+                search,
+                result.map(|outcome| TradeState::Ready(Box::new(outcome))),
+            ),
+            Message::Exchanged(search, result) => self.answer(
+                search,
+                result.map(|outcome| TradeState::Bulk(Box::new(outcome))),
+            ),
             Message::TradeNotice(search, notice) => {
                 if search != self.search {
                     return Task::none();
@@ -868,12 +912,14 @@ impl App {
                 Task::none()
             }
             Message::OpenSearch => {
-                if let TradeState::Ready(outcome) = &self.trade {
+                let url = match &self.trade {
+                    TradeState::Ready(outcome) => Some(outcome.url.as_str()),
+                    TradeState::Bulk(outcome) => Some(outcome.url.as_str()),
+                    _ => None,
+                };
+                if let Some(url) = url {
                     self.notice = Some(
-                        match std::process::Command::new("xdg-open")
-                            .arg(&outcome.url)
-                            .spawn()
-                        {
+                        match std::process::Command::new("xdg-open").arg(url).spawn() {
                             Ok(_) => String::from("Opened the trade site in the browser"),
                             Err(error) => format!("Cannot open a browser: {error}"),
                         },
@@ -899,6 +945,24 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    /// Lands a finished search, unless a newer capture already owns the panel.
+    fn answer(&mut self, search: u64, result: Result<TradeState, String>) -> Task<Message> {
+        if search != self.search {
+            return Task::none();
+        }
+        self.searching = false;
+        self.trade = match result {
+            Ok(state) => state,
+            Err(error) => TradeState::Failed(error),
+        };
+        // The wait it announced is over, so the line would only be stale.
+        if self.notice_is_wait {
+            self.notice = None;
+            self.notice_is_wait = false;
+        }
+        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1024,7 +1088,7 @@ impl App {
 
         if self.parsed.as_ref().is_some_and(Result::is_ok) {
             height += SPACING + PRICE_HEIGHT;
-            if matches!(self.trade, TradeState::Ready(_)) {
+            if matches!(self.trade, TradeState::Ready(_) | TradeState::Bulk(_)) {
                 height += SPACING + self.listings_height();
             }
             if !self.filters.is_empty() {
@@ -1055,15 +1119,30 @@ impl App {
     }
 
     fn listings_height(&self) -> i32 {
-        let TradeState::Ready(outcome) = &self.trade else {
-            return 0;
-        };
-        if outcome.listings.is_empty() {
-            // The header, two lines of explanation and the widen button.
-            return 15 + 6 + 67;
+        match &self.trade {
+            TradeState::Ready(outcome) => {
+                if outcome.listings.is_empty() {
+                    // The header, two lines of explanation and the widen button.
+                    return 15 + 6 + 67;
+                }
+                let rows = outcome.listings.len().min(LISTINGS_SHOWN) as i32;
+                15 + 6 + rows * 24
+            }
+            TradeState::Bulk(outcome) => {
+                if outcome.offers.is_empty() {
+                    // The header and two lines of explanation.
+                    return 15 + 6 + 39;
+                }
+                // Each bucket is a label and its rows; every child of the block is spaced by 6.
+                let mut height = 15;
+                for offer in &outcome.offers {
+                    height += 6 + 15 + 6;
+                    height += offer.listings.len().min(BULK_LISTINGS_SHOWN) as i32 * 24;
+                }
+                height
+            }
+            _ => 0,
         }
-        let rows = outcome.listings.len().min(LISTINGS_SHOWN) as i32;
-        15 + 6 + rows * 24
     }
 
     fn empty_height(&self) -> i32 {
@@ -1195,6 +1274,58 @@ impl App {
             ]
             .spacing(6)
             .into(),
+            TradeState::Bulk(outcome) => {
+                let preferred = outcome.preferred();
+                let cheapest = preferred.and_then(|offer| offer.listings.first());
+                let item = self.item_name().unwrap_or("item");
+                // The same stackable is quoted in both currencies; the second best rate is the
+                // more useful line under the headline than a median skewed by joke offers.
+                let other = outcome
+                    .offers
+                    .iter()
+                    .skip(1)
+                    .find_map(|offer| offer.listings.first().map(|listing| (listing, offer)));
+
+                column![
+                    row![
+                        text(match (cheapest, preferred) {
+                            (Some(listing), Some(offer)) =>
+                                format!("{} {}", rate_text(listing.rate()), offer.have),
+                            _ => String::from("No offers"),
+                        })
+                        .size(30)
+                        .font(MONO)
+                        .color(TEXT),
+                        space().width(Length::Fill),
+                        self.loading_badge(),
+                    ]
+                    .align_y(iced::Alignment::Center),
+                    text(match (cheapest, preferred) {
+                        (Some(_), Some(offer)) => {
+                            format!("per {} · {} offers", item, offer.listings.len())
+                        }
+                        _ => String::from("nothing matched on the exchange"),
+                    })
+                    .size(11)
+                    .color(MUTED),
+                    text(match other {
+                        Some((listing, offer)) => format!(
+                            "or {} {} per {} · {} offers · {}",
+                            rate_text(listing.rate()),
+                            offer.have,
+                            item,
+                            outcome.total,
+                            outcome.league
+                        ),
+                        None => format!("{} offers · {}", outcome.total, outcome.league),
+                    })
+                    .size(10)
+                    .color(DIM)
+                    .wrapping(Wrapping::Word),
+                ]
+                .spacing(2)
+                .into()
+            }
             TradeState::Ready(outcome) => {
                 let cheapest = outcome.listings.iter().find_map(|listing| listing.price());
                 let median = outcome.median_price();
@@ -1253,6 +1384,9 @@ impl App {
     /// Up to five listings, no scroll: a price check is the cheapest few, and the site link is the
     /// way to see the rest.
     fn listings_view(&self) -> Option<Element<'_, Message>> {
+        if let TradeState::Bulk(outcome) = &self.trade {
+            return Some(self.bulk_listings_view(outcome));
+        }
         let TradeState::Ready(outcome) = &self.trade else {
             return None;
         };
@@ -1292,6 +1426,58 @@ impl App {
             }
         }
         Some(block.into())
+    }
+
+    /// The exchange offers, grouped by the currency they pay. Both buckets are shown so the
+    /// player can compare the same stackable in chaos and in divine without another search.
+    fn bulk_listings_view(&self, outcome: &BulkOutcome) -> Element<'_, Message> {
+        let mut block = column![text("Best offers").size(10).color(DIM)].spacing(6);
+        if outcome.offers.is_empty() {
+            block = block.push(
+                column![
+                    text("No exchange offers").size(12).color(MUTED),
+                    text("Try Refresh in a moment").size(10).color(DIM),
+                ]
+                .spacing(6),
+            );
+        } else {
+            for offer in &outcome.offers {
+                block = block.push(text(format!("paying {}", offer.have)).size(10).color(DIM));
+                for listing in offer.listings.iter().take(BULK_LISTINGS_SHOWN) {
+                    block = block.push(
+                        row![
+                            text(format!("{} {}", rate_text(listing.rate()), offer.have))
+                                .size(12)
+                                .font(MONO)
+                                .color(TEXT)
+                                .width(Length::Fixed(150.0)),
+                            text(format!(
+                                "{} / {} · stock {}",
+                                amount_text(listing.pay),
+                                amount_text(listing.receive),
+                                listing.stock
+                            ))
+                            .size(10)
+                            .color(MUTED),
+                            space().width(Length::Fill),
+                            text(listing.listed().unwrap_or_default())
+                                .size(10)
+                                .color(age_color(listing.age_seconds())),
+                        ]
+                        .align_y(iced::Alignment::Center)
+                        .height(Length::Fixed(24.0)),
+                    );
+                }
+            }
+        }
+        block.into()
+    }
+
+    fn item_name(&self) -> Option<&str> {
+        match &self.parsed {
+            Some(Ok(item)) => Some(item.name.as_str()),
+            _ => None,
+        }
     }
 
     /// The filters as a single collapsed line of chips, or the full editor when expanded.
@@ -1361,7 +1547,7 @@ impl App {
     fn actions_view(&self) -> Element<'_, Message> {
         let can_capture = !self.busy;
         let can_search = self.parsed.as_ref().is_some_and(Result::is_ok) && !self.searching;
-        let can_open = matches!(self.trade, TradeState::Ready(_));
+        let can_open = matches!(self.trade, TradeState::Ready(_) | TradeState::Bulk(_));
 
         row![
             button(
@@ -1763,6 +1949,14 @@ fn shorten(text: &str, limit: usize) -> String {
 
 /// `1` instead of `1.00`, and `42.5` instead of `42.50`: prices are read at a glance, so only
 /// meaningful decimals are shown.
+/// A unit rate needs more precision than a price: one chaos is 0.0055 divine, and rounding that to
+/// "0.01" would be a different trade.
+fn rate_text(rate: f64) -> String {
+    let decimals = if rate >= 1.0 { 2 } else { 4 };
+    let text = format!("{rate:.decimals$}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 fn amount_text(amount: f64) -> String {
     if (amount - amount.round()).abs() < 0.005 {
         return format!("{amount:.0}");
@@ -1981,6 +2175,22 @@ async fn price_check(
     .and_then(|result| result)
 }
 
+/// Runs the bulk exchange off the UI thread, with the same league and notice handling as a search.
+async fn bulk_check(
+    client: pt_trade::Client,
+    request: pt_trade::ExchangeRequest,
+    mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
+) -> Result<BulkOutcome, String> {
+    run_blocking(move || {
+        let league = search_league(&client)?;
+        client
+            .exchange_notified(&league, &request, &mut notice)
+            .map_err(|error| error_text(&error))
+    })
+    .await
+    .and_then(|result| result)
+}
+
 /// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
 /// answer whose wait time matters, so it is spelled out instead of being retried silently.
 fn error_text(error: &pt_trade::Error) -> String {
@@ -2023,6 +2233,15 @@ mod tests {
         assert_eq!(amount_text(42.5), "42.5");
         assert_eq!(amount_text(1.25), "1.25");
         assert_eq!(amount_text(1.2), "1.2");
+    }
+
+    #[test]
+    fn a_unit_rate_keeps_the_digits_that_matter() {
+        assert_eq!(rate_text(0.005_461), "0.0055");
+        assert_eq!(rate_text(0.166_667), "0.1667");
+        assert_eq!(rate_text(180.25), "180.25");
+        assert_eq!(rate_text(2.0), "2");
+        assert_eq!(rate_text(1234.56), "1234.56");
     }
 
     #[test]
