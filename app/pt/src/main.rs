@@ -614,6 +614,8 @@ enum Message {
     Searched(u64, Result<SearchOutcome, String>),
     /// A bulk exchange finished; the number is the capture it belongs to.
     Exchanged(u64, Result<BulkOutcome, String>),
+    /// Today's divine rate arrived after the answer, so the median line can be re-read.
+    Rate,
     /// The trade site made the running search wait, so the panel can say why it is slow.
     TradeNotice(u64, pt_trade::Notice),
     /// Opens the search on the trade site in the player's browser.
@@ -782,8 +784,17 @@ impl App {
             let notice = move |notice: pt_trade::Notice| {
                 let _ = reports.try_send(Message::TradeNotice(search, notice));
             };
+            let rate_client = client.clone();
             let result = price_check(client, item, choices, properties, pseudo, notice).await;
+            // The answer goes to the panel first: the rate only changes how the median line reads,
+            // so a slow or refused exchange must not hold the price back.
+            let league = result.as_ref().ok().map(|outcome| outcome.league.clone());
             let _ = output.send(Message::Searched(search, result)).await;
+            if let Some(league) = league
+                && rate_check(rate_client, league).await.is_some()
+            {
+                let _ = output.send(Message::Rate).await;
+            }
         }))
     }
 
@@ -990,6 +1001,9 @@ impl App {
                 search,
                 result.map(|outcome| TradeState::Bulk(Box::new(outcome))),
             ),
+            // No state of its own: the view reads the rate out of its cache, so landing it is
+            // enough to redraw the median line.
+            Message::Rate => Task::none(),
             Message::TradeNotice(search, notice) => {
                 if search != self.search {
                     return Task::none();
@@ -2281,13 +2295,9 @@ async fn price_check(
     run_blocking(move || {
         let league = search_league(&client)?;
         let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo);
-        let outcome = client
+        client
             .price_check_notified(&league, &request, &mut notice)
-            .map_err(|error| error_text(&error))?;
-        // The listings are in hand; today's rate only changes how the median line reads, so it is
-        // fetched after the answer instead of delaying it.
-        divine_rate(&client, &league, &mut notice);
-        Ok(outcome)
+            .map_err(|error| error_text(&error))
     })
     .await
     .and_then(|result| result)
@@ -2307,6 +2317,16 @@ async fn bulk_check(
     })
     .await
     .and_then(|result| result)
+}
+
+/// Refreshes the divine rate off the UI thread, after the answer is already on screen. A failure is
+/// only logged by [`divine_rate`]: the panel has the search result and the median falls back to the
+/// currency the listing is priced in.
+async fn rate_check(client: pt_trade::Client, league: String) -> Option<f64> {
+    run_blocking(move || divine_rate(&client, &league, &mut |_| {}))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
