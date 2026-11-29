@@ -163,6 +163,18 @@ path serves `en`, `ru`, `cmn-Hant` and `ko`; only the item names on the site dif
 The overlay never embeds the trade site. It shows the five cheapest listings (price and how long ago the listing went
 up) and a button that hands the search URL to `xdg-open`.
 
+## Currency conversion
+
+The median is easier to read when chaos and divine listings are one market, so the panel learns today's divine price
+from the exchange: `build_rate_request` asks for divine in chaos, and the median of the offers is the rate. A price
+check fetches it after the search, so a failed exchange call costs only the converted median line, never the answer;
+the rate is cached for fifteen minutes per league (the exchange moves by a few percent a day, and re-asking for every
+check would spend the exchange budget on numbers that did not change), and a failed refresh keeps the last rate of the
+same league. `SearchOutcome::median_chaos` then pools chaos and divine listings into one chaos median, and the price
+block adds the divine equivalent once the median reaches one divine (`~348 chaos median (2 divine)`). Other
+currencies are left out rather than converted with an invented rate, and the cheapest price stays exactly the listing's
+own price and currency, because that is what the player pays.
+
 ## Bulk exchange
 
 Currency, fossils, essences and the other stackables are traded by the currency exchange, where a listing says what
@@ -171,8 +183,8 @@ stackable and an `ExchangeRequest` when it is: `want` is the item's `trade_tag`,
 for divine and both for everything else (the same choice upstream's `pathofexile-bulk.ts` makes), sorted by `have`.
 The exchange's own rate-limit budget (5 per 15 s, learned from `X-Rate-Limit-Ip`) is a third `Kind` next to search and
 fetch. The answer is split into one `BulkOffer` per paid currency, each sorted by rate (paid ÷ received), and the panel
-quotes the best rate per unit of the item in both currencies instead of a listing price. No currency conversion is
-applied: a divine rate and a chaos rate are different numbers, not one number scaled.
+quotes the best rate per unit of the item in both currencies instead of a listing price. The two buckets are not merged
+through the exchange rate: a divine rate and a chaos rate are what a seller actually asks, not one number scaled.
 
 Divination cards are not on the exchange (they have no trade tag), so they are searched as ordinary items by name — the
 trade site's `type` is the card name — and an untagged stackable is searched the same way instead of being rejected.
@@ -204,7 +216,7 @@ Known gaps:
 | Anointments/oils and the attribute/mana/energy-shield totals are not searched. | The query uses fewer filters than upstream's, so results are broader. |
 | The exchange ignores the item's stack size as a minimum and has no seller/stock filter. | Offers smaller than the stack in hand can top the list. |
 | A unique stat without a printed range is sent as an exact filter, where upstream hides it. | Harmless for fixed stats; could narrow a variable one. |
-| No currency conversion (divine ↔ chaos). | The panel shows the price in the listed currency. |
+| The median converts only chaos and divine listings. | An item listed only in other currencies keeps the single-currency median, or none. |
 
 
 ## Milestones
@@ -220,8 +232,9 @@ Known gaps:
 - **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel shows the price,
   the five cheapest listings and the editable filter list, `--price <file> [lang]` runs the same path headless, `Open
   in browser` hands the search URL to `xdg-open`.
-- **M3 — price-check parity**: filters (3274 lines), the remaining pseudo totals, currency conversion. The resistance
-  and maximum-life totals, the influence toggles, advanced mod descriptions and the bulk exchange are already in.
+- **M3 — price-check parity**: filters (3274 lines) and the remaining pseudo totals. The resistance and maximum-life
+  totals, the influence toggles, advanced mod descriptions, the bulk exchange and the divine rate conversion are
+  already in.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.
