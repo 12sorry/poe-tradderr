@@ -146,6 +146,7 @@ What the query contains, ported from `pathofexile-trade.ts` and `create-stat-fil
 | currency of price | `chaos_divine` only for non-craftable items — a rare is regularly the cheapest in alchemy orbs |
 | stats | one `and` group; a printed line that resolves to several trade ids becomes a `count(min 1)` group |
 | pseudo totals | resistances and maximum life are summed from the lines that feed them; a switched-on total replaces those lines, so the query asks for the sum instead of repeating the roll |
+| influences | `Has Shaper Influence` and its five siblings, switched off by default like upstream's default preset |
 
 Rolls are relaxed the way the site's default preset does it: ±10 % around the printed value, clamped to the roll's
 range. A plain `+72 to maximum Life` has no printed range, so `min == max == 72` and it is searched exactly; a
@@ -185,7 +186,7 @@ Known gaps:
 | Gap | Effect |
 |---|---|
 | Currency, divination cards and other bulk items are rejected with a message. | The currency exchange is a different API and is not implemented. |
-| Influences, anointments/oils and the attribute/mana/energy-shield totals are not searched. | The query uses fewer filters than upstream's, so results are broader. |
+| Anointments/oils and the attribute/mana/energy-shield totals are not searched. | The query uses fewer filters than upstream's, so results are broader. |
 | A unique stat without a printed range is sent as an exact filter, where upstream hides it. | Harmless for fixed stats; could narrow a variable one. |
 | No currency conversion (divine ↔ chaos). | The panel shows the price in the listed currency. |
 
@@ -204,7 +205,7 @@ Known gaps:
   the five cheapest listings and the editable filter list, `--price <file> [lang]` runs the same path headless, `Open
   in browser` hands the search URL to `xdg-open`.
 - **M3 — price-check parity**: filters (3274 lines), the remaining pseudo totals, bulk exchange. The resistance and
-  maximum-life totals are already in, as are advanced mod descriptions.
+  maximum-life totals, the influence toggles and advanced mod descriptions are already in.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.
