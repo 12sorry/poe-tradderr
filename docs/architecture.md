@@ -44,12 +44,14 @@ Verified while building the M0 spike:
 | Does the X11 selection work between the game and this process? | Yes, both are X11 clients; no compositor involvement. |
 | Does `XTest` reach the game? | Yes, it goes to the X input focus, which stays on the game while a layer surface has the Wayland keyboard focus. |
 | Tray integration | `ksni` (StatusNotifierItem) works with quickshell and KDE trays; `Activate` toggles the panel. |
+| Can a global hotkey be grabbed while the game has focus? | Not with `XGrabKey` — Wine holds an active keyboard grab. XInput2 raw key events do arrive, and they leave the key to the game. |
 
 ## Milestones
 
 - **M0 — spike (done)**: layer-shell panel over the game, game window discovery, XTest `Ctrl+C`, X11 clipboard read and
-  write, tray icon (show/hide/quit), headless `--status` / `--capture-once` entry points, dev probes
-  (`clipboard_probe`, `xtest_probe`).
+  write, global `Ctrl+D` hotkey (XInput2 raw events), tray icon (show/hide/quit), headless `--status` /
+  `--capture-once` entry points, dev probes (`clipboard_probe`, `xtest_probe`, `grab_probe`, `rawkey_probe`,
+  `hotkey_probe`).
 - **M1 — data and parser**: `cargo data-sync` (done), Rust port of `renderer/src/parser` (2534 lines), one-time oracle
   from the TypeScript parser to diff against.
 - **M2 — trade and MVP UI**: item → search request → results list in a layer surface, `xdg-open` for the trade site.
@@ -60,15 +62,27 @@ Verified while building the M0 spike:
 
 ## Global hotkeys
 
-Upstream registers OS-level shortcuts. On Linux there are two options:
+Upstream registers OS-level shortcuts. The implemented approach is **XInput2 raw key events**
+(`pt_host::hotkey`), which beat the two obvious alternatives:
 
-1. **X11 key grab** (`x11rb::grab_key` on the root window): works because the game is an X11 client, needs no
-   compositor support, and is the closest match to upstream behaviour. Grabbing a key that the game also uses is the
-   only caveat, hence `Ctrl+D` (unbound in game).
-2. **Compositor bindings**: niri (`binds` with `spawn`) and Hyprland (`bind`). No extra privileges, but the hotkey lives
-   in the user's compositor config and needs a small IPC client.
+| Approach | Result |
+|---|---|
+| Passive `XGrabKey` on the root window | Fires only while our own window has the X focus. With the game focused it never fires: Wine keeps an *active* keyboard grab, and an active grab beats every passive one (measured with `grab_probe`). |
+| Compositor bindings (niri `binds`, Hyprland `bind`) | Works, but the hotkey moves into the user's config and needs an IPC client to talk back to the app. Kept as a documented fallback. |
+| **XInput2 raw key events** (used) | Delivered from the device, below grabs and focus, and they do not consume the key. The game still receives its own `Ctrl+C`; the app only observes. Measured with `rawkey_probe` and `hotkey_probe`. |
 
-M2 starts with (1) and keeps (2) as a documented fallback.
+Details of the listener:
+
+- One mask element per device, with `RAW_KEY_PRESS | RAW_KEY_RELEASE` **or-ed**: the protocol counts mask
+  elements, not words, so a two-element list is serialized too short and the server answers `BadValue`.
+- Raw events carry a keycode only, so modifier state (`Shift`/`Control`/`Alt`/`Super`, both sides) is tracked by hand.
+- Auto-repeat and the duplicate event the server sends for the master and the slave device are collapsed by a 250 ms
+  guard per combination.
+- `MappingNotify` re-resolves the keycodes, so a layout switch does not silently break the hotkey.
+- Bound combination: `Ctrl+D` only — the upstream default. `Ctrl+C` is deliberately unbound, because it is the key the
+  game copies with; binding it would start a price check on every manual copy and re-inject its own `Ctrl+C`.
+- A hotkey pressed while the panel is hidden reveals the panel before capturing, otherwise the result would be
+  rendered into a surface that draws nothing.
 
 ## Risks
 

@@ -17,7 +17,7 @@ so the split is:
 | Game window: lookup, geometry, focus | X11 (`x11rb`) — the game itself is an X11 client |
 | Ctrl+C / text injection | XTest |
 | Clipboard | X11 `CLIPBOARD` selection, with the Proton and KDE workarounds |
-| Hotkeys | X11 key grabs on the game, compositor binds as a fallback |
+| Hotkeys | XInput2 raw key events (a passive `XGrabKey` cannot win against Wine's active grab) |
 
 The overlay therefore needs no XWayland, no `--ozone-platform` hacks and no fullscreen transparent window.
 
@@ -36,16 +36,26 @@ cargo run -p poetradderr -- --status        # print the game window it found
 cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
 ```
 
-The app puts an icon in the tray (StatusNotifierItem): left click toggles the panel, the menu can show it, hide it or
-quit. While the panel is focused, `Esc` hides it and `Ctrl+Q` quits. Hiding keeps the process running with the
-surface transparent and click-through, so the game gets every click.
+Hotkeys:
 
-Two developer probes live in `crates/pt-host/examples`:
+| Key | Action |
+|---|---|
+| `Ctrl+D` (global, works while the game has focus) | price check: inject `Ctrl+C`, read the item, reveal the panel |
+| `Esc` (panel focused) | hide the panel |
+| `Ctrl+Q` (panel focused) | quit |
+
+The app puts an icon in the tray (StatusNotifierItem): left click toggles the panel, the menu can show it, hide it or
+quit. Hiding keeps the process running with the surface transparent and click-through, so the game gets every click.
+
+Developer probes live in `crates/pt-host/examples`:
 
 ```shell
 cargo run -p pt-host --example clipboard_probe              # read CLIPBOARD
 cargo run -p pt-host --example clipboard_probe -- --set hi  # own CLIPBOARD, then read it back
 cargo run -p pt-host --example xtest_probe                  # check that Ctrl+C reaches the X focus
+cargo run -p pt-host --example grab_probe                   # why XGrabKey is not enough (game focus)
+cargo run -p pt-host --example rawkey_probe                 # XInput2 raw key events arrive
+cargo run -p pt-host --example hotkey_probe                 # the hotkey listener fires on Ctrl+D
 ```
 
 Game data (`items.ndjson`, `stats.ndjson`, translations) is not committed. Fetch it from the upstream data repository:

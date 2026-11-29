@@ -7,6 +7,7 @@
 pub mod clipboard;
 pub mod display;
 pub mod game;
+pub mod hotkey;
 pub mod input;
 
 use std::time::Duration;
@@ -39,6 +40,8 @@ pub enum Error {
     ClipboardTimeout(Duration),
     #[error("clipboard owner failed: {0}")]
     ClipboardOwner(String),
+    #[error("hotkey listener failed: {0}")]
+    Hotkeys(String),
     #[error("keysym {0:#x} is not in the keymap")]
     Keycode(u32),
     #[error(transparent)]

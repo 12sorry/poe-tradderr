@@ -14,9 +14,15 @@ use iced_exwlshell::layershell::application;
 use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize};
 use iced_exwlshell::settings::LayerShellSettings;
 use iced_exwlshell::to_layer_message;
+use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
 
 const GAME_TITLE: &str = "Path of Exile";
+/// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
+///
+/// `Ctrl+C` is deliberately not bound: it is the key the game itself copies an item with, and
+/// binding it would make every manual copy start a price check (and re-inject its own `Ctrl+C`).
+const HOTKEYS: [Combo; 1] = [Combo::CTRL_D];
 /// Panel size in logical pixels; the layer surface keeps it while the panel is hidden.
 const PANEL_WIDTH: i32 = 560;
 const PANEL_HEIGHT: i32 = 520;
@@ -101,6 +107,8 @@ struct GameSnapshot {
 
 struct App {
     host: Option<Arc<Mutex<Host>>>,
+    /// X display the hotkey listener watches; `None` until the game is found.
+    display: Option<String>,
     connection_error: Option<String>,
     snapshot: Option<GameSnapshot>,
     captured: Option<CapturedItem>,
@@ -120,6 +128,8 @@ enum Message {
     CopyCaptured,
     Refreshed(Result<GameSnapshot, String>),
     Captured(Outcome),
+    /// A global hotkey fired while the game had the focus.
+    Hotkey(Combo),
     /// Sent by the tray icon's left click.
     TogglePanel,
     ShowPanel,
@@ -137,6 +147,7 @@ impl App {
     fn boot() -> (Self, Task<Message>) {
         let mut app = Self {
             host: None,
+            display: None,
             connection_error: None,
             snapshot: None,
             captured: None,
@@ -168,7 +179,12 @@ impl App {
             }
         });
 
-        Subscription::batch([tray::subscription(), keys])
+        let hotkeys = match &self.display {
+            Some(display) => Subscription::run_with(display.clone(), hotkey_stream),
+            None => Subscription::none(),
+        };
+
+        Subscription::batch([tray::subscription(), keys, hotkeys])
     }
 
     fn connect(&mut self) {
@@ -178,6 +194,7 @@ impl App {
                 self.status = String::from("game window found");
                 self.snapshot = Some(snapshot);
                 self.connection_error = None;
+                self.display = Some(host.display().to_owned());
                 self.host = Some(Arc::new(Mutex::new(host)));
             }
             Err(error) => {
@@ -187,6 +204,19 @@ impl App {
                 self.snapshot = None;
             }
         }
+    }
+
+    fn start_capture(&mut self) -> Task<Message> {
+        let Some(host) = self.host.as_ref().map(Arc::clone) else {
+            self.status = String::from("game window not found");
+            return Task::none();
+        };
+        if self.busy {
+            return Task::none();
+        }
+        self.busy = true;
+        self.status = String::from("capturing...");
+        Task::perform(capture(host), Message::Captured)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -202,14 +232,17 @@ impl App {
                 };
                 Task::perform(refresh(host), Message::Refreshed)
             }
-            Message::Capture => {
-                let Some(host) = self.host.as_ref().map(Arc::clone) else {
-                    self.status = String::from("game window not found");
-                    return Task::none();
+            Message::Capture => self.start_capture(),
+            Message::Hotkey(combo) => {
+                tracing::debug!(?combo, "hotkey triggered a capture");
+                // A price check from the game has to reveal the panel, otherwise the result lands in
+                // a surface that draws nothing.
+                let reveal = if self.visible {
+                    Task::none()
+                } else {
+                    self.show()
                 };
-                self.busy = true;
-                self.status = String::from("capturing...");
-                Task::perform(capture(host), Message::Captured)
+                Task::batch([reveal, self.start_capture()])
             }
             Message::CopyCaptured => {
                 if let (Some(host), Some(captured)) = (self.host.as_ref(), self.captured.as_ref()) {
@@ -311,7 +344,7 @@ impl App {
             button(if self.busy {
                 "Capturing..."
             } else {
-                "Capture item (Ctrl+C)"
+                "Capture item (Ctrl+D)"
             })
             .on_press_maybe((!self.busy).then_some(Message::Capture)),
             button("Copy text")
@@ -338,6 +371,9 @@ impl App {
                 body,
                 text(&self.status).size(12),
                 controls,
+                text("Ctrl+D in game - price check   Esc - hide   Ctrl+Q - quit")
+                    .size(11)
+                    .style(iced::widget::text::secondary),
                 captured_view
             ]
             .spacing(12)
@@ -383,6 +419,33 @@ impl App {
             Task::done(Message::SetInputRegion(RegionActionCB::new(|_| {}))),
         ])
     }
+}
+
+/// Streams global hotkey presses into the application.
+///
+/// The signature is dictated by `Subscription::run_with`, which hands the stream builder a reference to
+/// the key it was registered with.
+#[allow(clippy::ptr_arg, reason = "run_with keys the stream on &T")]
+fn hotkey_stream(x_display: &String) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let x_display = x_display.clone();
+    tracing::info!(%x_display, "starting the hotkey listener");
+    iced::stream::channel(
+        16,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            std::thread::spawn(move || match Hotkeys::spawn(&x_display, &HOTKEYS) {
+                Ok(hotkeys) => {
+                    for combo in hotkeys.into_receiver() {
+                        if output.try_send(Message::Hotkey(combo)).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(error) => tracing::error!(%error, "global hotkeys are unavailable"),
+            });
+            // The listener lives in its own thread; this stream only forwards its events.
+            std::future::pending::<()>().await;
+        },
+    )
 }
 
 fn lock(host: &Arc<Mutex<Host>>) -> MutexGuard<'_, Host> {
