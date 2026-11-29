@@ -2,10 +2,17 @@
 //!
 //! Only the two calls a price check needs are implemented: search (`POST /api/trade/search/…`) and
 //! fetch the first page of listings (`GET /api/trade/fetch/…`). Both are public: no login, no
-//! cookies. Rate limiting is handled by the site with a `429`; the message is passed through to the
-//! panel instead of retrying behind the player's back.
+//! cookies.
+//!
+//! The site punishes bursts with a `429`, so the client keeps its own budget and takes the numbers
+//! from the site: every response carries `X-Rate-Limit-Ip` (`5:10:60,…` for search, `12:4:10,…`
+//! for fetch), and a sliding window per endpoint stops a request that would break a rule. A `429`
+//! that names a wait parks every request for that long and the offending call is retried once; the
+//! wait is reported through [`Notice`] first, because a search that silently stalls is worse than
+//! one that says why.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -39,11 +46,189 @@ pub enum Error {
     NoLeague,
 }
 
-/// Cloning shares the connection pool, so a price check can hand its own client to a worker thread.
+/// The site's budget for the search endpoint, for a response that does not carry its own numbers.
+///
+/// Measured from `X-Rate-Limit-Ip`: `5:10:60,15:60:300,30:300:1800,600:21600:3600`. A steady one
+/// search per second — the interval upstream documents — would break both the ten-second and the
+/// minute rule, so the header wins whenever it is there and this is only the fallback for an error
+/// page. The six-hour rules are left out: they never bind for a human, and honouring one would mean
+/// a worker thread asleep for the afternoon.
+const SEARCH_RULES: [Rule; 2] = [
+    Rule {
+        max: 5,
+        period: Duration::from_secs(10),
+    },
+    Rule {
+        max: 15,
+        period: Duration::from_secs(60),
+    },
+];
+
+/// The same for the fetch endpoint: `12:4:10,16:12:300,…`, twelve fetches per four seconds and
+/// sixteen per five minutes.
+const FETCH_RULES: [Rule; 2] = [
+    Rule {
+        max: 12,
+        period: Duration::from_secs(4),
+    },
+    Rule {
+        max: 16,
+        period: Duration::from_secs(300),
+    },
+];
+
+/// The longest wait a `429` may ask for and still get an automatic retry.
+///
+/// Waiting longer would hold the price check open for minutes; past this the panel shows the wait
+/// and lets the player press `Refresh` when it has passed.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
+
+/// Something the client had to wait for, reported while the price check is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// The site answered `429`; the client waits as long as it asked and retries once.
+    RateLimited { wait_seconds: u64 },
+}
+
+/// One rate limit as the site publishes it: at most `max` requests in `period`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rule {
+    max: usize,
+    period: Duration,
+}
+
+impl Rule {
+    /// Parses `X-Rate-Limit-Ip`: `5:10:60,15:60:300`, where the third number is the penalty for
+    /// breaking the rule and is not needed here.
+    fn parse_list(header: &str) -> Vec<Self> {
+        header
+            .split(',')
+            .filter_map(|entry| {
+                let mut parts = entry.trim().split(':');
+                let max = parts.next()?.trim().parse().ok()?;
+                let seconds: u64 = parts.next()?.trim().parse().ok()?;
+                (max > 0 && seconds > 0).then(|| Self {
+                    max,
+                    period: Duration::from_secs(seconds),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The endpoint a request spends from the budget. The search and fetch endpoints have separate
+/// limits, so a fetch never delays the search that asked for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Search,
+    Fetch,
+}
+
+impl Kind {
+    fn index(self) -> usize {
+        match self {
+            Self::Search => 0,
+            Self::Fetch => 1,
+        }
+    }
+
+    fn default_rules(self) -> Vec<Rule> {
+        match self {
+            Self::Search => SEARCH_RULES.to_vec(),
+            Self::Fetch => FETCH_RULES.to_vec(),
+        }
+    }
+}
+
+/// How many requests have left recently, per endpoint, and the pause a `429` asked for.
+///
+/// A sliding window rather than a fixed interval: the site counts the last ten seconds, not the
+/// gap since the last request, and the long rules (600 requests per six hours) are never reached by
+/// a human but must not be violated by a script either.
+#[derive(Debug)]
+struct Budget {
+    rules: [Vec<Rule>; 2],
+    sent: [std::collections::VecDeque<Instant>; 2],
+    paused_until: Option<Instant>,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            rules: [Kind::Search.default_rules(), Kind::Fetch.default_rules()],
+            sent: Default::default(),
+            paused_until: None,
+        }
+    }
+}
+
+impl Budget {
+    /// How long a request of `kind` has to wait, and records when it will leave.
+    ///
+    /// Reserving the send time instead of just the wait means ten searches started at once leave
+    /// as the window frees up, rather than all at the same later instant.
+    fn reserve(&mut self, kind: Kind, now: Instant) -> Duration {
+        let index = kind.index();
+        let rules = &self.rules[index];
+        let sent = &mut self.sent[index];
+
+        // Anything older than the longest window cannot matter again.
+        let longest = rules
+            .iter()
+            .map(|rule| rule.period)
+            .max()
+            .unwrap_or_default();
+        sent.retain(|at| now.saturating_duration_since(*at) < longest || *at > now);
+
+        let mut wait = Duration::ZERO;
+        for rule in rules {
+            let window: Vec<Instant> = sent
+                .iter()
+                .copied()
+                .filter(|at| now.saturating_duration_since(*at) < rule.period)
+                .collect();
+            if window.len() >= rule.max {
+                // Enough of them have to age out before this request fits; the one that would free
+                // the last needed slot decides when.
+                let freed_at = window[window.len() - rule.max] + rule.period;
+                wait = wait.max(freed_at.saturating_duration_since(now));
+            }
+        }
+
+        let paused_until = self.paused_until;
+        let at = paused_until.map_or(now + wait, |paused| (now + wait).max(paused));
+        let wait = at.saturating_duration_since(now);
+        sent.push_back(now + wait);
+        wait
+    }
+
+    /// Replaces the budget of `kind` with the limits the site just published.
+    fn learn(&mut self, kind: Kind, rules: Vec<Rule>) {
+        if !rules.is_empty() {
+            self.rules[kind.index()] = rules;
+        }
+    }
+
+    /// Blocks every request for `wait`, because the site said so.
+    fn pause(&mut self, wait: Duration, now: Instant) {
+        let until = now + wait;
+        self.paused_until = Some(self.paused_until.map_or(until, |paused| paused.max(until)));
+    }
+
+    /// How much of a `429` pause is left.
+    fn pause_remaining(&self, now: Instant) -> Duration {
+        self.paused_until
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
+    }
+}
+
+/// Cloning shares the connection pool and the budget, so a price check can hand its own client to a
+/// worker thread and still be paced against every other check.
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
     base: String,
+    budget: Arc<Mutex<Budget>>,
 }
 
 impl Client {
@@ -62,6 +247,82 @@ impl Client {
         Self {
             agent: ureq::Agent::new_with_config(config),
             base: base.into(),
+            budget: Arc::default(),
+        }
+    }
+
+    /// Waits until the budget allows a request of `kind`, then charges it.
+    fn spend(&self, kind: Kind) {
+        let wait = {
+            let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+            budget.reserve(kind, Instant::now())
+        };
+        if wait > Duration::ZERO {
+            std::thread::sleep(wait);
+        }
+        // A `429` may have landed while this request held its slot, and a pause only applies to
+        // requests that reserve after it: one already on its way still has to sit it out.
+        loop {
+            let pause = {
+                let budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+                budget.pause_remaining(Instant::now())
+            };
+            if pause == Duration::ZERO {
+                return;
+            }
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// Stops every request for `wait`.
+    fn pause(&self, wait: Duration) {
+        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.pause(wait, Instant::now());
+    }
+
+    /// Takes the limits a response published, so the next request is paced by the real rules.
+    fn learn(&self, kind: Kind, rules: Vec<Rule>) {
+        if rules.is_empty() {
+            return;
+        }
+        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        budget.learn(kind, rules);
+    }
+
+    /// Runs one request against the budget, retrying once after a `429` that named a wait it can
+    /// honour. `notice` is told before the wait starts.
+    fn call<T>(
+        &self,
+        kind: Kind,
+        notice: &mut dyn FnMut(Notice),
+        mut request: impl FnMut() -> Result<(T, Vec<Rule>), Error>,
+    ) -> Result<T, Error> {
+        let mut retried = false;
+        loop {
+            self.spend(kind);
+            let retry_after = match request() {
+                Ok((value, rules)) => {
+                    self.learn(kind, rules);
+                    return Ok(value);
+                }
+                Err(Error::RateLimited { retry_after }) => retry_after,
+                Err(other) => return Err(other),
+            };
+            let wait = retry_after
+                .map(Duration::from_secs)
+                .filter(|wait| *wait <= MAX_RETRY_WAIT);
+            match wait {
+                Some(wait) if !retried => {
+                    self.pause(wait);
+                    notice(Notice::RateLimited {
+                        wait_seconds: wait.as_secs(),
+                    });
+                    retried = true;
+                }
+                // The site asked for longer than a price check may wait, or this is the second
+                // answer in a row: the panel gets the wait instead of another silent attempt.
+                _ => return Err(Error::RateLimited { retry_after }),
+            }
         }
     }
 
@@ -73,23 +334,46 @@ impl Client {
     fn leagues(&self) -> Result<Vec<League>, Error> {
         let url = format!("{}/api/leagues?type=main&realm=pc", self.base);
         let response = self.agent.get(&url).call()?;
-        read_json(response)
+        // The league list is fetched once and cached, and its own limits are generous, so it is not
+        // paced: only the search and fetch budgets are kept.
+        let (leagues, _rules) = read_json(response)?;
+        Ok(leagues)
     }
 
     /// Runs a search and returns the first page of listing ids.
     pub fn search(&self, league: &str, request: &SearchRequest) -> Result<SearchResult, Error> {
+        self.search_notified(league, request, &mut |_| {})
+    }
+
+    fn search_notified(
+        &self,
+        league: &str,
+        request: &SearchRequest,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<SearchResult, Error> {
         let url = format!("{}/api/trade/search/{}", self.base, encode_segment(league));
         let body = serde_json::to_vec(request)?;
-        let response = self
-            .agent
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .send(&body)?;
-        read_json(response)
+        self.call(Kind::Search, notice, || {
+            let response = self
+                .agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .send(&body)?;
+            read_json(response)
+        })
     }
 
     /// Fetches up to ten listings at once, which is what the site allows per request.
     pub fn fetch(&self, query_id: &str, ids: &[String]) -> Result<Vec<Pricing>, Error> {
+        self.fetch_notified(query_id, ids, &mut |_| {})
+    }
+
+    fn fetch_notified(
+        &self,
+        query_id: &str,
+        ids: &[String],
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<Vec<Pricing>, Error> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -104,14 +388,17 @@ impl Client {
             joined,
             encode_segment(query_id)
         );
-        let response = self.agent.get(&url).call()?;
-        let fetched: FetchResponse = read_json(response)?;
-        Ok(fetched
-            .result
-            .into_iter()
-            .flatten()
-            .map(Pricing::from_listing)
-            .collect())
+        self.call(Kind::Fetch, notice, || {
+            let response = self.agent.get(&url).call()?;
+            let (fetched, rules): (FetchResponse, _) = read_json(response)?;
+            let listings = fetched
+                .result
+                .into_iter()
+                .flatten()
+                .map(Pricing::from_listing)
+                .collect();
+            Ok((listings, rules))
+        })
     }
 
     /// Convenience for the MVP: fetch the first page of a search.
@@ -120,9 +407,19 @@ impl Client {
         league: &str,
         request: &SearchRequest,
     ) -> Result<SearchOutcome, Error> {
-        let found = self.search(league, request)?;
+        self.price_check_notified(league, request, &mut |_| {})
+    }
+
+    /// The whole price check, reporting any wait through `notice` while it is still running.
+    pub fn price_check_notified(
+        &self,
+        league: &str,
+        request: &SearchRequest,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<SearchOutcome, Error> {
+        let found = self.search_notified(league, request, notice)?;
         let ids: Vec<String> = found.result.iter().take(10).cloned().collect();
-        let listings = self.fetch(&found.id, &ids)?;
+        let listings = self.fetch_notified(&found.id, &ids, notice)?;
         Ok(SearchOutcome {
             url: self.search_url(league, &found.id),
             league: league.to_owned(),
@@ -148,17 +445,27 @@ impl Default for Client {
     }
 }
 
+/// Reads a response body, together with the rate limits the site published with it.
+///
+/// The limits come from `X-Rate-Limit-Ip`; they are the site's own numbers for this endpoint, which
+/// is more trustworthy than any interval this client could guess.
 fn read_json<T: DeserializeOwned>(
     mut response: ureq::http::Response<ureq::Body>,
-) -> Result<T, Error> {
+) -> Result<(T, Vec<Rule>), Error> {
     let status = response.status().as_u16();
-    // The rate-limit answer is the one error whose wait matters to the player, so it is read
-    // before the body consumes the response.
+    // The rate-limit answer is the one error whose wait matters to the player, so the headers are
+    // read before the body consumes the response.
     let retry_after = response
         .headers()
         .get("retry-after")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse().ok());
+    let rules = response
+        .headers()
+        .get("x-rate-limit-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(Rule::parse_list)
+        .unwrap_or_default();
     let text = response.body_mut().read_to_string()?;
     if status == 429 {
         return Err(Error::RateLimited { retry_after });
@@ -169,7 +476,9 @@ fn read_json<T: DeserializeOwned>(
             message: api_message(&text),
         });
     }
-    serde_json::from_str(&text).map_err(Error::Decode)
+    serde_json::from_str(&text)
+        .map(|value| (value, rules))
+        .map_err(Error::Decode)
 }
 
 /// Picks the softcore challenge league out of the list `/api/leagues` returns.
@@ -492,6 +801,7 @@ struct ListedItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::{Filters, Query, Status};
 
     #[test]
     fn listing_timestamps_become_a_coarse_age() {
@@ -584,6 +894,234 @@ mod tests {
             api_message("<html>cloudflare</html>"),
             "<html>cloudflare</html>"
         );
+    }
+
+    /// The moments, in milliseconds after `now`, at which `count` requests would leave.
+    fn schedule(budget: &mut Budget, kind: Kind, count: usize, now: Instant) -> Vec<u128> {
+        let mut at = now;
+        (0..count)
+            .map(|_| {
+                at += budget.reserve(kind, at);
+                at.duration_since(now).as_millis()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_published_rules_are_parsed() {
+        assert_eq!(
+            Rule::parse_list("5:10:60,15:60:300"),
+            [
+                Rule {
+                    max: 5,
+                    period: Duration::from_secs(10)
+                },
+                Rule {
+                    max: 15,
+                    period: Duration::from_secs(60)
+                },
+            ]
+        );
+        // Unreadable entries are dropped instead of becoming a rule of zero requests, which would
+        // block the client forever.
+        assert!(Rule::parse_list("").is_empty());
+        assert!(Rule::parse_list("nonsense").is_empty());
+        assert!(Rule::parse_list("0:10:0").is_empty());
+        assert!(Rule::parse_list("5:0:0").is_empty());
+    }
+
+    #[test]
+    fn a_burst_waits_for_the_sites_window_to_roll() {
+        let now = Instant::now();
+
+        // Five searches fit in ten seconds; the sixth waits for the first to leave the window.
+        let mut budget = Budget::default();
+        assert_eq!(
+            schedule(&mut budget, Kind::Search, 6, now),
+            [0, 0, 0, 0, 0, 10_000]
+        );
+
+        // The fetch budget is a different one, so the fetch that belongs to a search does not
+        // queue behind it: twelve fit in four seconds.
+        let mut budget = Budget::default();
+        assert_eq!(budget.reserve(Kind::Search, now), Duration::ZERO);
+        assert_eq!(budget.reserve(Kind::Fetch, now), Duration::ZERO);
+        assert_eq!(
+            schedule(&mut budget, Kind::Fetch, 12, now),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4_000]
+        );
+    }
+
+    #[test]
+    fn a_sustained_burst_waits_for_the_longer_window() {
+        let now = Instant::now();
+        let mut budget = Budget::default();
+        // Five per ten seconds allows fifteen in half a minute, but the site also allows only
+        // fifteen per minute: the sixteenth search waits for the first five to age out.
+        let mut expected = vec![0u128; 5];
+        expected.extend([10_000u128; 5]);
+        expected.extend([20_000u128; 5]);
+        expected.extend([60_000u128; 5]);
+        assert_eq!(schedule(&mut budget, Kind::Search, 20, now), expected);
+    }
+
+    #[test]
+    fn a_published_budget_replaces_the_fallback() {
+        let now = Instant::now();
+        let mut budget = Budget::default();
+        budget.learn(Kind::Search, Rule::parse_list("2:10:60"));
+        assert_eq!(schedule(&mut budget, Kind::Search, 3, now), [0, 0, 10_000]);
+    }
+
+    #[test]
+    fn a_pause_holds_every_request() {
+        let now = Instant::now();
+        let mut budget = Budget::default();
+        budget.pause(Duration::from_secs(5), now);
+        assert_eq!(budget.reserve(Kind::Search, now).as_secs(), 5);
+        assert_eq!(budget.reserve(Kind::Fetch, now).as_secs(), 5);
+        // A second, shorter pause does not shorten the first one.
+        budget.pause(Duration::from_secs(1), now);
+        assert_eq!(budget.reserve(Kind::Fetch, now).as_secs(), 5);
+
+        // Once it has passed, nothing is held back and the rest of it is nothing.
+        assert_eq!(
+            budget.pause_remaining(now + Duration::from_secs(5)),
+            Duration::ZERO
+        );
+        assert_eq!(budget.pause_remaining(now), Duration::from_secs(5));
+    }
+
+    /// A client that will not be contacted: every test drives the budget with a closure instead.
+    fn offline_client() -> Client {
+        Client::with_base("http://127.0.0.1:9")
+    }
+
+    #[test]
+    fn a_rate_limit_answer_is_waited_out_and_retried_once() {
+        let client = offline_client();
+        let mut attempts = 0;
+        let mut notices = Vec::new();
+        let result = client.call(Kind::Search, &mut |notice| notices.push(notice), || {
+            attempts += 1;
+            if attempts == 1 {
+                // A zero wait keeps the test instant; the header path itself is the point.
+                Err(Error::RateLimited {
+                    retry_after: Some(0),
+                })
+            } else {
+                Ok((7, Vec::new()))
+            }
+        });
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(attempts, 2);
+        assert_eq!(notices, [Notice::RateLimited { wait_seconds: 0 }]);
+    }
+
+    #[test]
+    fn a_second_rate_limit_answer_is_reported_instead_of_retried_again() {
+        let client = offline_client();
+        let mut attempts = 0;
+        let mut notices = Vec::new();
+        let result = client.call(
+            Kind::Search,
+            &mut |notice| notices.push(notice),
+            || -> Result<(u32, Vec<Rule>), Error> {
+                attempts += 1;
+                Err(Error::RateLimited {
+                    retry_after: Some(0),
+                })
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::RateLimited {
+                retry_after: Some(0)
+            })
+        ));
+        assert_eq!(attempts, 2);
+        assert_eq!(notices, [Notice::RateLimited { wait_seconds: 0 }]);
+    }
+
+    #[test]
+    fn a_wait_longer_than_a_price_check_is_not_waited_out() {
+        let client = offline_client();
+        let mut attempts = 0;
+        let mut notices = Vec::new();
+        let result = client.call(Kind::Search, &mut |notice| notices.push(notice), || {
+            attempts += 1;
+            Err::<(u32, Vec<Rule>), _>(Error::RateLimited {
+                retry_after: Some(600),
+            })
+        });
+        // The panel shows "try again in 600 s" instead of holding the worker for ten minutes.
+        assert!(matches!(
+            result,
+            Err(Error::RateLimited {
+                retry_after: Some(600)
+            })
+        ));
+        assert_eq!(attempts, 1);
+        assert!(notices.is_empty());
+    }
+
+    /// Runs a two-answer HTTP server: a `429` with `Retry-After: 0`, then a search result.
+    ///
+    /// It keeps the test honest about the whole path — the header parsing, the retry and the
+    /// decode — instead of only the closure `call` receives.
+    fn rate_limited_once() -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // The connections stay open until both answers are written: closing a socket that
+            // still holds an unread request body resets the connection and the answer is lost.
+            let found = r#"{"id":"abc","total":1,"result":["one"]}"#;
+            let mut open = Vec::new();
+            for answer in [
+                String::from(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{found}",
+                    found.len()
+                ),
+            ] {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(answer.as_bytes());
+                let _ = stream.flush();
+                open.push(stream);
+            }
+            drop(open);
+        });
+        base
+    }
+
+    #[test]
+    fn a_rate_limited_search_is_retried_through_the_http_client() {
+        let client = Client::with_base(rate_limited_once());
+        let request = SearchRequest::sorted_by_price(Query {
+            status: Status {
+                option: String::from("online"),
+            },
+            name: None,
+            base_type: Some(String::from("Chaos Orb")),
+            stats: Vec::new(),
+            filters: Filters::default(),
+        });
+
+        let mut notices = Vec::new();
+        let found = client
+            .search_notified("Covens", &request, &mut |notice| notices.push(notice))
+            .unwrap();
+        assert_eq!(found.id, "abc");
+        assert_eq!(found.result, ["one"]);
+        assert_eq!(notices, [Notice::RateLimited { wait_seconds: 0 }]);
     }
 
     #[test]

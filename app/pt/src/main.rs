@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use iced::font::Weight;
+use iced::futures::SinkExt as _;
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Row, button, checkbox, column, container, row, scrollable, space, text, text_input,
@@ -403,6 +404,8 @@ struct App {
     /// A short confirmation ("item text copied") for the footer.
     notice: Option<String>,
     notice_is_error: bool,
+    /// The notice is the trade site's rate limit, so it goes away once the search lands.
+    notice_is_wait: bool,
     busy: bool,
     /// A `Host::connect` is in flight.
     connecting: bool,
@@ -472,6 +475,8 @@ enum Message {
     Copied,
     /// A search finished; the number is the capture it belongs to.
     Searched(u64, Result<SearchOutcome, String>),
+    /// The trade site made the running search wait, so the panel can say why it is slow.
+    TradeNotice(u64, pt_trade::Notice),
     /// Opens the search on the trade site in the player's browser.
     OpenSearch,
     /// Expands or collapses the filter editor.
@@ -513,6 +518,7 @@ impl App {
             capture_error: None,
             notice: None,
             notice_is_error: false,
+            notice_is_wait: false,
             busy: false,
             connecting: false,
             capture_when_connected: false,
@@ -607,10 +613,17 @@ impl App {
         self.searching = true;
         let search = self.search;
         let item = item.clone();
-        Task::perform(
-            price_check(self.client.clone(), item, choices, properties),
-            move |result| Message::Searched(search, result),
-        )
+        let client = self.client.clone();
+        // A stream rather than a `Task::perform`, because a rate-limited search has something to
+        // say before it finishes: the panel shows the wait while the worker sits it out.
+        Task::stream(iced::stream::channel(4, async move |mut output| {
+            let mut reports = output.clone();
+            let notice = move |notice: pt_trade::Notice| {
+                let _ = reports.try_send(Message::TradeNotice(search, notice));
+            };
+            let result = price_check(client, item, choices, properties, notice).await;
+            let _ = output.send(Message::Searched(search, result)).await;
+        }))
     }
 
     fn start_capture(&mut self) -> Task<Message> {
@@ -630,6 +643,7 @@ impl App {
         self.capture_error = None;
         self.notice = None;
         self.notice_is_error = false;
+        self.notice_is_wait = false;
         Task::perform(capture(host), Message::Captured)
     }
 
@@ -790,6 +804,23 @@ impl App {
                     Ok(outcome) => TradeState::Ready(Box::new(outcome)),
                     Err(error) => TradeState::Failed(error),
                 };
+                // The wait it announced is over, so the line would only be stale.
+                if self.notice_is_wait {
+                    self.notice = None;
+                    self.notice_is_wait = false;
+                }
+                Task::none()
+            }
+            Message::TradeNotice(search, notice) => {
+                if search != self.search {
+                    return Task::none();
+                }
+                let pt_trade::Notice::RateLimited { wait_seconds } = notice;
+                self.notice = Some(format!(
+                    "Rate limited by the trade site: waiting {wait_seconds} s, then one retry"
+                ));
+                self.notice_is_error = false;
+                self.notice_is_wait = true;
                 Task::none()
             }
             Message::OpenSearch => {
@@ -1868,13 +1899,14 @@ async fn price_check(
     item: Item,
     choices: Vec<StatChoice>,
     properties: Vec<PropertyChoice>,
+    mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
         let league = search_league(&client)?;
         let request = pt_trade::build_query_full(&item, &league, &choices, &properties)
             .map_err(|error| error.to_string())?;
         client
-            .price_check(&league, &request)
+            .price_check_notified(&league, &request, &mut notice)
             .map_err(|error| error_text(&error))
     })
     .await
