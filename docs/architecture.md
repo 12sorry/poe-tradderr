@@ -57,7 +57,8 @@ States are explicit and never leave stale data on screen looking fresh:
 | searching | the previous numbers, plus a spinner and a dim "searching" | the previous rows |
 | ready | the median of the returned prices, the count and the league | up to five rows, age coloured by freshness |
 | empty result | "No price" and the reason | one line saying how to widen the search |
-| rate limited | "trade site rate limit, try again in Ns" plus `Retry` | previous rows |
+| waiting out a rate limit | the previous numbers, footer "waiting N s, then one retry" | previous rows |
+| still rate limited | "Rate limited: try again in N s" plus `Retry` | previous rows |
 | failed | the error plus `Retry` | none |
 
 Filter edits have no `Apply` button. A checkbox rebuilds the query and starts a search at once; a typed bound waits
@@ -161,8 +162,16 @@ that the stat exists. `build_query_with` is `build_query_full` over the default 
 `build_query_with` over the unturned defaults. Bounds are written as integers when they are whole numbers, because
 the site rejects `6.0` as a link count or gem level.
 
-A `429` is not retried by the client: `Error::RateLimited` carries the `Retry-After` delay and the panel shows it as
-"trade site rate limit, try again in 37 s" instead of a dead endpoint.
+Searches are paced, because a price check is one keypress away and the site answers bursts with a `429`. The client
+keeps a sliding window per endpoint and takes the limits from the site instead of guessing: every response carries
+`X-Rate-Limit-Ip` (`5:10:60,…` for search, `12:4:10,…` for fetch, measured 2026-11-29), so a request that would break
+a rule sleeps until a slot frees up rather than spending the penalty. The budget lives behind an `Arc<Mutex<_>>`, so
+every clone of `Client` — and every worker thread a price check hands one to — queues against the same window.
+
+A `429` that names a wait of at most 30 s parks every request for that long, reports it through `Notice`, and retries
+the call once. The panel's footer shows the wait ("rate limited by the trade site: waiting 13 s, then one retry"), so
+nothing is retried silently. A second `429`, or a wait longer than a price check may sit out, comes back as
+`Error::RateLimited { retry_after }` and the price block says "try again in N s" with `Retry`.
 
 Known gaps:
 
@@ -171,7 +180,6 @@ Known gaps:
 | Currency, divination cards and other bulk items are rejected with a message. | The currency exchange is a different API and is not implemented. |
 | Pseudo stats (total resistance, total life), influences and anointments/oils are not searched. | The query uses fewer filters than upstream's, so results are broader. |
 | A unique stat without a printed range is sent as an exact filter, where upstream hides it. | Harmless for fixed stats; could narrow a variable one. |
-| No rate-limit smoothing: a `429` is shown as text. | Upstream queues and waits instead. |
 | No currency conversion (divine ↔ chaos). | The panel shows the price in the listed currency. |
 
 

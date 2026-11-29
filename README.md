@@ -45,7 +45,8 @@ the listings, then the filters, then the actions.
 
 The price block shows the cheapest listing, the median of the returned prices and how many listings came back
 (`230 listings · Covens`). While a search runs the old numbers stay on screen with a small spinner; a failed search
-says why and offers `Retry`, and a rate-limited one says how long to wait.
+says why and offers `Retry`, and a rate-limited one first waits out the site's pause (the footer says how long) and
+only then fails with the time to try again.
 
 Below it are the five cheapest listings with their price and how long ago they went up, coloured by freshness. There is
 no inner scroll: the panel asks the compositor for exactly the height its content needs, and more listings are a
