@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use x11rb::connection::Connection;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt as _, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
@@ -16,13 +17,33 @@ use crate::{Error, Result};
 const KEYSYM_C: u32 = 0x0063;
 const KEYSYM_CONTROL_L: u32 = 0xffe3;
 
+/// The physical keys, named the way the XKB keymap names positions rather than characters.
+///
+/// Row B, third key is `C` and row C, third key is `D` on every keyboard layout; only the symbol
+/// the key produces changes. The names come from the standard XKB keycodes component.
+pub const KEY_C: &str = "AB03";
+pub const KEY_D: &str = "AC03";
+
+/// The physical key that carries `keysym` on a US layout, for the handful of keys this app presses.
+///
+/// A layout does not have to include a Latin group at all: on a pure Russian layout the keysym
+/// `d` is nowhere in the keymap, and a symbol lookup fails although the key is right there. The
+/// game is a Windows build with its own keyboard handling, so what it needs is the physical key.
+fn key_name_of(keysym: u32) -> Option<&'static str> {
+    match keysym {
+        0x0063 => Some(KEY_C),
+        0x0064 => Some(KEY_D),
+        _ => None,
+    }
+}
+
 /// Delay between the injected key events; Proton drops them when they arrive in one batch.
 const KEY_DELAY: Duration = Duration::from_millis(4);
 
 /// Sends `Ctrl+C`, which is how the game copies the hovered item.
 pub fn send_ctrl_c(conn: &RustConnection, root: Window) -> Result<()> {
     let control = keycode_of(conn, KEYSYM_CONTROL_L)?;
-    let c = keycode_of(conn, KEYSYM_C)?;
+    let c = game_keycode(conn, KEYSYM_C)?;
 
     press(conn, root, control)?;
     press(conn, root, c)?;
@@ -31,6 +52,53 @@ pub fn send_ctrl_c(conn: &RustConnection, root: Window) -> Result<()> {
 
     conn.flush()?;
     Ok(())
+}
+
+/// The keycode of the physical key `name` in the current XKB keymap.
+///
+/// Key names are four characters and are stored in keycode order, so the name's index plus
+/// `first_key` is the keycode. A server without XKB reports no names, which is not an error worth
+/// distinguishing from "this keymap has no such key".
+pub fn keycode_named(conn: &RustConnection, name: &str) -> Result<u8> {
+    let missing = || Error::KeyName(name.to_owned());
+    // XKB refuses every request until the client has agreed on a version, and the refusal is a
+    // `BadAccess` that says nothing about the key; the handshake is one round trip and cheap
+    // enough to do beside the lookup itself.
+    let supported = conn
+        .xkb_use_extension(1, 0)
+        .map_err(|_| missing())?
+        .reply()
+        .map(|reply| reply.supported)
+        .unwrap_or(false);
+    if !supported {
+        return Err(missing());
+    }
+
+    let reply = conn
+        .xkb_get_names(xkb::ID::USE_CORE_KBD.into(), xkb::NameDetail::KEY_NAMES)
+        .map_err(|_| missing())?
+        .reply()
+        .map_err(|_| missing())?;
+
+    let names = reply.value_list.key_names.ok_or_else(missing)?;
+
+    let wanted: [u8; 4] = name.as_bytes().try_into().unwrap_or_default();
+    names
+        .iter()
+        .position(|key| key.name == wanted)
+        .map(|index| reply.first_key + index as u8)
+        .ok_or_else(missing)
+}
+
+/// The keycode of the key that carries `keysym`, going by physical position first and by symbol
+/// second.
+pub fn game_keycode(conn: &RustConnection, keysym: u32) -> Result<u8> {
+    if let Some(name) = key_name_of(keysym)
+        && let Ok(keycode) = keycode_named(conn, name)
+    {
+        return Ok(keycode);
+    }
+    keycode_of(conn, keysym)
 }
 
 /// Translates a keysym into a keycode of the current keymap.

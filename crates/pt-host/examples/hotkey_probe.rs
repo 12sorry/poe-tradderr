@@ -4,7 +4,7 @@
 //! cargo run -p pt-host --example hotkey_probe
 //! ```
 //!
-//! Starts the listener for `Ctrl+D` and `Ctrl+C`, then injects `Ctrl+D` and `Ctrl+C` through XTest.
+//! Starts the listener for `Ctrl+D` and `Ctrl+C`, then injects them through XTest.
 //! The injection travels the same path as a real key press, so a firing listener proves the hotkey
 //! works while the game holds its active keyboard grab.
 
@@ -60,7 +60,7 @@ fn send_ctrl(
     keysym: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let control = pt_host::input::keycode_of(conn, 0xffe3)?;
-    let key = pt_host::input::keycode_of(conn, keysym)?;
+    let key = pt_host::input::game_keycode(conn, keysym)?;
     for (kind, keycode) in [(2u8, control), (2, key), (3, key), (3, control)] {
         conn.xtest_fake_input(kind, keycode, x11rb::CURRENT_TIME, root, 0, 0, 0)?
             .check()?;

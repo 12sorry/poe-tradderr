@@ -404,6 +404,10 @@ struct App {
     notice: Option<String>,
     notice_is_error: bool,
     busy: bool,
+    /// A `Host::connect` is in flight.
+    connecting: bool,
+    /// A capture was asked for before the host was ready; it runs once the connection lands.
+    capture_when_connected: bool,
     /// Whether the panel is mapped and clickable. Hiding keeps the surface alive but makes it
     /// fully transparent and lets every click through to the game.
     visible: bool,
@@ -461,6 +465,11 @@ enum Message {
     Capture,
     CopyCaptured,
     Captured(Result<CapturedItem, String>),
+    /// The host found the game (or did not); the connection runs off the UI thread because
+    /// scanning every X window can take a while on a busy server.
+    Connected(Result<Arc<Host>, String>),
+    /// The item text was written to the clipboard by a worker.
+    Copied,
     /// A search finished; the number is the capture it belongs to.
     Searched(u64, Result<SearchOutcome, String>),
     /// Opens the search on the trade site in the player's browser.
@@ -505,6 +514,8 @@ impl App {
             notice: None,
             notice_is_error: false,
             busy: false,
+            connecting: false,
+            capture_when_connected: false,
             visible: true,
             panel_height: PANEL_HEIGHT,
         };
@@ -520,7 +531,7 @@ impl App {
             app.filters_open = std::env::var_os("PT_FILTERS_OPEN").is_some();
             tasks.push(app.start_search());
         } else {
-            app.connect();
+            tasks.push(app.connect());
         }
         tasks.push(app.relayout());
         (app, Task::batch(tasks))
@@ -559,19 +570,17 @@ impl App {
         ])
     }
 
-    fn connect(&mut self) {
-        match Host::connect(GAME_TITLE) {
-            Ok(host) => {
-                self.display = Some(host.display().to_owned());
-                self.connection_error = None;
-                self.host = Some(Arc::new(Mutex::new(host)));
-            }
-            Err(error) => {
-                tracing::info!(%error, "cannot reach the game yet");
-                self.connection_error = Some(error.to_string());
-                self.host = None;
-            }
+    /// Starts looking for the game on a worker thread.
+    ///
+    /// `Host::connect` walks every window of every candidate display, which is fast on an idle
+    /// session and not on a loaded one; doing it in `update` would freeze the panel before its
+    /// first frame.
+    fn connect(&mut self) -> Task<Message> {
+        if self.connecting {
+            return Task::none();
         }
+        self.connecting = true;
+        Task::perform(connect_host(), Message::Connected)
     }
 
     /// Starts the trade search for the item the panel just parsed, with the filters as they are.
@@ -606,10 +615,12 @@ impl App {
 
     fn start_capture(&mut self) -> Task<Message> {
         if self.host.is_none() {
-            self.connect();
+            // The lookup is asynchronous now, so the capture waits for its answer instead of
+            // failing while the connection is still being made.
+            self.capture_when_connected = true;
+            return self.connect();
         }
         let Some(host) = self.host.as_ref().map(Arc::clone) else {
-            self.capture_error = Some(String::from("Path of Exile window not found"));
             return Task::none();
         };
         if self.busy {
@@ -631,10 +642,7 @@ impl App {
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Reconnect => {
-                self.connect();
-                Task::none()
-            }
+            Message::Reconnect => self.connect(),
             Message::Refresh => self.start_search(),
             Message::Capture => self.start_capture(),
             Message::FilterToggled(index, include) => {
@@ -699,10 +707,43 @@ impl App {
                 Task::batch([reveal, self.start_capture()])
             }
             Message::CopyCaptured => {
-                if let (Some(host), Some(captured)) = (self.host.as_ref(), self.captured.as_ref()) {
-                    lock(host).write_clipboard(captured.text.clone());
-                    self.notice = Some(String::from("Item text copied"));
-                    self.notice_is_error = false;
+                let Some(host) = self.host.as_ref().map(Arc::clone) else {
+                    return Task::none();
+                };
+                let Some(captured) = self.captured.as_ref() else {
+                    return Task::none();
+                };
+                // Taking the selection can wait for the owner to answer, so it happens on a worker
+                // and the confirmation appears when the clipboard is actually ours.
+                Task::perform(copy_text(host, captured.text.clone()), |()| Message::Copied)
+            }
+            Message::Copied => {
+                self.notice = Some(String::from("Item text copied"));
+                self.notice_is_error = false;
+                Task::none()
+            }
+            Message::Connected(result) => {
+                self.connecting = false;
+                match result {
+                    Ok(host) => {
+                        self.display = Some(host.display().to_owned());
+                        self.connection_error = None;
+                        // This message is the only owner of the connection.
+                        let host =
+                            Arc::into_inner(host).expect("a fresh connection has no other owner");
+                        self.host = Some(Arc::new(Mutex::new(host)));
+                    }
+                    Err(error) => {
+                        tracing::info!(%error, "cannot reach the game yet");
+                        self.connection_error = Some(error);
+                        self.host = None;
+                    }
+                }
+                if self.capture_when_connected {
+                    self.capture_when_connected = false;
+                    if self.host.is_some() {
+                        return self.start_capture();
+                    }
                 }
                 Task::none()
             }
@@ -1792,6 +1833,22 @@ fn input_style(valid: bool) -> impl Fn(&iced::Theme, text_input::Status) -> text
             selection: ACCENT_SOFT,
         }
     }
+}
+
+/// Finds the game on a worker thread.
+async fn connect_host() -> Result<Arc<Host>, String> {
+    run_blocking(|| {
+        Host::connect(GAME_TITLE)
+            .map(Arc::new)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .and_then(|result| result)
+}
+
+/// Hands the captured text back to the clipboard on a worker thread.
+async fn copy_text(host: Arc<Mutex<Host>>, text: String) {
+    let _ = run_blocking(move || lock(&host).write_clipboard(text)).await;
 }
 
 /// Runs a blocking clipboard round trip off the UI thread.

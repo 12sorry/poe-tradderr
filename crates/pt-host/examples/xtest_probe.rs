@@ -68,10 +68,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The modifier state is updated *after* the press of the modifier itself, so the Control
     // press arrives with a clean state and its release still reports Control as held.
+    // Go by the physical key, exactly like the game path does: on a layout without a Latin group
+    // the `c` keysym is not in the keymap at all, and only the position is left.
+    let named = pt_host::input::keycode_named(&conn, pt_host::input::KEY_C)?;
+    let c = pt_host::input::game_keycode(&conn, 0x63)?;
+    println!("physical C is keycode {named}, the game path uses {c}");
+    if named != c {
+        return Err(format!("the physical C key resolves to {named}, not {c}").into());
+    }
+    // On a Latin keymap the symbol and the position must agree; on a layout without a Latin group
+    // the symbol lookup fails, which is the whole reason the physical lookup exists.
+    match pt_host::input::keycode_of(&conn, 0x63) {
+        Ok(symbol) if symbol != named => {
+            return Err(format!("the `c` symbol is keycode {symbol}, not {named}").into());
+        }
+        _ => {}
+    }
     let expected = [
         (true, pt_host::input::keycode_of(&conn, 0xffe3)?, false),
-        (true, pt_host::input::keycode_of(&conn, 0x63)?, true),
-        (false, pt_host::input::keycode_of(&conn, 0x63)?, true),
+        (true, c, true),
+        (false, c, true),
         (false, pt_host::input::keycode_of(&conn, 0xffe3)?, true),
     ];
 

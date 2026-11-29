@@ -55,24 +55,55 @@ fn atom(conn: &RustConnection, name: &str) -> Result<Atom> {
     Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
 }
 
+/// The atoms the clipboard bridge uses.
+///
+/// Interning is a round trip each, and a capture polls the clipboard up to ten times, so the
+/// connection keeps one set instead of looking them up again per read.
+#[derive(Debug, Clone, Copy)]
+pub struct Atoms {
+    clipboard: Atom,
+    targets: Atom,
+    utf8: Atom,
+    text: Atom,
+    string: Atom,
+    property: Atom,
+}
+
+impl Atoms {
+    /// Looks the atoms up on `conn`.
+    pub fn load(conn: &RustConnection) -> Result<Self> {
+        Ok(Self {
+            clipboard: atom(conn, ATOM_CLIPBOARD)?,
+            targets: atom(conn, ATOM_TARGETS)?,
+            utf8: atom(conn, ATOM_UTF8_STRING)?,
+            text: atom(conn, ATOM_TEXT)?,
+            string: Atom::from(AtomEnum::STRING),
+            property: atom(conn, PROPERTY_NAME)?,
+        })
+    }
+}
+
 /// Reads the `CLIPBOARD` selection as text.
 ///
 /// Returns `Ok(None)` when the clipboard is empty, holds no text, or the owner did not answer in
 /// time. Large contents transferred with `INCR` are not supported yet; item text is far below the
 /// size where X11 switches to `INCR`.
-pub fn read(conn: &RustConnection, window: Window) -> Result<Option<String>> {
-    let clipboard = atom(conn, ATOM_CLIPBOARD)?;
+pub fn read(conn: &RustConnection, window: Window, atoms: &Atoms) -> Result<Option<String>> {
+    let clipboard = atoms.clipboard;
     let owner = conn.get_selection_owner(clipboard)?.reply()?.owner;
     tracing::debug!(owner, requestor = window, "reading the clipboard");
     if owner == x11rb::NONE {
         return Ok(None);
     }
 
-    let utf8 = atom(conn, ATOM_UTF8_STRING)?;
-    let property = atom(conn, PROPERTY_NAME)?;
-
-    conn.convert_selection(window, clipboard, utf8, property, x11rb::CURRENT_TIME)?
-        .check()?;
+    conn.convert_selection(
+        window,
+        clipboard,
+        atoms.utf8,
+        atoms.property,
+        x11rb::CURRENT_TIME,
+    )?
+    .check()?;
     conn.flush()?;
 
     let deadline = Instant::now() + READ_TIMEOUT;
@@ -112,8 +143,10 @@ pub fn read(conn: &RustConnection, window: Window) -> Result<Option<String>> {
 }
 
 enum Command {
+    /// Take the selection and serve `text`; `None` releases the selection instead, which is how an
+    /// empty clipboard stays empty without this process holding it.
     Set {
-        text: String,
+        text: Option<String>,
         done: mpsc::SyncSender<()>,
     },
     Stop,
@@ -148,6 +181,15 @@ impl Owner {
 
     /// Makes `text` the clipboard content and waits until the selection is actually ours.
     pub fn set(&self, text: String) {
+        self.send(Some(text));
+    }
+
+    /// Empties the clipboard by giving up the selection.
+    pub fn clear(&self) {
+        self.send(None);
+    }
+
+    fn send(&self, text: Option<String>) {
         let (done, wait) = mpsc::sync_channel(1);
         if self.commands.send(Command::Set { text, done }).is_ok() {
             let _ = wait.recv_timeout(Duration::from_millis(200));
@@ -159,14 +201,6 @@ impl Drop for Owner {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
     }
-}
-
-struct Atoms {
-    clipboard: Atom,
-    targets: Atom,
-    utf8: Atom,
-    text: Atom,
-    string: Atom,
 }
 
 fn serve(
@@ -190,12 +224,28 @@ fn serve(
     loop {
         match incoming.recv_timeout(Duration::from_millis(20)) {
             Ok(Command::Set { text, done }) => {
-                current = text;
-                if !owns_selection {
-                    owns_selection = conn
-                        .set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)
-                        .and_then(|_| conn.flush())
-                        .is_ok();
+                match text {
+                    Some(text) => {
+                        current = text;
+                        if !owns_selection {
+                            owns_selection = conn
+                                .set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)
+                                .and_then(|_| conn.flush())
+                                .is_ok();
+                        }
+                    }
+                    None => {
+                        current.clear();
+                        if owns_selection {
+                            let _ = conn.set_selection_owner(
+                                x11rb::NONE,
+                                atoms.clipboard,
+                                x11rb::CURRENT_TIME,
+                            );
+                            let _ = conn.flush();
+                            owns_selection = false;
+                        }
+                    }
                 }
                 let _ = done.send(());
             }
@@ -242,13 +292,7 @@ fn init(display: &str) -> std::result::Result<(RustConnection, Window, Atoms), S
         .root;
     let window = create_helper_window(&conn, root).map_err(|error| error.to_string())?;
 
-    let atoms = Atoms {
-        clipboard: atom(&conn, ATOM_CLIPBOARD).map_err(|error| error.to_string())?,
-        targets: atom(&conn, ATOM_TARGETS).map_err(|error| error.to_string())?,
-        utf8: atom(&conn, ATOM_UTF8_STRING).map_err(|error| error.to_string())?,
-        text: atom(&conn, ATOM_TEXT).map_err(|error| error.to_string())?,
-        string: Atom::from(AtomEnum::STRING),
-    };
+    let atoms = Atoms::load(&conn).map_err(|error| error.to_string())?;
 
     Ok((conn, window, atoms))
 }
@@ -296,9 +340,12 @@ fn answer(
     if written {
         property = request.property;
     } else {
-        tracing::warn!(
+        // Clipboard managers ask for targets this bridge does not serve (`TIMESTAMP` is the usual
+        // one). Refusing is a normal answer — the requester falls back to the targets below — and
+        // logging it at `warn` on every capture would only train the reader to ignore warnings.
+        tracing::debug!(
             target = request.target,
-            "cannot answer the selection request"
+            "refusing an unsupported selection target"
         );
     }
 

@@ -44,6 +44,8 @@ pub enum Error {
     Hotkeys(String),
     #[error("keysym {0:#x} is not in the keymap")]
     Keycode(u32),
+    #[error("the keymap has no key named {0:?}")]
+    KeyName(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -106,7 +108,21 @@ pub struct Host {
     game: Option<GameWindow>,
     /// Input-only helper window used as the requestor of clipboard conversions.
     clipboard_window: Window,
+    /// Interned once: a capture polls the clipboard several times and each lookup is a round trip.
+    clipboard_atoms: clipboard::Atoms,
     clipboard_owner: clipboard::Owner,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The connection and the clipboard threads have no useful representation; the display and
+        // the window are what a log line needs.
+        f.debug_struct("Host")
+            .field("display", &self.display)
+            .field("title", &self.title)
+            .field("game", &self.game)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Host {
@@ -132,6 +148,7 @@ impl Host {
                         "game window found"
                     );
                     let clipboard_window = clipboard::create_helper_window(&conn, root)?;
+                    let clipboard_atoms = clipboard::Atoms::load(&conn)?;
                     let clipboard_owner = clipboard::Owner::start(&display_name)?;
                     return Ok(Self {
                         conn,
@@ -140,6 +157,7 @@ impl Host {
                         title: title.to_owned(),
                         game: Some(window),
                         clipboard_window,
+                        clipboard_atoms,
                         clipboard_owner,
                     });
                 }
@@ -187,13 +205,19 @@ impl Host {
 
     /// Reads the clipboard, leaving the selection untouched.
     pub fn read_clipboard(&self) -> Result<Option<String>> {
-        clipboard::read(&self.conn, self.clipboard_window)
+        clipboard::read(&self.conn, self.clipboard_window, &self.clipboard_atoms)
     }
 
     /// Replaces the clipboard content. The text is served by a background thread, so it stays
     /// available for as long as this process lives.
     pub fn write_clipboard(&self, text: impl Into<String>) {
         self.clipboard_owner.set(text.into());
+    }
+
+    /// Empties the clipboard by releasing the selection, so it is empty without this process
+    /// holding it (and every later paste is not served by us).
+    pub fn clear_clipboard(&self) {
+        self.clipboard_owner.clear();
     }
 
     /// Sends Ctrl+C to the game and reads the item text it puts into the clipboard.
@@ -231,7 +255,9 @@ impl Host {
         if options.restore_clipboard {
             match previous {
                 Some(text) => self.write_clipboard(text),
-                None => self.write_clipboard(String::new()),
+                // Do not grab the selection to serve nothing: the clipboard was empty before the
+                // check, and owning it with an empty string would keep it that way until exit.
+                None => self.clear_clipboard(),
             }
         }
 

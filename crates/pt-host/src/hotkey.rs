@@ -7,6 +7,10 @@
 //! own `Ctrl+C`, which is exactly what a price check wants.
 //!
 //! Modifier state is tracked by hand because raw key events carry only a keycode.
+//!
+//! A modifier that was already held when the listener started is not in that state: the listener
+//! only sees presses that happen while it runs, so a `Ctrl+D` typed with `Ctrl` held from before
+//! the launch is missed once. Releasing and pressing the modifier again fixes it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +31,9 @@ use crate::{Error, Result, input};
 pub struct Combo {
     /// Bit set of the modifiers that have to be held.
     pub modifiers: u16,
+    /// The keysym of the key on a US layout. It identifies the key, not the character the player's
+    /// layout produces: the listener presses the physical key through `input::game_keycode`, so
+    /// `Ctrl+D` is the same key on a Russian layout.
     pub keysym: u32,
 }
 
@@ -250,7 +257,7 @@ fn init(display: &str) -> std::result::Result<RustConnection, String> {
 fn resolve(conn: &RustConnection, combos: &[Combo]) -> std::result::Result<Keys, String> {
     let mut resolved = Vec::with_capacity(combos.len());
     for combo in combos {
-        let keycode = input::keycode_of(conn, combo.keysym).map_err(|e| e.to_string())?;
+        let keycode = input::game_keycode(conn, combo.keysym).map_err(|e| e.to_string())?;
         resolved.push((*combo, u32::from(keycode)));
     }
 
