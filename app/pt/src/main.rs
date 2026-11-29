@@ -654,12 +654,7 @@ impl App {
                 // latest edit gets to start a search.
                 self.filter_revision += 1;
                 let revision = self.filter_revision;
-                Task::perform(
-                    async move {
-                        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
-                    },
-                    move |()| Message::BoundSettled(revision),
-                )
+                Task::perform(debounce(), move |()| Message::BoundSettled(revision))
             }
             Message::BoundSettled(revision) => {
                 if revision == self.filter_revision {
@@ -1346,6 +1341,15 @@ fn hotkey_stream(x_display: &String) -> impl iced::futures::Stream<Item = Messag
     )
 }
 
+/// Waits out a bound edit before the search runs.
+///
+/// iced runs `Task::perform` on a plain futures thread pool with no tokio reactor, so
+/// `tokio::time::sleep` would panic there and the timer would never fire; `async_io::Timer` works
+/// on any executor.
+async fn debounce() {
+    async_io::Timer::after(Duration::from_millis(DEBOUNCE_MS)).await;
+}
+
 fn lock(host: &Arc<Mutex<Host>>) -> MutexGuard<'_, Host> {
     host.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1804,4 +1808,20 @@ where
     receiver
         .await
         .map_err(|_| String::from("the worker thread died"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: the debounce used to be `tokio::time::sleep`, which panics on the futures
+    /// thread pool iced uses ("there is no reactor running") — a bound edit then killed a worker
+    /// and never started the search. Running the real debounce on a runtime-less executor proves
+    /// the replacement timer resolves there.
+    #[test]
+    fn the_debounce_timer_runs_without_a_runtime() {
+        let started = std::time::Instant::now();
+        iced::futures::executor::block_on(debounce());
+        assert!(started.elapsed() >= Duration::from_millis(DEBOUNCE_MS - 10));
+    }
 }

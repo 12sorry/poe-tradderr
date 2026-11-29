@@ -2594,6 +2594,7 @@ name = "poetradderr"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-io",
  "iced",
  "iced_exwlshell",
  "ksni",
@@ -2601,7 +2602,6 @@ dependencies = [
  "pt-host",
  "pt-item",
  "pt-trade",
- "tokio",
  "tracing",
  "tracing-subscriber",
 ]

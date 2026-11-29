@@ -33,7 +33,7 @@ sha2 = "0.10"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tokio = { version = "1", default-features = false, features = ["time"] }
+async-io = "2.6"
 ureq = "3"
 x11rb = { version = "0.14", features = ["xinput", "xtest"] }
 
