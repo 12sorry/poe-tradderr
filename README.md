@@ -3,9 +3,9 @@
 Native Linux price checker for Path of Exile. Rust rewrite of [Awakened PoE Trade](https://github.com/SnosMe/awakened-poe-trade):
 no Electron, no X11 windows for the overlay — the overlay is a real Wayland `wlr-layer-shell` surface.
 
-Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, trade search and a list of the
-cheapest listings. What is still missing is upstream's depth: filters, pseudo stats, the currency exchange and the
-other widgets (see [docs/architecture.md](docs/architecture.md)).
+Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, editable search filters, trade
+search and a list of the cheapest listings. What is still missing is upstream's depth: pseudo stats and computed
+totals, the currency exchange and the other widgets (see [docs/architecture.md](docs/architecture.md)).
 
 ## How it works
 
@@ -37,19 +37,26 @@ cargo run -p poetradderr -- --status        # print the game window it found
 cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
 cargo run -p poetradderr -- --parse item.txt [lang]  # parse item text from disk, no game needed
 cargo run -p poetradderr -- --price item.txt [lang]  # parse and search the live trade site
+cargo run -p poetradderr -- --preview item.txt [lang]  # the panel for a file, next to a normal copy
 ```
 
 The panel shows what the parser made of the captured item: name, base type and the properties the trade query will
-use. Every modifier line follows as a search filter with a checkbox and, when it has a roll, a `min`/`max` pair: clear
-a box to search the item without that line, or widen a range to ask for cheaper copies (Enter applies the typed
-bounds). Lines the trade site has no id for, such as anointment options, are listed without a checkbox. Game text no
-price check uses (requirements, gem help, flavour) is left out.
+use. The item's own numbers come first as search rows of their own — armour, evasion, energy shield, ward, block,
+weapon dps, attack speed, crit chance, item level and quality — with the numbers the game printed as the starting
+point. Every modifier line follows as another row with a checkbox and, when it has a roll, a `min`/`max` pair: clear a
+box to search the item without that line, or widen a range to ask for cheaper copies. Defence and weapon values start
+switched on (that is what makes one copy of a base worth more than another), attack speed, crit, item level and
+quality start off; a checkbox applies at once. The `Apply` button is always visible and becomes clickable when a typed
+bound is waiting; Enter applies it too. Lines the trade site has no id for, such as anointment options, are listed
+without a checkbox. Game text no price check uses (requirements, gem help, flavour) is left out.
 
 Below the filters is the trade search: the ten cheapest listings (price and how long ago the listing went up) and a
 button that opens the same search on the trade site in your browser. The overlay never embeds the site.
 
 `--parse` prints the parse result plus the trade ids. `--price` does the whole price check in the terminal: it prints
 the request body it sends and then the listings, which is the fastest way to see why a search came back empty.
+`--preview` shows the panel for a file instead of the game, so the layout can be checked without hovering anything;
+it runs next to a normal copy (the second-instance handoff is skipped for it).
 
 The league is picked automatically (the current challenge league, currently `Covens`); set `PT_LEAGUE` to search
 another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`.

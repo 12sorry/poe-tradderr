@@ -15,6 +15,7 @@ pub mod query;
 
 pub use api::{AccountStatus, Client, Error, Pricing, SearchOutcome, SearchResult};
 pub use query::{
-    BuildError, Filters, Query, SearchRequest, StatChoice, StatFilter, StatGroup, build_query,
-    build_query_with, default_range, stat_choices,
+    BuildError, Filters, PropertyChoice, PropertyKind, Query, SearchRequest, StatChoice,
+    StatFilter, StatGroup, build_query, build_query_full, build_query_with, default_range,
+    property_choices, stat_choices,
 };

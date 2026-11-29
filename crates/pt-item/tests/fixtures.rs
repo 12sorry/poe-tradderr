@@ -221,3 +221,54 @@ fn text_truncated_before_the_name_is_rejected() {
         Some(ParseError::TruncatedNamePlate)
     );
 }
+
+/// A magic item prints one composed name and no base line, so the base type has to be found inside
+/// the name. The panel searches it like any other item, by base type plus its two mods.
+#[test]
+fn magic_item_base_type_from_name_russian() {
+    let Some(item) = parse("ru", "magic_body_armour.txt") else {
+        return;
+    };
+
+    assert_eq!(item.rarity, Some(Rarity::Magic));
+    assert_eq!(
+        item.name,
+        "Нетленный Пластинчатый доспех триумфатора Бэмита"
+    );
+    assert_eq!(
+        item.base_type.as_deref(),
+        Some("Пластинчатый доспех триумфатора")
+    );
+    assert_eq!(item.info.ref_name, "Triumphant Lamellar");
+    assert_eq!(item.category.as_deref(), Some("Body Armour"));
+
+    let stats: Vec<String> = item
+        .mods
+        .iter()
+        .flat_map(|modifier| &modifier.stats)
+        .map(|stat| stat.display())
+        .collect();
+    assert_eq!(stats, ["+173 to maximum Life", "+35% to Chaos Resistance"]);
+}
+
+/// The defence and weapon numbers are the ones the trade site filters by, so they are read into
+/// their own block instead of being left in the ignored sections.
+#[test]
+fn armour_and_weapon_properties_are_parsed() {
+    let Some(armour) = parse("ru", "magic_body_armour.txt") else {
+        return;
+    };
+    assert_eq!(armour.properties.armour, Some(420.0));
+    assert_eq!(armour.properties.evasion, Some(528.0));
+    assert_eq!(armour.properties.energy_shield, None);
+
+    let Some(axe) = parse("en", "rare_axe.txt") else {
+        return;
+    };
+    // 200-300 averages to 250, and 10-20 plus 30-40 adds up to 50.
+    assert_eq!(axe.properties.physical_damage, Some(250.0));
+    assert_eq!(axe.properties.elemental_damage, Some(50.0));
+    assert_eq!(axe.properties.attack_speed, Some(1.5));
+    assert_eq!(axe.properties.crit_chance, Some(5.0));
+    assert_eq!(axe.properties.armour, None);
+}

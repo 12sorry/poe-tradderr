@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use pt_data::Data;
 use pt_item::Item;
-use pt_trade::query::{build_query, build_query_with, category_trade_id};
+use pt_trade::query::{build_query, build_query_full, build_query_with, category_trade_id};
 use pt_trade::{BuildError, SearchRequest};
 
 fn data_root() -> PathBuf {
@@ -274,4 +274,89 @@ fn a_cleared_range_searches_the_stat_alone() {
     for (id, min, max) in stat_filters(&request) {
         assert_eq!((min, max), (None, None), "{id} still filters a roll");
     }
+}
+
+/// The numbers above the modifiers become defence/weapon filters with a search margin, and they are
+/// not left to the stat filters: a body armour is compared by its armour, not only by its mods.
+#[test]
+fn the_property_block_becomes_defence_filters() {
+    let Some(item) = item("ru", "magic_body_armour.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let armour = &request.query.filters.groups["armour_filters"].filters;
+
+    assert_eq!(armour["ar"].min, Some(378.0));
+    assert_eq!(armour["ev"].min, Some(475.0));
+    assert!(armour["ar"].max.is_none());
+    assert!(!armour.contains_key("es"));
+}
+
+/// A weapon is filtered by its dps, and the elemental share stays out of the query when it is not
+/// what the weapon is for.
+#[test]
+fn a_weapon_searches_its_dps() {
+    let Some(item) = item("en", "rare_axe.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the axe can be searched");
+    let weapon = &request.query.filters.groups["weapon_filters"].filters;
+
+    // (250 + 50) * 1.5 = 450, and 250 * 1.5 = 375, both relaxed by 10%.
+    assert_eq!(weapon["dps"].min, Some(405.0));
+    assert_eq!(weapon["pdps"].min, Some(337.0));
+    assert!(!weapon.contains_key("edps"));
+    assert!(!weapon.contains_key("aps"));
+    assert!(!weapon.contains_key("crit"));
+}
+
+/// The site rejects `6.0` as a link count, so whole numbers are written without a fraction.
+#[test]
+fn whole_numbers_are_written_as_integers() {
+    let Some(item) = item("en", "linked_armour.txt") else {
+        return;
+    };
+    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let json = serde_json::to_value(&request).expect("serialises");
+
+    assert_eq!(
+        json["query"]["filters"]["socket_filters"]["filters"]["links"]["min"],
+        6
+    );
+    assert_eq!(
+        json["query"]["filters"]["armour_filters"]["filters"]["es"]["min"],
+        198
+    );
+}
+
+/// Item level and quality start switched off, but ticking them has to search the exact number: the
+/// same ring at item level 80 is not the same market as at 82.
+#[test]
+fn item_level_is_an_optional_property_filter() {
+    let Some(item) = item("en", "rare_ring.txt") else {
+        return;
+    };
+
+    let mut properties = pt_trade::property_choices(&item);
+    let level = properties
+        .iter()
+        .position(|choice| choice.kind == pt_trade::PropertyKind::ItemLevel)
+        .expect("the ring prints its item level");
+    assert!(!properties[level].include);
+    assert_eq!(properties[level].min, Some(82.0));
+
+    let request = build_query_full(&item, "Covens", &pt_trade::stat_choices(&item), &properties)
+        .expect("the ring can be searched");
+    assert!(
+        !request.query.filters.groups.contains_key("misc_filters") || {
+            let misc = &request.query.filters.groups["misc_filters"].filters;
+            !misc.contains_key("ilvl")
+        }
+    );
+
+    properties[level].include = true;
+    let request = build_query_full(&item, "Covens", &pt_trade::stat_choices(&item), &properties)
+        .expect("the ring can be searched");
+    let misc = &request.query.filters.groups["misc_filters"].filters;
+    assert_eq!(misc["ilvl"].min, Some(82.0));
 }

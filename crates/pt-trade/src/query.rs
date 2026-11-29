@@ -107,12 +107,33 @@ pub struct StatFilter {
 /// A filter value: a range or a select option.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Value {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_number"
+    )]
     pub min: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_number"
+    )]
     pub max: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub option: Option<String>,
+}
+
+/// Writes a whole number without a fractional part.
+///
+/// Most filters are counts (`links`, `gem_level`) and the site rejects `6.0` for them as "not an
+/// integer". Stats with a real fraction keep it.
+fn serialize_number<S>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match *value {
+        Some(value) if value.fract() == 0.0 => serializer.serialize_i64(value as i64),
+        Some(value) => serializer.serialize_f64(value),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -141,6 +162,23 @@ impl Filters {
             .or_default()
             .filters
             .insert(key, Value::min(min));
+    }
+
+    fn set_range(
+        &mut self,
+        group: &'static str,
+        key: &'static str,
+        min: Option<f64>,
+        max: Option<f64>,
+    ) {
+        self.groups.entry(group).or_default().filters.insert(
+            key,
+            Value {
+                min,
+                max,
+                option: None,
+            },
+        );
     }
 
     fn set_bool(&mut self, group: &'static str, key: &'static str, value: bool) {
@@ -228,6 +266,161 @@ fn is_searchable(stat: &MatchedStat, kind: ModifierType) -> bool {
         .is_some_and(|ids| !ids.is_empty())
 }
 
+/// A number the game prints in the property block, as the trade site filters it.
+///
+/// These are not modifier lines: they are the item's own defence or weapon numbers, and the site
+/// keeps them in `armour_filters`/`weapon_filters` instead of the stat filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PropertyKind {
+    Armour,
+    Evasion,
+    EnergyShield,
+    Ward,
+    Block,
+    TotalDps,
+    PhysicalDps,
+    ElementalDps,
+    AttackSpeed,
+    CriticalChance,
+    ItemLevel,
+    Quality,
+}
+
+impl PropertyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PropertyKind::Armour => "armour",
+            PropertyKind::Evasion => "evasion",
+            PropertyKind::EnergyShield => "energy shield",
+            PropertyKind::Ward => "ward",
+            PropertyKind::Block => "block",
+            PropertyKind::TotalDps => "total dps",
+            PropertyKind::PhysicalDps => "physical dps",
+            PropertyKind::ElementalDps => "elemental dps",
+            PropertyKind::AttackSpeed => "attack speed",
+            PropertyKind::CriticalChance => "crit chance",
+            PropertyKind::ItemLevel => "item level",
+            PropertyKind::Quality => "quality",
+        }
+    }
+
+    /// The group and key the site expects in `filters`.
+    fn trade(self) -> (&'static str, &'static str) {
+        match self {
+            PropertyKind::Armour => ("armour_filters", "ar"),
+            PropertyKind::Evasion => ("armour_filters", "ev"),
+            PropertyKind::EnergyShield => ("armour_filters", "es"),
+            PropertyKind::Ward => ("armour_filters", "ward"),
+            PropertyKind::Block => ("armour_filters", "block"),
+            PropertyKind::TotalDps => ("weapon_filters", "dps"),
+            PropertyKind::PhysicalDps => ("weapon_filters", "pdps"),
+            PropertyKind::ElementalDps => ("weapon_filters", "edps"),
+            PropertyKind::AttackSpeed => ("weapon_filters", "aps"),
+            PropertyKind::CriticalChance => ("weapon_filters", "crit"),
+            PropertyKind::ItemLevel => ("misc_filters", "ilvl"),
+            PropertyKind::Quality => ("misc_filters", "quality"),
+        }
+    }
+
+    /// Attack speed and crit chance are printed with two decimals.
+    fn dp(self) -> bool {
+        matches!(
+            self,
+            PropertyKind::AttackSpeed | PropertyKind::CriticalChance
+        )
+    }
+}
+
+/// One property row of the panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyChoice {
+    pub kind: PropertyKind,
+    pub include: bool,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// The property filters a fresh capture starts with.
+///
+/// Defence values start switched on: they are what makes one copy of a base worth more than
+/// another. Attack speed, crit chance and block start switched off, following upstream, because
+/// they are rarely the reason two similar items differ in price. The dps rows that do not carry
+/// most of the weapon's damage start switched off as well, so a physical weapon is not searched by
+/// its elemental share.
+pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
+    let props = item.properties;
+    let mut choices = Vec::new();
+    let mut add = |kind: PropertyKind, value: Option<f64>, include: bool| {
+        if let Some(value) = value
+            && value > 0.0
+        {
+            choices.push(PropertyChoice {
+                kind,
+                include,
+                min: Some(percent_roll(value, -SEARCH_PERCENT, false, kind.dp())),
+                max: None,
+            });
+        }
+    };
+
+    add(PropertyKind::Armour, props.armour, true);
+    add(PropertyKind::Evasion, props.evasion, true);
+    add(PropertyKind::EnergyShield, props.energy_shield, true);
+    add(PropertyKind::Ward, props.ward, true);
+    add(PropertyKind::Block, props.block, false);
+
+    let attack_speed = props.attack_speed.filter(|speed| *speed > 0.0);
+    let physical = attack_speed
+        .zip(props.physical_damage)
+        .map(|(speed, damage)| damage * speed);
+    let elemental = attack_speed
+        .zip(props.elemental_damage)
+        .map(|(speed, damage)| damage * speed);
+    if physical.is_some() || elemental.is_some() {
+        let physical = physical.unwrap_or(0.0);
+        let elemental = elemental.unwrap_or(0.0);
+        let total = physical + elemental;
+        if physical > 0.0 && elemental > 0.0 {
+            add(PropertyKind::TotalDps, Some(total), true);
+        }
+        add(
+            PropertyKind::PhysicalDps,
+            (physical > 0.0).then_some(physical),
+            total > 0.0 && physical / total >= 0.67,
+        );
+        add(
+            PropertyKind::ElementalDps,
+            (elemental > 0.0).then_some(elemental),
+            total > 0.0 && elemental / total >= 0.67,
+        );
+    }
+    add(PropertyKind::AttackSpeed, props.attack_speed, false);
+    add(PropertyKind::CriticalChance, props.crit_chance, false);
+
+    // Item level and quality are exact numbers, not rolls with a range: an item level 85 base is
+    // worth more than an 84 one, and a 20% quality gem is the finished one. They start switched off,
+    // because adding them to every search would hide a lot of legitimate listings; ticking them is
+    // how a player asks for "only this base level".
+    if let Some(level) = item.item_level {
+        choices.push(PropertyChoice {
+            kind: PropertyKind::ItemLevel,
+            include: false,
+            min: Some(f64::from(level)),
+            max: None,
+        });
+    }
+    if let Some(quality) = item.quality.filter(|quality| *quality > 0) {
+        choices.push(PropertyChoice {
+            kind: PropertyKind::Quality,
+            include: false,
+            min: Some(f64::from(quality)),
+            max: None,
+        });
+    }
+
+    choices
+}
+
 /// Builds the search request for an item, with the filters a capture starts with.
 ///
 /// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
@@ -244,6 +437,16 @@ pub fn build_query_with(
     item: &Item,
     league: &str,
     choices: &[StatChoice],
+) -> Result<SearchRequest, BuildError> {
+    build_query_full(item, league, choices, &property_choices(item))
+}
+
+/// Builds the search request from the stat choices and the property choices the panel holds.
+pub fn build_query_full(
+    item: &Item,
+    league: &str,
+    choices: &[StatChoice],
+    properties: &[PropertyChoice],
 ) -> Result<SearchRequest, BuildError> {
     if let Some(category) = item.category.as_deref()
         && matches!(category, "Currency" | "Divination Card")
@@ -370,6 +573,14 @@ pub fn build_query_with(
         } else {
             groups.push(group);
         }
+    }
+
+    for property in properties {
+        if !property.include || (property.min.is_none() && property.max.is_none()) {
+            continue;
+        }
+        let (group, key) = property.kind.trade();
+        filters.set_range(group, key, property.min, property.max);
     }
 
     Ok(SearchRequest::sorted_by_price(Query {

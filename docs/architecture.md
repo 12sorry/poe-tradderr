@@ -56,7 +56,9 @@ Two crates, split so the game data can be tested without the parser:
   Lookups are plain hash maps: 4.7k items and 9.9k stats are small enough that upstream's FNV binary-search indexes
   would only add a generator.
 - `pt-item` turns copied text into an `Item`: section split, name plate, base type resolution, item level, quality,
-  sockets, stack size, influences, state markers, then modifier matching.
+  sockets, stack size, influences, state markers, defence/weapon properties, then modifier matching. A magic item
+  prints one composed name and no base line, so its base type is the longest run of words in the name the game data
+  knows as a craftable base — a port of upstream's `magicBasetype`.
 
 Everything literal comes from `client_strings.js`, so `en`, `ru`, `cmn-Hant` and `ko` are handled by the same code.
 
@@ -98,6 +100,8 @@ What the query contains, ported from `pathofexile-trade.ts` and `create-stat-fil
 | state | `corrupted = false` when the item is not corrupted; `twice_corrupted = false` when it is but not twice; `mirrored`/`fractured_item`/`split` = false only for an uncorrupted, unfractured, unmirrored item — and `split` only outside Standard |
 | gems | `gem_level.min` at max level, `quality.min` when the quality is worth filtering |
 | sockets | `links.min` for 5- and 6-links. White sockets are deliberately not filtered: they are what makes two otherwise equal items differ |
+| defence / weapon | `armour_filters` (`ar`, `ev`, `es`, `ward`, `block`) and `weapon_filters` (`dps`, `pdps`, `edps`, `aps`, `crit`) from the property block, by default only the defence values and the dps share that carries the weapon |
+| item level / quality | `misc_filters.ilvl` and `misc_filters.quality`, switched off by default and searched exactly when a player ticks them |
 | currency of price | `chaos_divine` only for non-craftable items — a rare is regularly the cheapest in alchemy orbs |
 | stats | one `and` group; a printed line that resolves to several trade ids becomes a `count(min 1)` group |
 
@@ -116,9 +120,12 @@ The overlay never embeds the trade site. It shows the ten cheapest listings (pri
 up) and a button that hands the search URL to `xdg-open`.
 
 The panel does not send the item as captured. `pt_trade::stat_choices` turns every printed modifier line into a
-`StatChoice` (which modifier, which stat, the relaxed bounds), the panel edits that list, and `build_query_with`
-builds the body from the edited choices: a switched-off line is dropped, a typed bound replaces the relaxed one, and
-two empty bounds ask only that the stat exists. `build_query` is `build_query_with` over the unturned defaults.
+`StatChoice` (which modifier, which stat, the relaxed bounds) and `pt_trade::property_choices` does the same for the
+item's own numbers (`PropertyChoice`), the panel edits both lists, and `build_query_full` builds the body from the
+edited choices: a switched-off line is dropped, a typed bound replaces the relaxed one, and two empty bounds ask only
+that the stat exists. `build_query_with` is `build_query_full` over the default properties, and `build_query` is
+`build_query_with` over the unturned defaults. Bounds are written as integers when they are whole numbers, because
+the site rejects `6.0` as a link count or gem level.
 
 Known gaps:
 

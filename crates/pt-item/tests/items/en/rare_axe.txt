@@ -1,0 +1,22 @@
+Item Class: Two Hand Axes
+Rarity: Rare
+Doom Bite
+Vaal Axe
+--------
+Quality: +20% (augmented)
+Physical Damage: 200-300 (augmented)
+Elemental Damage: 10-20, 30-40 (augmented)
+Critical Strike Chance: 5.00%
+Attacks per Second: 1.50
+Weapon Range: 1.3 metres
+--------
+Requirements:
+Level: 68
+Str: 158
+Dex: 76
+--------
+Sockets: R-R-R-R-R-R
+--------
+Item Level: 86
+--------
++100 to maximum Life

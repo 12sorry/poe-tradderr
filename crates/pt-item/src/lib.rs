@@ -81,6 +81,27 @@ pub struct Corruption {
     pub twice: bool,
 }
 
+/// The numbers the game prints above the modifiers that the trade site can filter.
+///
+/// Only the properties a price check uses: an item's requirements, a gem's description or a flask's
+/// charges are not part of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Properties {
+    pub armour: Option<f64>,
+    pub evasion: Option<f64>,
+    pub energy_shield: Option<f64>,
+    pub ward: Option<f64>,
+    /// Chance to block, in percent.
+    pub block: Option<f64>,
+    /// Average hit damage, before any `increased` modifiers.
+    pub physical_damage: Option<f64>,
+    /// Average hit damage of all the elemental lines added together.
+    pub elemental_damage: Option<f64>,
+    pub attack_speed: Option<f64>,
+    /// Critical strike chance, in percent.
+    pub crit_chance: Option<f64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sockets {
     /// Number of white sockets, which the trade filter asks for separately.
@@ -110,6 +131,7 @@ pub struct Item {
     pub gem_level: Option<u32>,
     pub stack_size: Option<StackSize>,
     pub sockets: Option<Sockets>,
+    pub properties: Properties,
     pub influences: Vec<Influence>,
     pub is_unidentified: bool,
     pub corruption: Option<Corruption>,
@@ -227,6 +249,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         gem_level: None,
         stack_size: None,
         sockets: None,
+        properties: Properties::default(),
         influences: Vec::new(),
         is_unidentified: false,
         corruption: None,
@@ -251,6 +274,9 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
     let mut leftover = Vec::new();
     let mut mods = Vec::new();
     for section in &sections {
+        // The defence and weapon numbers sit in the same section as quality, so they are read
+        // before the section parsers decide whether the section is otherwise known.
+        parse_combat_properties(section, &mut item, strings);
         if item.quality.is_none() {
             // Equipment prints "Quality: +20% (augmented)" next to its defence values; the section
             // itself is still needed for the armour/weapon numbers, so only the value is taken.
@@ -414,6 +440,15 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
         (Some(Rarity::Unique), _) if !item.is_unidentified => {
             data.item_by_name("UNIQUE", &item.name)
         }
+        // A magic item prints one composed name and no base line, so the base type has to be read
+        // out of the name before the lookup.
+        (Some(Rarity::Magic), _) => {
+            if item.base_type.is_none() {
+                item.base_type = magic_base_type(&item.name, data);
+            }
+            let name = item.base_type.clone().unwrap_or_else(|| item.name.clone());
+            data.item_by_name("ITEM", &name)
+        }
         _ => data.item_by_name("ITEM", item.base_type.as_deref().unwrap_or(&item.name)),
     };
 
@@ -460,6 +495,145 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
     }
 
     Ok(())
+}
+
+/// The base type inside a magic item's name.
+///
+/// A magic item has prefix and suffix modifiers around the base type, printed as one line
+/// (`Eternal Triumphant Lamellar of Bameth`) and no separate base line. The base type is the
+/// longest run of words in that name the game data knows as a craftable base, which is how upstream
+/// resolves it too. `cmn-Hant` does not put spaces between words, so for a name without spaces the
+/// runs are made of characters instead.
+fn magic_base_type(name: &str, data: &Data) -> Option<String> {
+    let spaced = name.contains(' ');
+    let pieces = split_name(name, spaced);
+    let mut best: Option<String> = None;
+
+    for start in 0..pieces.len() {
+        for end in start..pieces.len() {
+            let candidate = pieces[start..=end].join(if spaced { " " } else { "" });
+            if best
+                .as_ref()
+                .is_some_and(|best| best.len() >= candidate.len())
+            {
+                continue;
+            }
+            if data
+                .item_by_name("ITEM", &candidate)
+                .iter()
+                .any(|base| base.craftable.is_some())
+            {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    best
+}
+
+/// Splits a magic name into the units a base type can be built from: words, or characters for the
+/// locales that do not separate words.
+fn split_name(name: &str, spaced: bool) -> Vec<&str> {
+    if spaced {
+        return name.split(' ').filter(|word| !word.is_empty()).collect();
+    }
+
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for (index, _) in name.char_indices().skip(1) {
+        pieces.push(&name[start..index]);
+        start = index;
+    }
+    if start < name.len() {
+        pieces.push(&name[start..]);
+    }
+    pieces
+}
+
+/// Reads the numbers the trade site has defence and weapon filters for.
+///
+/// The game appends markers such as ` (augmented)` to the values, so only the first number of a
+/// line is taken. Damage lines print a range (`Physical Damage: 42-88`) and elemental damage prints
+/// one range per element (`Elemental Damage: 4-9, 12-20`), which is why they are turned into the
+/// average hit first: the trade site filters by that, not by the two ends.
+fn parse_combat_properties(section: &[String], item: &mut Item, strings: &ClientStrings) {
+    for line in section {
+        if item.properties.armour.is_none() {
+            item.properties.armour = labelled_number(line, strings, "ARMOUR");
+        }
+        if item.properties.evasion.is_none() {
+            item.properties.evasion = labelled_number(line, strings, "EVASION");
+        }
+        if item.properties.energy_shield.is_none() {
+            item.properties.energy_shield = labelled_number(line, strings, "ENERGY_SHIELD");
+        }
+        if item.properties.ward.is_none() {
+            item.properties.ward = labelled_number(line, strings, "TAG_WARD");
+        }
+        if item.properties.block.is_none() {
+            item.properties.block = labelled_number(line, strings, "BLOCK_CHANCE");
+        }
+        if item.properties.physical_damage.is_none() {
+            item.properties.physical_damage = labelled_damage(line, strings, "PHYSICAL_DAMAGE");
+        }
+        if item.properties.elemental_damage.is_none() {
+            item.properties.elemental_damage = labelled_damage(line, strings, "ELEMENTAL_DAMAGE");
+        }
+        if item.properties.attack_speed.is_none() {
+            item.properties.attack_speed = labelled_number(line, strings, "ATTACK_SPEED");
+        }
+        if item.properties.crit_chance.is_none() {
+            item.properties.crit_chance = labelled_number(line, strings, "CRIT_CHANCE");
+        }
+    }
+}
+
+/// The first number after a client-string label, e.g. `Energy Shield: 220 (augmented)`.
+fn labelled_number(line: &str, strings: &ClientStrings, key: &str) -> Option<f64> {
+    let rest = line.strip_prefix(strings.text(key).ok()?)?.trim_start();
+    number(rest)
+}
+
+/// The average hit of the damage range(s) after a client-string label.
+///
+/// Elemental damage prints one range per element on the same line, and the game's total is their
+/// sum, not their mean.
+fn labelled_damage(line: &str, strings: &ClientStrings, key: &str) -> Option<f64> {
+    let rest = line.strip_prefix(strings.text(key).ok()?)?.trim_start();
+    let values: Vec<f64> = rest.split(',').flat_map(damage_range).collect();
+    if values.is_empty() {
+        return None;
+    }
+    Some(values.iter().sum())
+}
+
+/// `42-88` becomes `65`, `4-9` becomes `6.5`.
+fn damage_range(text: &str) -> Vec<f64> {
+    let text = text.trim();
+    let (low, high) = match text.split_once('-') {
+        Some((low, high)) => (low, Some(high)),
+        None => (text, None),
+    };
+    let Some(low) = number(low) else {
+        return Vec::new();
+    };
+    match high.and_then(number) {
+        Some(high) => vec![(low + high) / 2.0],
+        None => vec![low],
+    }
+}
+
+/// The first number in `text`, with either decimal separator.
+fn number(text: &str) -> Option<f64> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let text = &text[start..];
+    let end = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ','))
+        .unwrap_or(text.len());
+    let text = &text[..end];
+    text.parse()
+        .ok()
+        .or_else(|| text.replace(',', ".").parse().ok())
 }
 
 /// Runs the section parsers in upstream order and reports whether the section was consumed.
