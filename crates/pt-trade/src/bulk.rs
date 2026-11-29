@@ -72,6 +72,25 @@ pub fn build_exchange_request(item: &Item) -> Option<ExchangeRequest> {
     })
 }
 
+/// The query whose offers quote one divine orb in chaos.
+///
+/// This is how the panel learns today's rate: the same endpoint that prices a divine orb, asked
+/// from the other side. The median of its offers is steadier than the first seller's number.
+pub fn build_rate_request() -> ExchangeRequest {
+    ExchangeRequest {
+        engine: "new",
+        query: ExchangeQuery {
+            status: Status {
+                option: String::from("online"),
+            },
+            have: vec![String::from("chaos")],
+            want: vec![String::from("divine")],
+            minimum: None,
+        },
+        sort: ExchangeSort { have: "asc" },
+    }
+}
+
 impl ExchangeRequest {
     /// The request body as pretty JSON, which is what `--price` prints.
     pub fn to_pretty_json(&self) -> Result<String, serde_json::Error> {
@@ -145,6 +164,31 @@ impl BulkOutcome {
     /// The bucket the price block headlines: the stable currency when it has offers.
     pub fn preferred(&self) -> Option<&BulkOffer> {
         self.offers.first()
+    }
+
+    /// The middle rate of the headlined bucket, when there are enough offers for it to mean
+    /// something.
+    ///
+    /// Used for the divine price: a single seller can be a troll or a whale, three sellers
+    /// describe the market.
+    pub fn median_rate(&self) -> Option<f64> {
+        let rates = self.preferred()?;
+        let mut rates: Vec<f64> = rates
+            .listings
+            .iter()
+            .map(BulkListing::rate)
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .collect();
+        if rates.len() < 3 {
+            return None;
+        }
+        rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let middle = rates.len() / 2;
+        Some(if rates.len().is_multiple_of(2) {
+            (rates[middle - 1] + rates[middle]) / 2.0
+        } else {
+            rates[middle]
+        })
     }
 
     pub(crate) fn from_response(
@@ -345,6 +389,41 @@ Stack Size: 4/20
         let request = build_exchange_request(&alchemy).expect("alchemy is exchangeable");
         assert_eq!(request.query.have, ["divine", "chaos"]);
         assert_eq!(request.query.want, ["alch"]);
+    }
+
+    #[test]
+    fn the_rate_query_asks_for_divine_in_chaos() {
+        let request = build_rate_request();
+        assert_eq!(request.query.have, ["chaos"]);
+        assert_eq!(request.query.want, ["divine"]);
+        assert_eq!(request.query.status.option, "online");
+    }
+
+    #[test]
+    fn the_rate_is_the_median_of_the_offers() {
+        let mut response: ExchangeResponse =
+            serde_json::from_str(RESPONSE).expect("the answer parses");
+        // Three chaos payers for one divine: 171, 180 and 900 chaos. One troll does not move the
+        // median off the market.
+        response.result[0].listing.offers[0] = serde_json::from_str(
+            r#"{"exchange":{"currency":"chaos","amount":180},"item":{"currency":"divine","amount":1,"stock":10}}"#,
+        )
+        .expect("the offer parses");
+        response.result[1].listing.offers[0] = serde_json::from_str(
+            r#"{"exchange":{"currency":"chaos","amount":900},"item":{"currency":"divine","amount":1,"stock":10}}"#,
+        )
+        .expect("the offer parses");
+        let mut outcome =
+            BulkOutcome::from_response(response, "Covens", String::new(), &[String::from("chaos")]);
+        assert_eq!(outcome.offers.len(), 1);
+        assert_eq!(outcome.offers[0].listings.len(), 2);
+        assert_eq!(outcome.median_rate(), None, "two offers are not a market");
+
+        let mut listing = outcome.offers[0].listings[1].clone();
+        listing.pay = 190.0;
+        outcome.offers[0].listings.push(listing);
+        let median = outcome.median_rate().expect("three offers have a median");
+        assert!((median - 190.0).abs() < 1e-9);
     }
 
     #[test]

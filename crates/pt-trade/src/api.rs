@@ -45,6 +45,9 @@ pub enum Error {
     Decode(#[from] serde_json::Error),
     #[error("no trade league is available")]
     NoLeague,
+    /// The exchange answered, but with too few offers to name a divine price.
+    #[error("the exchange did not quote a divine price in chaos")]
+    NoRate,
 }
 
 /// The site's budget for the search endpoint, for a response that does not carry its own numbers.
@@ -486,6 +489,15 @@ impl Client {
         ))
     }
 
+    /// Today's divine price in chaos: the median of the exchange's offers for a divine orb.
+    ///
+    /// One request on the exchange budget. The panel refreshes it every few minutes rather than per
+    /// price check, because a rate that is a quarter of an hour old is still today's rate.
+    pub fn chaos_per_divine(&self, league: &str) -> Result<f64, Error> {
+        let outcome = self.exchange(league, &crate::bulk::build_rate_request())?;
+        outcome.median_rate().ok_or(Error::NoRate)
+    }
+
     /// The exchange page that asks the same question, for "Open in browser".
     pub fn exchange_url(&self, league: &str, request: &ExchangeRequest) -> String {
         format!(
@@ -688,28 +700,54 @@ impl SearchOutcome {
     /// The median price, when the page has enough listings in one currency to mean anything.
     ///
     /// The site sorts by price, so the first listing is the cheapest. Prices in another currency
-    /// (a divine among chaos listings) are left out instead of being converted: the panel does not
-    /// know today's rate, and inventing one would make the number worse than no number.
+    /// (a divine among chaos listings) are left out: this is the fallback for when the panel has no
+    /// divine rate, so converting one here would mean inventing a number. With a rate,
+    /// [`SearchOutcome::median_chaos`] pools the two currencies instead.
     pub fn median_price(&self) -> Option<(f64, &str)> {
         let currency = self.listings.first()?.currency.as_deref()?;
-        let mut amounts: Vec<f64> = self
+        let amounts: Vec<f64> = self
             .listings
             .iter()
             .filter(|listing| listing.currency.as_deref() == Some(currency))
             .filter_map(|listing| listing.amount)
             .collect();
-        if amounts.len() < 3 {
-            return None;
-        }
-        amounts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let middle = amounts.len() / 2;
-        let median = if amounts.len().is_multiple_of(2) {
-            (amounts[middle - 1] + amounts[middle]) / 2.0
-        } else {
-            amounts[middle]
-        };
-        Some((median, currency))
+        median(amounts).map(|median| (median, currency))
     }
+
+    /// The median of every chaos or divine listing, in chaos, at today's rate.
+    ///
+    /// This is what makes a median useful on a thin market: a rare with four chaos listings and two
+    /// divine ones has six comparable prices instead of four. Any other currency is left out rather
+    /// than converted with an invented rate.
+    pub fn median_chaos(&self, chaos_per_divine: f64) -> Option<f64> {
+        let amounts: Vec<f64> = self
+            .listings
+            .iter()
+            .filter_map(|listing| {
+                let amount = listing.amount?;
+                match listing.currency.as_deref()? {
+                    "chaos" => Some(amount),
+                    "divine" => Some(amount * chaos_per_divine),
+                    _ => None,
+                }
+            })
+            .collect();
+        median(amounts)
+    }
+}
+
+/// The median of `amounts`, when there are enough of them to mean anything.
+fn median(mut amounts: Vec<f64>) -> Option<f64> {
+    if amounts.len() < 3 {
+        return None;
+    }
+    amounts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let middle = amounts.len() / 2;
+    Some(if amounts.len().is_multiple_of(2) {
+        (amounts[middle - 1] + amounts[middle]) / 2.0
+    } else {
+        amounts[middle]
+    })
 }
 
 impl Pricing {
@@ -869,6 +907,63 @@ struct ListedItem {
 mod tests {
     use super::*;
     use crate::query::{Filters, Query, Status};
+
+    fn priced(amount: f64, currency: &str) -> Pricing {
+        Pricing {
+            amount: Some(amount),
+            currency: Some(currency.to_owned()),
+            account: String::from("seller"),
+            character: None,
+            status: AccountStatus::Online,
+            item_level: None,
+            stack_size: None,
+            corrupted: false,
+            indexed: String::new(),
+        }
+    }
+
+    fn page(listings: Vec<Pricing>) -> SearchOutcome {
+        SearchOutcome {
+            league: String::from("Covens"),
+            query_id: String::new(),
+            total: listings.len() as u32,
+            listings,
+            url: String::new(),
+        }
+    }
+
+    /// The whole point of the rate: one divine listing and two chaos ones are three comparable
+    /// prices once the divine is converted, and the median then describes the market instead of a
+    /// corner of it.
+    #[test]
+    fn a_median_pools_chaos_and_divine_at_todays_rate() {
+        let page = page(vec![
+            priced(1.0, "divine"),
+            priced(2.0, "divine"),
+            priced(100.0, "chaos"),
+        ]);
+
+        // 180, 360 and 100 chaos: the middle one, not the mean.
+        assert_eq!(page.median_chaos(180.0), Some(180.0));
+        // In one currency there are only two divine prices, so the fallback has nothing to say.
+        assert_eq!(page.median_price(), None);
+    }
+
+    #[test]
+    fn a_median_needs_three_prices_and_leaves_other_currencies_out() {
+        let thin = page(vec![priced(1.0, "divine"), priced(100.0, "chaos")]);
+        assert_eq!(thin.median_chaos(180.0), None);
+
+        let alchemy = page(vec![
+            priced(10.0, "chaos"),
+            priced(12.0, "chaos"),
+            priced(14.0, "chaos"),
+            priced(3.0, "alchemy"),
+        ]);
+        assert_eq!(alchemy.median_chaos(1.0), Some(12.0));
+        // The fallback takes the first listing's currency and needs three of those.
+        assert_eq!(alchemy.median_price(), Some((12.0, "chaos")));
+    }
 
     #[test]
     fn listing_timestamps_become_a_coarse_age() {

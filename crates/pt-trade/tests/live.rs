@@ -11,12 +11,26 @@
 //! that the fetch call reads the listings back.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use pt_data::Data;
 use pt_trade::{Client, build_exchange_request, build_query, build_query_full};
 
 fn live() -> bool {
     std::env::var_os("PT_LIVE").is_some()
+}
+
+/// The tests run in parallel, and the site's limit is per IP, not per client: a fresh [`Client`]
+/// per test would give every test a fresh budget and walk straight into a `429`. One shared client
+/// keeps them on one queue, and one shared league lookup saves an unpaced request per test.
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(Client::new)
+}
+
+fn league() -> &'static str {
+    static LEAGUE: OnceLock<String> = OnceLock::new();
+    LEAGUE.get_or_init(|| client().default_league().expect("a league is available"))
 }
 
 fn data_root() -> PathBuf {
@@ -46,12 +60,12 @@ fn the_site_accepts_the_query_we_build() {
     let Some((data, item)) = parsed_fixture("rare_ring.txt") else {
         return;
     };
-    let client = Client::new();
-    let league = client.default_league().expect("a league is available");
-    let request = build_query(&item, &league, &data);
+    let client = client();
+    let league = league();
+    let request = build_query(&item, league, &data);
 
     let found = client
-        .search(&league, &request)
+        .search(league, &request)
         .expect("the trade site accepts the query");
     assert!(!found.id.is_empty());
 
@@ -73,11 +87,11 @@ fn the_site_accepts_crafted_and_fractured_ids() {
     let Some((_data, item)) = parsed_fixture("rare_ring_advanced.txt") else {
         return;
     };
-    let client = Client::new();
-    let league = client.default_league().expect("a league is available");
+    let client = client();
+    let league = league();
     let request = build_query_full(
         &item,
-        &league,
+        league,
         &pt_trade::stat_choices(&item),
         &pt_trade::property_choices(&item),
         &[],
@@ -93,7 +107,7 @@ fn the_site_accepts_crafted_and_fractured_ids() {
     );
 
     let found = client
-        .search(&league, &request)
+        .search(league, &request)
         .expect("the trade site accepts crafted and fractured ids");
     assert!(!found.id.is_empty());
 }
@@ -108,12 +122,12 @@ fn the_site_accepts_a_divination_card_search() {
     let Some((data, item)) = parsed_fixture("divination_card.txt") else {
         return;
     };
-    let client = Client::new();
-    let league = client.default_league().expect("a league is available");
-    let request = build_query(&item, &league, &data);
+    let client = client();
+    let league = league();
+    let request = build_query(&item, league, &data);
 
     let found = client
-        .search(&league, &request)
+        .search(league, &request)
         .expect("the trade site accepts a card query");
     assert!(!found.id.is_empty());
 }
@@ -128,13 +142,13 @@ fn the_site_answers_a_bulk_exchange() {
     let Some((_data, item)) = parsed_fixture("currency.txt") else {
         return;
     };
-    let client = Client::new();
-    let league = client.default_league().expect("a league is available");
+    let client = client();
+    let league = league();
     let request = build_exchange_request(&item).expect("a chaos orb is exchangeable");
     assert_eq!(request.query.want, ["chaos"]);
 
     let outcome = client
-        .exchange(&league, &request)
+        .exchange(league, &request)
         .expect("the exchange accepts the request");
     assert_eq!(outcome.league, league);
     assert!(outcome.url.contains("/trade/exchange/"));
@@ -152,6 +166,23 @@ fn the_site_answers_a_bulk_exchange() {
                 .all(|pair| pair[0].rate() <= pair[1].rate())
         );
     }
+}
+
+/// The rate the panel converts medians with: chaos paid for one divine, from the exchange.
+#[test]
+fn the_exchange_quotes_a_divine_in_chaos() {
+    if !live() {
+        return;
+    }
+    let client = client();
+    let league = league();
+    let rate = client
+        .chaos_per_divine(league)
+        .expect("the exchange names a divine price");
+    assert!(
+        rate.is_finite() && rate > 1.0,
+        "a divine is worth more than a chaos: {rate}"
+    );
 }
 
 #[test]

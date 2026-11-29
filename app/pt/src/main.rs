@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::font::Weight;
 use iced::futures::SinkExt as _;
@@ -233,6 +233,16 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
         );
     }
     println!("{} listings of {}", outcome.listings.len(), outcome.total);
+    match client.chaos_per_divine(&league) {
+        Ok(rate) => {
+            println!("rate       {} chaos per divine", amount_text(rate));
+            println!("median     {}", median_text(&outcome, Some(rate)));
+        }
+        Err(error) => {
+            println!("rate       unavailable: {error}");
+            println!("median     {}", median_text(&outcome, None));
+        }
+    }
     println!("{}", outcome.url);
     Ok(())
 }
@@ -384,6 +394,87 @@ fn search_league(client: &pt_trade::Client) -> Result<String, String> {
     tracing::info!(%league, "price checks search this league");
     *cache = Some(league.clone());
     Ok(league)
+}
+
+/// How long a divine rate stays usable. The exchange moves by a few percent a day, so a quarter of
+/// an hour old rate is still today's rate; asking again for every price check would spend the
+/// exchange budget on numbers that did not change.
+const RATE_TTL: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone)]
+struct DivineRate {
+    league: String,
+    chaos_per_divine: f64,
+    at: Instant,
+}
+
+impl DivineRate {
+    /// Whether this rate may be used for a price check in `league` without asking the exchange.
+    fn fresh(&self, league: &str) -> bool {
+        self.league == league && self.at.elapsed() < RATE_TTL
+    }
+}
+
+static DIVINE_RATE: OnceLock<Mutex<Option<DivineRate>>> = OnceLock::new();
+
+fn rate_cache() -> &'static Mutex<Option<DivineRate>> {
+    DIVINE_RATE.get_or_init(|| Mutex::new(None))
+}
+
+/// Today's divine price in chaos, fetched from the exchange when the cached one is stale.
+///
+/// The rate is what lets the median pool chaos and divine listings. A failed fetch keeps the last
+/// rate for the same league: yesterday's number still beats refusing to show a median, and a rate
+/// from another league would be a wrong number rather than an old one.
+fn divine_rate(
+    client: &pt_trade::Client,
+    league: &str,
+    notice: &mut dyn FnMut(pt_trade::Notice),
+) -> Option<f64> {
+    let last = {
+        let cache = rate_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        cache.clone().filter(|rate| rate.league == league)
+    };
+    if let Some(rate) = &last
+        && rate.fresh(league)
+    {
+        return Some(rate.chaos_per_divine);
+    }
+
+    let fetched = client
+        .exchange_notified(league, &pt_trade::build_rate_request(), notice)
+        .map_err(|error| error.to_string())
+        .and_then(|outcome| {
+            outcome
+                .median_rate()
+                .ok_or_else(|| String::from("too few offers to name a divine price"))
+        });
+
+    match fetched {
+        Ok(chaos_per_divine) => {
+            let mut cache = rate_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            *cache = Some(DivineRate {
+                league: league.to_owned(),
+                chaos_per_divine,
+                at: Instant::now(),
+            });
+            Some(chaos_per_divine)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "no divine rate; the median stays in its listed currency");
+            last.map(|rate| rate.chaos_per_divine)
+        }
+    }
+}
+
+/// The last divine rate for `league`, read without touching the network: the panel asks for this
+/// while it draws, and [`divine_rate`] fills it on a worker thread.
+fn cached_divine_rate(league: &str) -> Option<f64> {
+    let cache = rate_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    cache
+        .as_ref()
+        .filter(|rate| rate.league == league)
+        .map(|rate| rate.chaos_per_divine)
 }
 
 /// The panel's colour scale: the dark surface the game shows through, three text levels and the
@@ -1328,7 +1419,7 @@ impl App {
             }
             TradeState::Ready(outcome) => {
                 let cheapest = outcome.listings.iter().find_map(|listing| listing.price());
-                let median = outcome.median_price();
+                let median = median_text(outcome, cached_divine_rate(&outcome.league));
 
                 column![
                     row![
@@ -1340,15 +1431,7 @@ impl App {
                         self.loading_badge(),
                     ]
                     .align_y(iced::Alignment::Center),
-                    text(match median {
-                        Some((amount, currency)) =>
-                            format!("~{} {} median", amount_text(amount), currency),
-                        // Too few listings of one currency to say anything useful; the count below
-                        // already tells the player how thin the market is.
-                        None => String::new(),
-                    })
-                    .size(11)
-                    .color(MUTED),
+                    text(median).size(11).color(MUTED),
                     text(format!("{} listings · {}", outcome.total, outcome.league))
                         .size(10)
                         .color(DIM)
@@ -1949,6 +2032,37 @@ fn shorten(text: &str, limit: usize) -> String {
 
 /// `1` instead of `1.00`, and `42.5` instead of `42.50`: prices are read at a glance, so only
 /// meaningful decimals are shown.
+/// The median line under the cheapest price.
+///
+/// With today's rate, chaos and divine listings pool into one number, which is what makes a thin
+/// market readable. The number is quoted in chaos so items priced in different currencies can be
+/// compared, and a divine equivalent is added once it reaches one divine, because "2 divine" reads
+/// better than "360 chaos".
+fn median_text(outcome: &SearchOutcome, rate: Option<f64>) -> String {
+    if let Some(rate) = rate
+        && rate.is_finite()
+        && rate > 0.0
+        && let Some(chaos) = outcome.median_chaos(rate)
+    {
+        return if chaos >= rate {
+            format!(
+                "~{} chaos median ({} divine)",
+                amount_text(chaos),
+                amount_text(chaos / rate)
+            )
+        } else {
+            format!("~{} chaos median", amount_text(chaos))
+        };
+    }
+
+    match outcome.median_price() {
+        Some((amount, currency)) => format!("~{} {} median", amount_text(amount), currency),
+        // Too few listings of one currency to say anything useful; the count line already tells the
+        // player how thin the market is.
+        None => String::new(),
+    }
+}
+
 /// A unit rate needs more precision than a price: one chaos is 0.0055 divine, and rounding that to
 /// "0.01" would be a different trade.
 fn rate_text(rate: f64) -> String {
@@ -2167,9 +2281,13 @@ async fn price_check(
     run_blocking(move || {
         let league = search_league(&client)?;
         let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo);
-        client
+        let outcome = client
             .price_check_notified(&league, &request, &mut notice)
-            .map_err(|error| error_text(&error))
+            .map_err(|error| error_text(&error))?;
+        // The listings are in hand; today's rate only changes how the median line reads, so it is
+        // fetched after the answer instead of delaying it.
+        divine_rate(&client, &league, &mut notice);
+        Ok(outcome)
     })
     .await
     .and_then(|result| result)
@@ -2242,6 +2360,99 @@ mod tests {
         assert_eq!(rate_text(180.25), "180.25");
         assert_eq!(rate_text(2.0), "2");
         assert_eq!(rate_text(1234.56), "1234.56");
+    }
+
+    fn priced(amount: f64, currency: &str) -> pt_trade::Pricing {
+        pt_trade::Pricing {
+            amount: Some(amount),
+            currency: Some(currency.to_owned()),
+            account: String::from("seller"),
+            character: None,
+            status: pt_trade::AccountStatus::Online,
+            item_level: None,
+            stack_size: None,
+            corrupted: false,
+            indexed: String::new(),
+        }
+    }
+
+    fn market(listings: Vec<pt_trade::Pricing>) -> SearchOutcome {
+        SearchOutcome {
+            league: String::from("Covens"),
+            query_id: String::new(),
+            total: listings.len() as u32,
+            listings,
+            url: String::new(),
+        }
+    }
+
+    /// A chaos listing and two divine ones describe the same market once the rate is known: the
+    /// divine prices become chaos, the median is pooled, and the divine equivalent is spelled out.
+    #[test]
+    fn a_median_pools_chaos_and_divine_at_todays_rate() {
+        let mixed = market(vec![
+            priced(100.0, "chaos"),
+            priced(2.0, "divine"),
+            priced(1.0, "divine"),
+        ]);
+        assert_eq!(
+            median_text(&mixed, Some(180.0)),
+            "~180 chaos median (1 divine)"
+        );
+
+        // Without the rate there are not three comparable prices, so there is no median line.
+        assert_eq!(median_text(&mixed, None), "");
+
+        // The fallback percent-style median still works in one currency.
+        let divines = market(vec![
+            priced(1.0, "divine"),
+            priced(2.0, "divine"),
+            priced(4.0, "divine"),
+        ]);
+        assert_eq!(median_text(&divines, None), "~2 divine median");
+        assert_eq!(
+            median_text(&divines, Some(180.0)),
+            "~360 chaos median (2 divine)"
+        );
+    }
+
+    #[test]
+    fn a_median_ignores_currencies_the_rate_does_not_cover() {
+        let thin = market(vec![
+            priced(3.0, "alchemy"),
+            priced(10.0, "chaos"),
+            priced(12.0, "chaos"),
+        ]);
+        // Only two listings are in a currency the rate converts, which is not a market.
+        assert_eq!(median_text(&thin, Some(180.0)), "");
+
+        let alchemy = market(vec![
+            priced(10.0, "chaos"),
+            priced(12.0, "chaos"),
+            priced(14.0, "chaos"),
+            priced(3.0, "alchemy"),
+        ]);
+        // A zero or nonsensical rate must not produce a division by zero or a fake median.
+        assert_eq!(median_text(&alchemy, Some(0.0)), "~12 chaos median");
+        assert_eq!(median_text(&alchemy, Some(f64::NAN)), "~12 chaos median");
+    }
+
+    #[test]
+    fn a_rate_is_fresh_for_one_league_and_a_quarter_of_an_hour() {
+        let now = Instant::now();
+        let rate = DivineRate {
+            league: String::from("Covens"),
+            chaos_per_divine: 180.0,
+            at: now,
+        };
+        assert!(rate.fresh("Covens"));
+        assert!(!rate.fresh("Standard"), "another league has another price");
+
+        let old = DivineRate {
+            at: now - RATE_TTL - Duration::from_secs(1),
+            ..rate
+        };
+        assert!(!old.fresh("Covens"));
     }
 
     #[test]

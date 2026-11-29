@@ -20,7 +20,7 @@ pub mod query;
 pub use api::{AccountStatus, Client, Error, Notice, Pricing, SearchOutcome, SearchResult};
 pub use bulk::{
     BulkListing, BulkOffer, BulkOutcome, ExchangeQuery, ExchangeRequest, ExchangeSort,
-    build_exchange_request,
+    build_exchange_request, build_rate_request,
 };
 pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
