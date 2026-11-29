@@ -4,14 +4,16 @@
 //! file instead of being derived from the parser, so a regression shows up as a diff rather than as
 //! silently agreeing with itself.
 //!
-//! `rare_ring.txt` is the one constructed example: an implicit plus four explicit mods, kept
-//! together to cover implicit matching. Its exact roll combination does not exist on the trade
-//! site, so a live price check of that file legitimately finds nothing.
+//! The two rare rings are constructed examples: `rare_ring.txt` is an implicit plus four explicit
+//! mods, kept together to cover implicit matching, and `rare_ring_advanced.txt` is the same item in
+//! the `Ctrl+Alt+C` shape, which is the only place crafted and fractured mods say what they are.
+//! Their exact roll combinations do not exist on the trade site, so a live price check of those
+//! files legitimately finds nothing.
 
 use std::path::{Path, PathBuf};
 
 use pt_data::Data;
-use pt_item::{Corruption, Influence, Item, ParseError, Rarity, Sockets, StackSize};
+use pt_item::{Corruption, Influence, Item, ModifierType, ParseError, Rarity, Sockets, StackSize};
 
 fn data_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data")
@@ -73,6 +75,44 @@ fn rare_ring_english() {
         stats.contains(&("+#% to all Elemental Resistances", 18.0)),
         "the implicit is matched too: {stats:?}"
     );
+}
+
+/// Advanced headers are the only marker crafted and fractured mods have; the lines under them must
+/// be searched under the ids of that type, not as explicit ones.
+#[test]
+fn advanced_headers_name_crafted_and_fractured_mods() {
+    for (lang, file) in [
+        ("en", "rare_ring_advanced.txt"),
+        ("ru", "rare_ring_advanced.txt"),
+    ] {
+        let Some(item) = parse(lang, file) else {
+            return;
+        };
+        assert_eq!(
+            item.mods
+                .iter()
+                .map(|modifier| modifier.kind)
+                .collect::<Vec<_>>(),
+            [
+                ModifierType::Implicit,
+                ModifierType::Crafted,
+                ModifierType::Fractured
+            ],
+            "{lang}: the headers are read in order"
+        );
+        for modifier in &item.mods {
+            let stat = &modifier.stats[0];
+            assert!(
+                stat.trade.ids.contains_key(modifier.kind.as_str()),
+                "{lang}: {} has no {:?} id: {:?}",
+                stat.stat,
+                modifier.kind,
+                stat.trade.ids
+            );
+        }
+        assert_eq!(item.mods[1].stats[0].stat, "+# to maximum Life");
+        assert_eq!(item.mods[2].stats[0].stat, "+#% to Cold Resistance");
+    }
 }
 
 #[test]

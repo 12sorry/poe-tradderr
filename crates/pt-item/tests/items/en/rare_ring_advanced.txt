@@ -1,0 +1,16 @@
+Item Class: Rings
+Rarity: Rare
+Doom Glance
+Gold Ring
+--------
+Requirements:
+Level: 64
+--------
+Item Level: 82
+--------
+{ Implicit Modifier — Elemental }
++18% to all Elemental Resistances
+{ Master Crafted Prefix Modifier "Sprouting" (Tier: 1) — Life }
++72 to maximum Life
+{ Fractured Suffix Modifier "of the Prism" (Tier: 3) — Resistance }
++38% to Cold Resistance

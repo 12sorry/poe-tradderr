@@ -322,6 +322,32 @@ fn a_total_takes_the_place_of_the_lines_it_sums() {
 }
 
 /// A bound of `None` means "do not filter on this end", not "the printed value".
+/// A crafted or fractured line prints the same text as an explicit one; only the advanced header
+/// says which id family it belongs to, and the query has to follow it.
+#[test]
+fn advanced_mod_types_keep_their_id_family() {
+    let Some((_data, item)) = item("en", "rare_ring_advanced.txt") else {
+        return;
+    };
+
+    let request = build_query_full(
+        &item,
+        "Covens",
+        &pt_trade::stat_choices(&item),
+        &pt_trade::property_choices(&item),
+        &[],
+    )
+    .expect("the ring can be searched");
+
+    let stats = stat_filters(&request);
+    for family in ["implicit.", "crafted.", "fractured."] {
+        assert!(
+            stats.iter().any(|(id, _, _)| id.starts_with(family)),
+            "no {family} filter: {stats:?}"
+        );
+    }
+}
+
 #[test]
 fn a_cleared_range_searches_the_stat_alone() {
     let Some((_data, item)) = item("en", "rare_ring.txt") else {

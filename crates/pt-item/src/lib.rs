@@ -12,6 +12,7 @@
 //! Item text is localized, so every literal comes from `client_strings.js` rather than from this
 //! crate. That is what makes the parser work for `ru`, `cmn-Hant` and `ko` without special cases.
 
+pub mod advanced;
 pub mod stats;
 
 use std::fmt;
@@ -283,6 +284,27 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
             item.quality = quality_of(section, strings);
         }
         if parse_property_section(section, &mut item, strings) {
+            continue;
+        }
+
+        // An advanced (`Ctrl+Alt+C`) section holds one header per modifier, and the header is the
+        // only place that says whether the line is crafted, fractured or plain explicit.
+        if let Some(groups) = advanced::split_section(section, strings) {
+            for group in groups {
+                let (matched, unknown) =
+                    stats::match_lines(&group.lines, group.kind, data, item.category.as_deref());
+                if matched.is_empty() {
+                    // A line that no stat matched is still item text; the header itself is only
+                    // metadata and is not shown.
+                    leftover.push(group.lines);
+                } else {
+                    mods.push(Modifier {
+                        kind: group.kind,
+                        stats: matched,
+                        unknown,
+                    });
+                }
+            }
             continue;
         }
 

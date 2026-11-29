@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use pt_data::Data;
-use pt_trade::{Client, build_query};
+use pt_trade::{Client, build_query, build_query_full};
 
 fn live() -> bool {
     std::env::var_os("PT_LIVE").is_some()
@@ -23,15 +23,16 @@ fn data_root() -> PathBuf {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).to_owned()
 }
 
-fn parsed_fixture() -> Option<(Data, pt_item::Item)> {
+fn parsed_fixture(name: &str) -> Option<(Data, pt_item::Item)> {
     if !data_root().join("en/items.ndjson").exists() {
         return None;
     }
     let data = Data::load(data_root(), "en").expect("the snapshot loads");
     let path = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../pt-item/tests/items/en/rare_ring.txt"
-    ));
+        "/../pt-item/tests/items/en"
+    ))
+    .join(name);
     let text = std::fs::read_to_string(path).expect("the fixture is committed");
     let item = pt_item::parse(&text, &data).expect("the fixture parses");
     Some((data, item))
@@ -42,7 +43,7 @@ fn the_site_accepts_the_query_we_build() {
     if !live() {
         return;
     }
-    let Some((data, item)) = parsed_fixture() else {
+    let Some((data, item)) = parsed_fixture("rare_ring.txt") else {
         return;
     };
     let client = Client::new();
@@ -60,6 +61,42 @@ fn the_site_accepts_the_query_we_build() {
         assert!(!listings.is_empty());
         assert!(listings[0].price().is_some());
     }
+}
+
+/// Crafted and fractured ids are a different family from explicit ones; only an advanced copy
+/// produces them, so this is the test that the site knows what to do with them.
+#[test]
+fn the_site_accepts_crafted_and_fractured_ids() {
+    if !live() {
+        return;
+    }
+    let Some((_data, item)) = parsed_fixture("rare_ring_advanced.txt") else {
+        return;
+    };
+    let client = Client::new();
+    let league = client.default_league().expect("a league is available");
+    let request = build_query_full(
+        &item,
+        &league,
+        &pt_trade::stat_choices(&item),
+        &pt_trade::property_choices(&item),
+        &[],
+    )
+    .expect("the ring can be searched");
+    assert!(
+        request
+            .query
+            .stats
+            .iter()
+            .flat_map(|group| &group.filters)
+            .any(|filter| filter.id.starts_with("crafted.")),
+        "the crafted line is in the query"
+    );
+
+    let found = client
+        .search(&league, &request)
+        .expect("the trade site accepts crafted and fractured ids");
+    assert!(!found.id.is_empty());
 }
 
 #[test]

@@ -23,6 +23,8 @@ pub enum ModifierType {
     Implicit,
     Enchant,
     Scourge,
+    Crafted,
+    Fractured,
     Veiled,
 }
 
@@ -33,6 +35,8 @@ impl ModifierType {
             ModifierType::Implicit => "implicit",
             ModifierType::Enchant => "enchant",
             ModifierType::Scourge => "scourge",
+            ModifierType::Crafted => "crafted",
+            ModifierType::Fractured => "fractured",
             // The trade site has no veiled ids; a veiled modifier is searched as an explicit one
             // once it is unveiled, and is skipped while it is still veiled.
             ModifierType::Veiled => "veiled",
@@ -127,6 +131,17 @@ pub fn match_modifiers(
     category: Option<&str>,
 ) -> (ModifierType, Vec<MatchedStat>, Vec<String>) {
     let (kind, lines) = detect_type(section, data);
+    let (stats, unknown) = match_lines(&lines, kind, data, category);
+    (kind, stats, unknown)
+}
+
+/// Matches lines whose modifier type is already known, which is how an advanced header is read.
+pub fn match_lines(
+    lines: &[String],
+    kind: ModifierType,
+    data: &Data,
+    category: Option<&str>,
+) -> (Vec<MatchedStat>, Vec<String>) {
     let mut stats = Vec::new();
     let mut unknown = Vec::new();
 
@@ -178,7 +193,7 @@ pub fn match_modifiers(
         start += 1;
     }
 
-    (kind, stats, unknown)
+    (stats, unknown)
 }
 
 /// Detects the modifier type from the suffixes the client appends, and removes them.
