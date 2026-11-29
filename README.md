@@ -40,23 +40,36 @@ cargo run -p poetradderr -- --price item.txt [lang]  # parse and search the live
 cargo run -p poetradderr -- --preview item.txt [lang]  # the panel for a file, next to a normal copy
 ```
 
-The panel shows what the parser made of the captured item: name, base type and the properties the trade query will
-use. The item's own numbers come first as search rows of their own — armour, evasion, energy shield, ward, block,
-weapon dps, attack speed, crit chance, item level and quality — with the numbers the game printed as the starting
-point. Every modifier line follows as another row with a checkbox and, when it has a roll, a `min`/`max` pair: clear a
-box to search the item without that line, or widen a range to ask for cheaper copies. Defence and weapon values start
-switched on (that is what makes one copy of a base worth more than another), attack speed, crit, item level and
-quality start off; a checkbox applies at once. The `Apply` button is always visible and becomes clickable when a typed
-bound is waiting; Enter applies it too. Lines the trade site has no id for, such as anointment options, are listed
-without a checkbox. Game text no price check uses (requirements, gem help, flavour) is left out.
+The panel is laid out top to bottom as what a price check is for: the item's name and base type, then the price, then
+the listings, then the filters, then the actions.
 
-Below the filters is the trade search: the ten cheapest listings (price and how long ago the listing went up) and a
-button that opens the same search on the trade site in your browser. The overlay never embeds the site.
+The price block shows the cheapest listing, the median of the returned prices and how many listings came back
+(`230 listings · Covens`). While a search runs the old numbers stay on screen with a small spinner; a failed search
+says why and offers `Retry`, and a rate-limited one says how long to wait.
+
+Below it are the five cheapest listings with their price and how long ago they went up, coloured by freshness. There is
+no inner scroll: the panel asks the compositor for exactly the height its content needs, and more listings are a
+browser click away.
+
+The filters stay collapsed behind a `Filters` header that lists what is switched on as chips (`ES ≥ 70`); click the
+header or a chip to open the editor. Inside, the item's own numbers come first as search rows of their own — armour,
+evasion, energy shield, ward, block, weapon dps, attack speed, crit chance, item level and quality — with the numbers
+the game printed as the starting point. Every modifier line follows as another row with a checkbox and, when it has a
+roll, a `min`/`max` pair: clear a box to search the item without that line, or widen a range to ask for cheaper
+copies. Defence and weapon values start switched on (that is what makes one copy of a base worth more than another),
+attack speed, crit, item level and quality start off. There is no `Apply` button: a checkbox searches at once, and a
+typed bound searches on Enter or shortly after the last keystroke. Lines the trade site has no id for, such as
+anointment options, are listed without a checkbox. Game text no price check uses (requirements, gem help, flavour) is
+left out. The editor scrolls inside the panel so it never grows past the screen.
+
+The action bar has one primary button, `Capture` (`Ctrl+D`), then `Refresh`, `Open in browser` (the same search on the
+trade site; the overlay never embeds it) and `Copy text`. A dim line under it lists the remaining keys.
 
 `--parse` prints the parse result plus the trade ids. `--price` does the whole price check in the terminal: it prints
 the request body it sends and then the listings, which is the fastest way to see why a search came back empty.
 `--preview` shows the panel for a file instead of the game, so the layout can be checked without hovering anything;
-it runs next to a normal copy (the second-instance handoff is skipped for it).
+it neither listens for the hotkey nor connects to the game, and `PT_FILTERS_OPEN=1` starts it with the filter editor
+open.
 
 The league is picked automatically (the current challenge league, currently `Covens`); set `PT_LEAGUE` to search
 another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`.

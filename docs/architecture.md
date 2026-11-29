@@ -31,6 +31,39 @@ only re-composites the region that actually changed.
 Input regions are still available (`Message::SetInputRegion` / `RegionActionCB`) for the cases that need them — the
 panel uses an empty region while hidden so clicks fall through to the game.
 
+## The panel
+
+One surface, anchored top-left, laid out top to bottom in the order a price check is read: item title, price block,
+listings, filters, actions, a dim hotkey line. The height follows the content instead of a fixed window, because a
+resizable surface of a fixed size either clips the expanded filter editor or leaves a hole when there is nothing to
+show.
+
+`iced` has no layout-pass callback, so `App::content_height` adds up what each block is about to need (title rows,
+the reserved price block, one row per shown listing, the wrapped filter chips, the action bar, the hint) and
+`Message::LayoutChange` asks the compositor for that height. Every state change — a new item, a search finishing, the
+filters opening — calls `App::relayout` and, when the height actually changed, resizes the surface and its
+input region. The estimates only need to be close: a block estimates its own wrapping from the 520 logical pixels of
+content width.
+
+There is no scrolling on the main screen. The listings are capped at five; the expanded filter editor is the one
+`scrollable`, bounded to 240 logical pixels, so a rare item with eight modifiers does not push the action bar off the
+screen.
+
+States are explicit and never leave stale data on screen looking fresh:
+
+| State | Price block | Listings |
+|---|---|---|
+| idle (nothing captured) | "hover an item and press Ctrl+D" | none |
+| searching | the previous numbers, plus a spinner and a dim "searching" | the previous rows |
+| ready | the median of the returned prices, the count and the league | up to five rows, age coloured by freshness |
+| empty result | "No price" and the reason | one line saying how to widen the search |
+| rate limited | "trade site rate limit, try again in Ns" plus `Retry` | previous rows |
+| failed | the error plus `Retry` | none |
+
+Filter edits have no `Apply` button. A checkbox rebuilds the query and starts a search at once; a typed bound waits
+for Enter or 400 ms of silence. The debounce is a `tokio::time::sleep` task, and `App::filter_revision` is bumped by
+every edit and by every search start, so a timer that fires for an older revision does nothing.
+
 ## Measured behaviour of the stack (niri 26.04, iced 0.14, iced_exwlshell 0.21.4)
 
 Verified while building the M0 spike:
@@ -116,7 +149,7 @@ realms are dropped, and the first league that is not `Standard` wins — current
 Searches always go to the English site (`www.pathofexile.com` with `ref_name`), not the localized domains, so one code
 path serves `en`, `ru`, `cmn-Hant` and `ko`; only the item names on the site differ.
 
-The overlay never embeds the trade site. It shows the ten cheapest listings (price and how long ago the listing went
+The overlay never embeds the trade site. It shows the five cheapest listings (price and how long ago the listing went
 up) and a button that hands the search URL to `xdg-open`.
 
 The panel does not send the item as captured. `pt_trade::stat_choices` turns every printed modifier line into a
@@ -126,6 +159,9 @@ edited choices: a switched-off line is dropped, a typed bound replaces the relax
 that the stat exists. `build_query_with` is `build_query_full` over the default properties, and `build_query` is
 `build_query_with` over the unturned defaults. Bounds are written as integers when they are whole numbers, because
 the site rejects `6.0` as a link count or gem level.
+
+A `429` is not retried by the client: `Error::RateLimited` carries the `Retry-After` delay and the panel shows it as
+"trade site rate limit, try again in 37 s" instead of a dead endpoint.
 
 Known gaps:
 
@@ -148,9 +184,9 @@ Known gaps:
   name plate, base type, properties, flags, modifier/stat matching), fixture corpus in `en` and `ru`,
   `--parse <file> [lang]` entry point. Still missing: advanced mod descriptions, pseudo stats, the remaining
   item-specific section parsers, and the oracle diff against the TypeScript parser.
-- **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel lists the ten
-  cheapest listings, `--price <file> [lang]` runs the same path headless, `Open in browser` hands the search URL to
-  `xdg-open`.
+- **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel shows the price,
+  the five cheapest listings and the editable filter list, `--price <file> [lang]` runs the same path headless, `Open
+  in browser` hands the search URL to `xdg-open`.
 - **M3 — price-check parity**: filters (3274 lines), advanced mod descriptions, pseudo stats, bulk exchange.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.

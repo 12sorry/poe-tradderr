@@ -11,9 +11,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use std::time::Duration;
+
+use iced::font::Weight;
 use iced::widget::text::Wrapping;
-use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, text_input};
-use iced::{Color, Element, Font, Length, Subscription, Task};
+use iced::widget::{
+    Row, button, checkbox, column, container, row, scrollable, space, text, text_input,
+};
+use iced::{Border, Color, Element, Font, Length, Subscription, Task};
 use iced_exwlshell::actions::RegionActionCB;
 use iced_exwlshell::layershell::application;
 use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize};
@@ -31,9 +36,27 @@ const GAME_TITLE: &str = "Path of Exile";
 /// `Ctrl+C` is deliberately not bound: it is the key the game itself copies an item with, and
 /// binding it would make every manual copy start a price check (and re-inject its own `Ctrl+C`).
 const HOTKEYS: [Combo; 1] = [Combo::CTRL_D];
-/// Panel size in logical pixels; the layer surface keeps it while the panel is hidden.
-const PANEL_WIDTH: i32 = 640;
-const PANEL_HEIGHT: i32 = 720;
+/// Panel width in logical pixels. The height follows the content: every state change asks the
+/// compositor for exactly the height the blocks below need (see `App::relayout`).
+const PANEL_WIDTH: i32 = 560;
+/// Height at startup, and the height the panel keeps while it has nothing to show.
+const PANEL_HEIGHT: i32 = 640;
+/// Outer padding of the panel, in logical pixels.
+const PADDING: i32 = 16;
+/// The gap between the panel's blocks. All spacing is a multiple of four.
+const SPACING: i32 = 12;
+/// The width left for content after the padding and border; chip wrapping is estimated from it.
+const CONTENT_WIDTH: f32 = 520.0;
+/// The price block's height, reserved even when there is no median or the search failed.
+const PRICE_HEIGHT: i32 = 100;
+/// The action bar's height.
+const ACTIONS_HEIGHT: i32 = 34;
+/// A price check shows the cheapest few; the browser link is the way to see the rest.
+const LISTINGS_SHOWN: usize = 5;
+/// The expanded filter editor scrolls instead of growing past this height.
+const FILTER_SCROLL_HEIGHT: f32 = 240.0;
+/// How long a bound edit waits after the last keystroke before a search runs.
+const DEBOUNCE_MS: u64 = 400;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -66,7 +89,7 @@ fn main() -> anyhow::Result<()> {
         App::update,
         App::view,
     )
-    .theme(iced::Theme::Dracula)
+    .theme(iced::Theme::Dark)
     .style(App::style)
     .subscription(App::subscription)
     .layer_settings(LayerShellSettings {
@@ -328,25 +351,36 @@ fn search_league(client: &pt_trade::Client) -> Result<String, String> {
     Ok(league)
 }
 
-/// What the panel knows about the game right now.
-#[derive(Debug, Clone)]
-struct GameSnapshot {
-    display: String,
-    title: String,
-    class: Option<String>,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-    focused: bool,
-}
+/// The panel's colour scale: the dark surface the game shows through, three text levels and the
+/// violet accent. The four text levels are the whole hierarchy — a value is either the answer, a
+/// supporting fact, a label, or a highlight.
+const BG: Color = Color::from_rgb(0.055, 0.063, 0.078);
+const CARD: Color = Color::from_rgb(0.086, 0.098, 0.122);
+const CARD_HOVER: Color = Color::from_rgb(0.114, 0.129, 0.161);
+const BORDER: Color = Color::from_rgb(0.18, 0.20, 0.25);
+const TEXT: Color = Color::from_rgb(0.91, 0.93, 0.96);
+const MUTED: Color = Color::from_rgb(0.66, 0.70, 0.77);
+/// Also used for disabled labels: still above 4.5:1 on [`BG`], so a dimmed control stays readable.
+const DIM: Color = Color::from_rgb(0.54, 0.58, 0.66);
+const ACCENT: Color = Color::from_rgb(0.68, 0.55, 0.99);
+const ACCENT_INK: Color = Color::from_rgb(0.05, 0.05, 0.08);
+const ACCENT_SOFT: Color = Color::from_rgb(0.22, 0.18, 0.34);
+const DANGER: Color = Color::from_rgb(0.96, 0.53, 0.53);
+
+const SEMIBOLD: Font = Font {
+    weight: Weight::Semibold,
+    ..Font::DEFAULT
+};
+const MONO: Font = Font::MONOSPACE;
+
+/// The hint line; the three keys the panel listens to.
+const HINT: &str = "Esc  hide     Ctrl+D  capture     Ctrl+Q  quit";
 
 struct App {
     host: Option<Arc<Mutex<Host>>>,
     /// X display the hotkey listener watches; `None` until the game is found.
     display: Option<String>,
     connection_error: Option<String>,
-    snapshot: Option<GameSnapshot>,
     captured: Option<CapturedItem>,
     /// The captured text after `pt-item` read it. The error is kept rather than dropped so the
     /// panel can say what went wrong with the text it just got.
@@ -355,16 +389,27 @@ struct App {
     client: pt_trade::Client,
     /// The search filters: the item's numbers and every printed modifier line.
     filters: Vec<FilterRow>,
-    /// Set when a bound was typed but not applied, so the panel can ask for a new search.
-    filters_dirty: bool,
+    /// Whether the filter editor is expanded. It starts collapsed, showing only active chips.
+    filters_open: bool,
+    /// Counts bound edits so a debounce timer for an older edit cannot start a search.
+    filter_revision: u64,
     trade: TradeState,
+    /// A search is in flight. The last answer stays on screen while it runs.
+    searching: bool,
     /// Counts captures so a search that finishes late cannot overwrite a newer one.
     search: u64,
-    status: String,
+    /// Why the last capture failed, if it did. Shown above the price until the next capture.
+    capture_error: Option<String>,
+    /// A short confirmation ("item text copied") for the footer.
+    notice: Option<String>,
+    notice_is_error: bool,
     busy: bool,
     /// Whether the panel is mapped and clickable. Hiding keeps the surface alive but makes it
     /// fully transparent and lets every click through to the game.
     visible: bool,
+    /// Logical height the surface is currently sized to. The compositor keeps the last size while
+    /// the panel is hidden, so this is also the height the input region has to cover.
+    panel_height: i32,
 }
 
 /// What a filter row edits: a printed modifier line, or one of the item's own numbers.
@@ -395,11 +440,13 @@ struct FilterRow {
 }
 
 /// What the panel knows about the trade search for the item it parsed.
+///
+/// `Ready` is deliberately not replaced by a `Searching` state: a refresh keeps the old answer on
+/// screen (with a loading badge on the price) instead of blanking the panel.
 #[derive(Debug, Clone)]
 enum TradeState {
     /// Nothing to search yet.
     Idle,
-    Searching,
     Ready(Box<SearchOutcome>),
     /// The item cannot be searched, or the site answered with an error.
     Failed(String),
@@ -409,20 +456,24 @@ enum TradeState {
 #[derive(Debug, Clone)]
 enum Message {
     Reconnect,
+    /// Re-runs the current search, for the Retry button and the Refresh action.
     Refresh,
     Capture,
     CopyCaptured,
-    Refreshed(Result<GameSnapshot, String>),
-    Captured(Outcome),
+    Captured(Result<CapturedItem, String>),
     /// A search finished; the number is the capture it belongs to.
     Searched(u64, Result<SearchOutcome, String>),
     /// Opens the search on the trade site in the player's browser.
     OpenSearch,
-    /// A stat row's checkbox was toggled; the bool is the new state.
+    /// Expands or collapses the filter editor.
+    ToggleFilters,
+    /// A filter row's checkbox was toggled; the bool is the new state.
     FilterToggled(usize, bool),
     /// A value was typed into a row; the bool is `true` for the upper bound.
     BoundChanged(usize, bool, String),
-    /// Runs the search again with the bounds that are in the panel.
+    /// The debounce after a bound edit expired; the number guards against stale timers.
+    BoundSettled(u64),
+    /// Enter in a bound field: apply at once instead of waiting for the debounce.
     ApplyFilters,
     /// A global hotkey fired while the game had the focus.
     Hotkey(Combo),
@@ -433,40 +484,44 @@ enum Message {
     Quit,
 }
 
-#[derive(Debug, Clone)]
-struct Outcome {
-    captured: Result<CapturedItem, String>,
-    snapshot: Option<GameSnapshot>,
-}
-
 impl App {
     fn boot(preview: Option<Item>) -> (Self, Task<Message>) {
         let mut app = Self {
             host: None,
             display: None,
             connection_error: None,
-            snapshot: None,
             captured: None,
             parsed: None,
             client: pt_trade::Client::new(),
             filters: Vec::new(),
-            filters_dirty: false,
+            filters_open: false,
+            filter_revision: 0,
             trade: TradeState::Idle,
+            searching: false,
             search: 0,
-            status: String::new(),
+            capture_error: None,
+            notice: None,
+            notice_is_error: false,
             busy: false,
             visible: true,
+            panel_height: PANEL_HEIGHT,
         };
+        let mut tasks = Vec::new();
         if let Some(item) = preview {
-            app.status = format!("preview - {}", item.name);
+            // A preview is a layout workbench for a file: it deliberately does not connect to
+            // the game, so it neither listens for the global hotkey nor replaces the item with
+            // whatever the player has under the cursor.
+            app.parsed = Some(Ok(item.clone()));
             app.filters = filter_rows(&item);
-            app.parsed = Some(Ok(item));
+            // The layout workbench: `--preview` with this set opens the editor without a click, so
+            // the expanded panel can be screenshotted.
+            app.filters_open = std::env::var_os("PT_FILTERS_OPEN").is_some();
+            tasks.push(app.start_search());
+        } else {
             app.connect();
-            let search = app.start_search();
-            return (app, search);
         }
-        app.connect();
-        (app, Task::none())
+        tasks.push(app.relayout());
+        (app, Task::batch(tasks))
     }
 
     fn namespace() -> String {
@@ -504,73 +559,81 @@ impl App {
 
     fn connect(&mut self) {
         match Host::connect(GAME_TITLE) {
-            Ok(mut host) => {
-                let snapshot = snapshot(&mut host);
-                self.status = String::from("game window found");
-                self.snapshot = Some(snapshot);
-                self.connection_error = None;
+            Ok(host) => {
                 self.display = Some(host.display().to_owned());
+                self.connection_error = None;
                 self.host = Some(Arc::new(Mutex::new(host)));
             }
             Err(error) => {
                 tracing::info!(%error, "cannot reach the game yet");
                 self.connection_error = Some(error.to_string());
                 self.host = None;
-                self.snapshot = None;
             }
         }
     }
 
     /// Starts the trade search for the item the panel just parsed, with the filters as they are.
+    ///
+    /// Bumping `filter_revision` here cancels any debounce timer that is still waiting, so a quick
+    /// checkbox click right after typing a bound does not run the query twice.
     fn start_search(&mut self) -> Task<Message> {
         let Some(Ok(item)) = self.parsed.as_ref() else {
             self.trade = TradeState::Idle;
+            self.searching = false;
             return Task::none();
         };
         let (choices, properties) = match choices_of(&self.filters) {
             Ok(choices) => choices,
             Err(error) => {
-                // A typo in a bound must not quietly become a different search.
-                self.status = error;
+                // A typo in a bound is not a search; the field is marked and the footer says why.
+                self.notice = Some(error);
+                self.notice_is_error = true;
                 return Task::none();
             }
         };
-        self.filters_dirty = false;
+        self.filter_revision += 1;
         self.search += 1;
-        self.trade = TradeState::Searching;
+        self.searching = true;
         let search = self.search;
+        let item = item.clone();
         Task::perform(
-            price_check(self.client.clone(), item.clone(), choices, properties),
+            price_check(self.client.clone(), item, choices, properties),
             move |result| Message::Searched(search, result),
         )
     }
 
     fn start_capture(&mut self) -> Task<Message> {
+        if self.host.is_none() {
+            self.connect();
+        }
         let Some(host) = self.host.as_ref().map(Arc::clone) else {
-            self.status = String::from("game window not found");
+            self.capture_error = Some(String::from("Path of Exile window not found"));
             return Task::none();
         };
         if self.busy {
             return Task::none();
         }
         self.busy = true;
-        self.status = String::from("capturing...");
+        self.capture_error = None;
+        self.notice = None;
+        self.notice_is_error = false;
         Task::perform(capture(host), Message::Captured)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        // The surface is sized to its content, so every state change may need a resize. `relayout`
+        // does nothing when the height is unchanged.
+        Task::batch([task, self.relayout()])
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Reconnect => {
                 self.connect();
                 Task::none()
             }
-            Message::Refresh => {
-                let Some(host) = self.host.as_ref().map(Arc::clone) else {
-                    self.connect();
-                    return Task::none();
-                };
-                Task::perform(refresh(host), Message::Refreshed)
-            }
+            Message::Refresh => self.start_search(),
             Message::Capture => self.start_capture(),
             Message::FilterToggled(index, include) => {
                 if let Some(row) = self.filters.get_mut(index) {
@@ -587,10 +650,33 @@ impl App {
                         row.min = text;
                     }
                 }
-                self.filters_dirty = true;
+                // Bumping the revision cancels the timer of the previous keystroke: only the
+                // latest edit gets to start a search.
+                self.filter_revision += 1;
+                let revision = self.filter_revision;
+                Task::perform(
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS)).await;
+                    },
+                    move |()| Message::BoundSettled(revision),
+                )
+            }
+            Message::BoundSettled(revision) => {
+                if revision == self.filter_revision {
+                    self.start_search()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ApplyFilters => {
+                // Applying by hand makes any pending debounce redundant.
+                self.filter_revision += 1;
+                self.start_search()
+            }
+            Message::ToggleFilters => {
+                self.filters_open = !self.filters_open;
                 Task::none()
             }
-            Message::ApplyFilters => self.start_search(),
             Message::Hotkey(combo) => {
                 tracing::info!(?combo, "hotkey triggered a capture");
                 // A price check from the game has to reveal the panel, otherwise the result lands in
@@ -605,45 +691,40 @@ impl App {
             Message::CopyCaptured => {
                 if let (Some(host), Some(captured)) = (self.host.as_ref(), self.captured.as_ref()) {
                     lock(host).write_clipboard(captured.text.clone());
-                    self.status = String::from("item text copied to the clipboard");
+                    self.notice = Some(String::from("Item text copied"));
+                    self.notice_is_error = false;
                 }
                 Task::none()
             }
-            Message::Refreshed(result) => {
-                match result {
-                    Ok(snapshot) => {
-                        self.snapshot = Some(snapshot);
-                        self.status = String::from("refreshed");
-                    }
-                    Err(error) => self.status = error,
-                }
-                Task::none()
-            }
-            Message::Captured(outcome) => {
+            Message::Captured(result) => {
                 self.busy = false;
-                if let Some(snapshot) = outcome.snapshot {
-                    self.snapshot = Some(snapshot);
-                }
-                match outcome.captured {
+                match result {
                     Ok(captured) => {
                         let parsed = parse_item(&captured.text, captured.language);
-                        self.status = match &parsed {
-                            Ok(item) => format!("{} - {}", item.name, item.category_hint()),
-                            Err(error) => error.clone(),
+                        self.capture_error = match &parsed {
+                            Ok(_) => None,
+                            Err(error) => Some(error.clone()),
                         };
                         if let Ok(item) = &parsed {
                             self.filters = filter_rows(item);
-                            self.filters_dirty = false;
+                            // A new item starts with the filters as the site would search them.
+                            self.filters_open = false;
+                        } else {
+                            // Nothing to search; also invalidate a search already in flight.
+                            self.search += 1;
+                            self.searching = false;
+                            self.trade = TradeState::Idle;
                         }
+                        let ok = parsed.is_ok();
                         self.parsed = Some(parsed);
                         self.captured = Some(captured);
-                        return self.start_search();
+                        if ok {
+                            return self.start_search();
+                        }
                     }
                     Err(error) => {
-                        self.status = error;
-                        self.parsed = None;
-                        self.captured = None;
-                        self.trade = TradeState::Idle;
+                        // Keep the previous item on screen; the error is shown above it.
+                        self.capture_error = Some(error);
                     }
                 }
                 Task::none()
@@ -653,27 +734,23 @@ impl App {
                 if search != self.search {
                     return Task::none();
                 }
+                self.searching = false;
                 self.trade = match result {
-                    Ok(outcome) => {
-                        self.status = format!("{} listings in {}", outcome.total, outcome.league);
-                        TradeState::Ready(Box::new(outcome))
-                    }
-                    Err(error) => {
-                        self.status = String::from("the trade search failed");
-                        TradeState::Failed(error)
-                    }
+                    Ok(outcome) => TradeState::Ready(Box::new(outcome)),
+                    Err(error) => TradeState::Failed(error),
                 };
                 Task::none()
             }
             Message::OpenSearch => {
                 if let TradeState::Ready(outcome) = &self.trade {
-                    self.status = match std::process::Command::new("xdg-open")
+                    self.notice = Some(match std::process::Command::new("xdg-open")
                         .arg(&outcome.url)
                         .spawn()
                     {
-                        Ok(_) => String::from("opened the trade site in the browser"),
-                        Err(error) => format!("cannot open a browser: {error}"),
-                    };
+                        Ok(_) => String::from("Opened the trade site in the browser"),
+                        Err(error) => format!("Cannot open a browser: {error}"),
+                    });
+                    self.notice_is_error = false;
                 }
                 Task::none()
             }
@@ -702,140 +779,69 @@ impl App {
             return container(column![]).into();
         }
 
-        let header = column![
-            text("Poe Traderr").size(22),
-            text("Ctrl+D in game to check the item under the cursor").size(12),
-        ]
-        .spacing(2);
+        let mut content = column![self.title_view()];
 
-        // A one-line window summary: small enough to keep, and it is the fastest way to see why a
-        // capture would go to the wrong window.
-        let window_line: Element<'_, Message> = match &self.snapshot {
-            Some(snapshot) => column![
-                row![
-                    text(snapshot.title.clone())
-                        .size(11)
-                        .width(Length::Fill)
-                        .wrapping(Wrapping::Word),
-                    button("Refresh").padding(2).on_press(Message::Refresh),
-                ]
-                .spacing(8),
-                text(format!(
-                    "{} · {}x{} at {},{} · {}",
-                    snapshot.display,
-                    snapshot.width,
-                    snapshot.height,
-                    snapshot.x,
-                    snapshot.y,
-                    if snapshot.focused {
-                        "focused"
-                    } else {
-                        "background"
-                    }
-                ))
-                .size(11)
-                .style(iced::widget::text::secondary)
-                .wrapping(Wrapping::Word),
-                text(format!(
-                    "class {}",
-                    snapshot.class.as_deref().unwrap_or("-")
-                ))
-                .size(10)
-                .style(iced::widget::text::secondary)
-                .wrapping(Wrapping::Word),
-            ]
-            .spacing(1)
-            .into(),
-            None => row![
-                text("no game window yet")
-                    .size(11)
-                    .style(iced::widget::text::secondary),
-                button("Look again").padding(2).on_press(Message::Reconnect),
-            ]
-            .spacing(8)
-            .into(),
-        };
+        if let Some(error) = &self.capture_error {
+            content = content.push(
+                text(error.clone())
+                    .size(10)
+                    .color(DANGER)
+                    .wrapping(Wrapping::Word),
+            );
+        }
 
-        let body: Element<'_, Message> = match &self.connection_error {
-            Some(error) => column![
-                text("game window not found").size(14),
-                text(error).size(12).font(Font::MONOSPACE),
-                button("Look again").on_press(Message::Reconnect),
-            ]
-            .spacing(8)
-            .into(),
-            None => match &self.parsed {
-                Some(Ok(item)) => column![
-                    item_view(item),
-                    filters_view(&self.filters, self.filters_dirty),
-                    trade_view(&self.trade),
-                ]
-                .spacing(12)
-                .into(),
-                Some(Err(error)) => column![
-                    text("cannot read the item text").size(14),
-                    text(error).size(12),
-                ]
-                .spacing(6)
-                .into(),
-                None => text("no item captured yet").size(12).into(),
-            },
-        };
+        if self.parsed.as_ref().is_some_and(Result::is_ok) {
+            content = content.push(self.price_view());
+            if let Some(listings) = self.listings_view() {
+                content = content.push(listings);
+            }
+            if !self.filters.is_empty() {
+                content = content.push(self.filters_view());
+            }
+        } else {
+            content = content.push(self.empty_view());
+        }
 
-        let body = scrollable(container(body).width(Length::Fill).padding(8)).height(Length::Fill);
+        content = content.push(self.actions_view());
 
-        let controls = row![
-            button(if self.busy {
-                "Capturing..."
-            } else {
-                "Capture item (Ctrl+D)"
-            })
-            .on_press_maybe((!self.busy).then_some(Message::Capture)),
-            button("Copy text")
-                .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured)),
-        ]
-        .spacing(8);
+        if let Some(notice) = &self.notice {
+            content = content.push(
+                text(notice.clone())
+                    .size(10)
+                    .color(if self.notice_is_error { DANGER } else { MUTED })
+                    .wrapping(Wrapping::Word),
+            );
+        }
 
-        container(
-            column![
-                header,
-                window_line,
-                body,
-                text(&self.status).size(12).wrapping(Wrapping::Word),
-                controls,
-                text("Esc - hide   Ctrl+Q - quit")
-                    .size(11)
-                    .style(iced::widget::text::secondary),
-            ]
-            .spacing(12)
-            .padding(16),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        content = content.push(text(HINT).size(10).color(DIM));
+
+        container(content.spacing(SPACING as f32))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(PADDING as u16)
+            .style(panel_style)
+            .into()
     }
 
-    fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
-        let background_color = if self.visible {
-            Color::from_rgba(0.07, 0.08, 0.10, 0.98)
-        } else {
-            Color::TRANSPARENT
-        };
+    fn style(&self, _theme: &iced::Theme) -> iced::theme::Style {
+        // The surface itself stays transparent: the rounded panel below is the only thing painted,
+        // so the game shows through its corners.
         iced::theme::Style {
-            background_color,
-            text_color: theme.palette().text,
+            background_color: Color::TRANSPARENT,
+            text_color: TEXT,
         }
     }
 
     /// Reveals the panel and lets it receive input again.
     fn show(&mut self) -> Task<Message> {
         self.visible = true;
+        let height = self.panel_height;
         Task::batch([
             Task::done(Message::KeyboardInteractivityChange(
                 KeyboardInteractivity::OnDemand,
             )),
-            Task::done(Message::SetInputRegion(RegionActionCB::new(|region| {
-                let _ = region.add(0, 0, PANEL_WIDTH, PANEL_HEIGHT);
+            Task::done(Message::SetInputRegion(RegionActionCB::new(move |region| {
+                let _ = region.add(0, 0, PANEL_WIDTH, height);
             }))),
         ])
     }
@@ -849,6 +855,464 @@ impl App {
             )),
             Task::done(Message::SetInputRegion(RegionActionCB::new(|_| {}))),
         ])
+    }
+
+    /// Sizes the layer surface to what the panel is showing.
+    ///
+    /// A layer surface has one fixed size, so instead of a fixed tall window the panel asks the
+    /// compositor for exactly the height its blocks need. The estimate below mirrors the view:
+    /// blocks are fixed height except the title, the listings (capped at five) and the filter rows
+    /// (capped by their own scroll), which keeps it accurate without a layout pass.
+    fn relayout(&mut self) -> Task<Message> {
+        let height = self.content_height().clamp(220, 1000);
+        if height == self.panel_height {
+            return Task::none();
+        }
+        self.panel_height = height;
+
+        let size = LayerSize::px(PANEL_WIDTH as u32, height as u32);
+        Task::batch([
+            Task::done(Message::LayoutChange {
+                anchor: Anchor::Top | Anchor::Left,
+                size,
+            }),
+            Task::done(Message::SetInputRegion(RegionActionCB::new(move |region| {
+                let _ = region.add(0, 0, PANEL_WIDTH, height);
+            }))),
+        ])
+    }
+
+    fn content_height(&self) -> i32 {
+        let mut height = PADDING * 2;
+        height += self.title_height();
+
+        if self.capture_error.is_some() {
+            height += SPACING + 16;
+        }
+
+        if self.parsed.as_ref().is_some_and(Result::is_ok) {
+            height += SPACING + PRICE_HEIGHT;
+            if matches!(self.trade, TradeState::Ready(_)) {
+                height += SPACING + self.listings_height();
+            }
+            if !self.filters.is_empty() {
+                height += SPACING + self.filters_height();
+            }
+        } else {
+            height += SPACING + self.empty_height();
+        }
+
+        height += SPACING + ACTIONS_HEIGHT;
+        if self.notice.is_some() {
+            height += SPACING + 16;
+        }
+        // The hint line, plus a few pixels so a rounding error never clips the last row.
+        height += SPACING + 15 + 8;
+        height
+    }
+
+    fn title_height(&self) -> i32 {
+        let name = match &self.parsed {
+            Some(Ok(item)) => item.name.as_str(),
+            Some(Err(_)) => "Unreadable item",
+            None => "No item captured",
+        };
+        // Roughly 44 characters fit on one line of the 17px title inside the content column.
+        let lines = name.chars().count().div_ceil(44).clamp(1, 3) as i32;
+        lines * 22 + 3 + 15
+    }
+
+    fn listings_height(&self) -> i32 {
+        let TradeState::Ready(outcome) = &self.trade else {
+            return 0;
+        };
+        let rows = outcome.listings.len().clamp(1, LISTINGS_SHOWN) as i32;
+        15 + 6 + rows * 24
+    }
+
+    fn empty_height(&self) -> i32 {
+        match (&self.parsed, &self.connection_error) {
+            (Some(Err(_)), _) => 24 + 24,
+            (_, Some(_)) => 24 + 18 + 36,
+            _ => 24 + 18,
+        }
+    }
+
+    fn filters_height(&self) -> i32 {
+        let header = 20;
+        if self.filters_open {
+            header + 6 + self.filters_scroll_height() as i32 + 4
+        } else {
+            header + 6 + self.chips_height()
+        }
+    }
+
+    /// Height of the expanded editor: one bounded scroll, so a rare with ten mods cannot push the
+    /// panel past the screen.
+    fn filters_scroll_height(&self) -> f32 {
+        let mut height = 0.0;
+        for (index, row) in self.filters.iter().enumerate() {
+            if index > 0 {
+                height += 4.0;
+            }
+            height += filter_row_height(row);
+        }
+        height.min(FILTER_SCROLL_HEIGHT)
+    }
+
+    fn chips_height(&self) -> i32 {
+        let active: Vec<&FilterRow> = self
+            .filters
+            .iter()
+            .filter(|row| row.searchable && row.include)
+            .collect();
+        if active.is_empty() {
+            return 15;
+        }
+
+        let mut lines = 1;
+        let mut line_width = 0.0;
+        for row in active {
+            let width = chip_text(row).chars().count() as f32 * 6.1 + 18.0;
+            if line_width > 0.0 && line_width + width > CONTENT_WIDTH {
+                lines += 1;
+                line_width = 0.0;
+            }
+            line_width += width + 6.0;
+        }
+        lines * 24
+    }
+
+    fn title_view(&self) -> Element<'_, Message> {
+        let (name, subtitle) = match &self.parsed {
+            Some(Ok(item)) => {
+                let subtitle = match &item.base_type {
+                    Some(base) if base != &item.name => {
+                        format!("{} · {base}", item.category_hint())
+                    }
+                    _ => item.category_hint(),
+                };
+                (item.name.clone(), subtitle)
+            }
+            Some(Err(_)) => (
+                String::from("Unreadable item"),
+                String::from("the copied text is not an item the parser knows"),
+            ),
+            None => (
+                String::from("No item captured"),
+                if self.connection_error.is_some() {
+                    String::from("Path of Exile window not found")
+                } else {
+                    String::from("hover an item in game and press Ctrl+D")
+                },
+            ),
+        };
+
+        row![
+            column![
+                text(name)
+                    .size(17)
+                    .font(SEMIBOLD)
+                    .color(TEXT)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::Word),
+                text(subtitle)
+                    .size(11)
+                    .color(MUTED)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::Word),
+            ]
+            .spacing(3)
+            .width(Length::Fill),
+            text("Poe Traderr").size(9).color(DIM),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Start)
+        .into()
+    }
+
+    /// The main answer: the cheapest listing, the median and the size of the market.
+    fn price_view(&self) -> Element<'_, Message> {
+        let inner: Element<'_, Message> = match &self.trade {
+            TradeState::Idle if self.searching => row![
+                text("●").size(8).color(ACCENT),
+                text("Searching the trade site…").size(12).color(MUTED),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into(),
+            TradeState::Idle => text("Not searched yet").size(12).color(DIM).into(),
+            TradeState::Failed(error) => column![
+                row![
+                    text("Search failed").size(12).font(SEMIBOLD).color(DANGER),
+                    space().width(Length::Fill),
+                    button(text("Retry").size(11).color(TEXT))
+                        .padding([4, 10])
+                        .style(button_secondary)
+                        .on_press(Message::Refresh),
+                ]
+                .align_y(iced::Alignment::Center),
+                text(error.clone())
+                    .size(10)
+                    .color(MUTED)
+                    .wrapping(Wrapping::Word),
+            ]
+            .spacing(6)
+            .into(),
+            TradeState::Ready(outcome) => {
+                let cheapest = outcome.listings.iter().find_map(|listing| listing.price());
+                let median = outcome.median_price();
+
+                column![
+                    row![
+                        text(cheapest.unwrap_or_else(|| String::from("No price")))
+                            .size(30)
+                            .font(MONO)
+                            .color(TEXT),
+                        space().width(Length::Fill),
+                        self.loading_badge(),
+                    ]
+                    .align_y(iced::Alignment::Center),
+                    text(match median {
+                        Some((amount, currency)) =>
+                            format!("~{} {} median", amount_text(amount), currency),
+                        // Too few listings of one currency to say anything useful; the count below
+                        // already tells the player how thin the market is.
+                        None => String::new(),
+                    })
+                    .size(11)
+                    .color(MUTED),
+                    text(format!("{} listings · {}", outcome.total, outcome.league))
+                        .size(10)
+                        .color(DIM)
+                        .wrapping(Wrapping::Word),
+                ]
+                .spacing(2)
+                .into()
+            }
+        };
+
+        container(inner)
+            .width(Length::Fill)
+            .padding([12, 16])
+            .style(card_style)
+            .into()
+    }
+
+    /// A quiet "updating" marker while a search runs over an existing answer.
+    fn loading_badge(&self) -> Element<'_, Message> {
+        if self.searching {
+            row![
+                text("●").size(7).color(ACCENT),
+                text("updating").size(9).color(DIM),
+            ]
+            .spacing(4)
+            .align_y(iced::Alignment::Center)
+            .into()
+        } else {
+            space().into()
+        }
+    }
+
+    /// Up to five listings, no scroll: a price check is the cheapest few, and the site link is the
+    /// way to see the rest.
+    fn listings_view(&self) -> Option<Element<'_, Message>> {
+        let TradeState::Ready(outcome) = &self.trade else {
+            return None;
+        };
+
+        let mut block = column![text("Cheapest listings").size(10).color(DIM)].spacing(6);
+        if outcome.listings.is_empty() {
+            block = block.push(
+                column![
+                    text("Nothing matches these filters").size(12).color(MUTED),
+                    text("Switch a filter off or widen a bound")
+                        .size(10)
+                        .color(DIM),
+                ]
+                .spacing(2),
+            );
+        } else {
+            for listing in outcome.listings.iter().take(LISTINGS_SHOWN) {
+                block = block.push(
+                    row![
+                        text(listing.price().unwrap_or_else(|| String::from("—")))
+                            .size(12)
+                            .font(MONO)
+                            .color(TEXT)
+                            .width(Length::Fixed(150.0)),
+                        text(listing.listed().unwrap_or_default())
+                            .size(10)
+                            .color(age_color(listing.age_seconds())),
+                        space().width(Length::Fill),
+                    ]
+                    .align_y(iced::Alignment::Center)
+                    .height(Length::Fixed(24.0)),
+                );
+            }
+        }
+        Some(block.into())
+    }
+
+    /// The filters as a single collapsed line of chips, or the full editor when expanded.
+    fn filters_view(&self) -> Element<'_, Message> {
+        let active = self
+            .filters
+            .iter()
+            .filter(|row| row.searchable && row.include)
+            .count();
+        let open = self.filters_open;
+
+        let header = button(
+            row![
+                text(if open { "▾" } else { "▸" }).size(10).color(DIM),
+                text("Filters").size(11).color(if open { TEXT } else { MUTED }),
+                text(format!("{active} active")).size(10).color(ACCENT),
+                space().width(Length::Fill),
+                text(if open { "hide" } else { "edit" })
+                    .size(10)
+                    .color(DIM),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding([2, 0])
+        .style(button_plain)
+        .on_press(Message::ToggleFilters);
+
+        let body: Element<'_, Message> = if open {
+            let mut rows = column![].spacing(4);
+            for (index, row) in self.filters.iter().enumerate() {
+                rows = rows.push(filter_row(index, row));
+            }
+            scrollable(rows)
+                .height(Length::Fixed(self.filters_scroll_height()))
+                .into()
+        } else {
+            let chips: Vec<Element<'_, Message>> = self
+                .filters
+                .iter()
+                .filter(|row| row.searchable && row.include)
+                .map(|row| {
+                    button(text(chip_text(row)).size(10).font(MONO).color(ACCENT))
+                        .padding([3, 8])
+                        .style(button_chip)
+                        .on_press(Message::ToggleFilters)
+                        .into()
+                })
+                .collect();
+
+            if chips.is_empty() {
+                text("No filters are switched on")
+                    .size(10)
+                    .color(DIM)
+                    .into()
+            } else {
+                Row::with_children(chips)
+                    .spacing(6)
+                    .wrap()
+                    .into()
+            }
+        };
+
+        column![header, body].spacing(6).into()
+    }
+
+    /// The capture and the actions that belong to the answer rather than to the item.
+    fn actions_view(&self) -> Element<'_, Message> {
+        let can_capture = !self.busy;
+        let can_search = self.parsed.as_ref().is_some_and(Result::is_ok) && !self.searching;
+        let can_open = matches!(self.trade, TradeState::Ready(_));
+
+        row![
+            button(
+                text(if self.busy {
+                    "Capturing…"
+                } else {
+                    "Capture  Ctrl+D"
+                })
+                .size(12)
+            )
+            .padding([8, 16])
+            .style(button_primary)
+            .on_press_maybe(can_capture.then_some(Message::Capture)),
+            button("Refresh")
+                .padding([7, 12])
+                .style(button_secondary)
+                .on_press_maybe(can_search.then_some(Message::Refresh)),
+            button("Open in browser")
+                .padding([7, 12])
+                .style(button_secondary)
+                .on_press_maybe(can_open.then_some(Message::OpenSearch)),
+            space().width(Length::Fill),
+            button("Copy text")
+                .padding([7, 12])
+                .style(button_secondary)
+                .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured)),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    /// The details the title block has no room for: why the last capture failed, why the game is
+    /// not connected, or the one caveat of the empty state. The title already names the state, so
+    /// nothing here repeats it.
+    fn empty_view(&self) -> Element<'_, Message> {
+        let mut card = column![].spacing(6);
+
+        match &self.parsed {
+            Some(Err(error)) => {
+                card = card.push(
+                    text(error.clone())
+                        .size(10)
+                        .font(MONO)
+                        .color(MUTED)
+                        .wrapping(Wrapping::Word),
+                );
+            }
+            _ if self.connection_error.is_some() => {
+                if let Some(error) = &self.connection_error {
+                    card = card.push(
+                        text(error.clone())
+                            .size(9)
+                            .font(MONO)
+                            .color(DIM)
+                            .wrapping(Wrapping::Word),
+                    );
+                }
+                card = card.push(
+                    button("Try again")
+                        .padding([5, 10])
+                        .style(button_secondary)
+                        .on_press(Message::Reconnect),
+                );
+            }
+            _ if self.capture_error.is_some() => {
+                card = card.push(
+                    text("nothing was copied: hover an item in the game, then try again")
+                        .size(10)
+                        .color(DIM)
+                        .wrapping(Wrapping::Word),
+                );
+            }
+            _ => {
+                card = card.push(
+                    text("the game has to run borderless for the overlay to sit on top")
+                        .size(10)
+                        .color(DIM)
+                        .wrapping(Wrapping::Word),
+                );
+            }
+        }
+
+        container(card)
+            .width(Length::Fill)
+            .padding(12)
+            .style(card_style)
+            .into()
     }
 }
 
@@ -883,19 +1347,6 @@ fn lock(host: &Arc<Mutex<Host>>) -> MutexGuard<'_, Host> {
     host.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn field(label: &'static str, value: String) -> Element<'static, Message> {
-    row![
-        text(label).size(12).width(Length::Fixed(90.0)),
-        text(value)
-            .size(12)
-            .font(Font::MONOSPACE)
-            .width(Length::Fill)
-            .wrapping(Wrapping::Word),
-    ]
-    .spacing(8)
-    .into()
-}
-
 /// The rows a fresh capture starts with: every printed line, with the bounds the site's preset
 /// would search.
 fn filter_rows(item: &Item) -> Vec<FilterRow> {
@@ -903,7 +1354,7 @@ fn filter_rows(item: &Item) -> Vec<FilterRow> {
         .into_iter()
         .map(|choice| FilterRow {
             kind: RowKind::Property(choice.kind),
-            label: choice.kind.label().to_owned(),
+            label: sentence_case(choice.kind.label()),
             searchable: true,
             include: choice.include,
             ranged: true,
@@ -972,143 +1423,60 @@ fn bound_text(value: Option<f64>) -> String {
     value.map(|value| format!("{value}")).unwrap_or_default()
 }
 
-/// The parsed item: name plate, the values the trade query will use, and the remaining lines.
-fn item_view(item: &Item) -> Element<'_, Message> {
-    let name = column![
-        text(item.name.clone())
-            .size(20)
-            .width(Length::Fill)
-            .wrapping(Wrapping::Word),
-        text(item.category_hint())
-            .size(12)
-            .style(iced::widget::text::secondary)
-            .width(Length::Fill)
-            .wrapping(Wrapping::Word),
-    ]
-    .spacing(2);
-
-    let mut properties =
-        column![field("base", item.base_type.clone().unwrap_or_default())].spacing(2);
-    if let Some(level) = item.item_level {
-        properties = properties.push(field("item level", level.to_string()));
-    }
-    if let Some(quality) = item.quality {
-        properties = properties.push(field("quality", format!("{quality}%")));
-    }
-    if let Some(level) = item.gem_level {
-        properties = properties.push(field("gem level", level.to_string()));
-    }
-    if let Some(stack) = item.stack_size {
-        properties = properties.push(field("stack", format!("{}/{}", stack.value, stack.max)));
-    }
-    if !item.influences.is_empty() {
-        let names: Vec<&str> = item
-            .influences
-            .iter()
-            .map(|influence| influence.trade_name())
-            .collect();
-        properties = properties.push(field("influences", names.join(", ")));
-    }
-
-    // The modifier lines are not repeated here: they are the search filters below, where each one
-    // can be switched off or given a range. Requirements, gem help text and flavour are game text
-    // that no price check uses, so the panel leaves them out.
-    column![name, properties].spacing(10).into()
-}
-
-/// The printed modifier lines as search filters.
-///
-/// A price check is a question about the market, not a copy of the item: switching a line off asks
-/// for "the same ring without the life roll", and widening a range asks for "any fire resistance
-/// from 30". The lines the trade site has no id for (veiled, anointment options) are listed without
-/// a checkbox so the panel does not pretend they are searched.
-fn filters_view(filters: &[FilterRow], dirty: bool) -> Element<'_, Message> {
-    if filters.is_empty() {
-        return column![].into();
-    }
-
-    let mut rows = column![].spacing(4);
-    for (index, row) in filters.iter().enumerate() {
-        rows = rows.push(filter_row(index, row));
-    }
-
-    // The button is always there: a price check that cannot be re-run looks broken, and it also
-    // tells the player that the fields are what the search uses.
-    let usable = filters.iter().any(|row| row.searchable && row.ranged);
-    let mut header = row![
-        text("search filters")
-            .size(11)
-            .style(iced::widget::text::secondary)
-    ]
-    .spacing(8)
-    .align_y(iced::Alignment::Center);
-    if usable {
-        header = header.push(
-            button("Apply")
-                .padding(2)
-                .on_press_maybe(dirty.then_some(Message::ApplyFilters)),
-        );
-        header = header.push(
-            text(if dirty {
-                "bounds changed, Enter applies too"
-            } else {
-                "checkboxes apply at once, Enter applies bounds"
-            })
-            .size(10)
-            .style(iced::widget::text::secondary)
-            .width(Length::Fill)
-            .wrapping(Wrapping::Word),
-        );
-    }
-
-    column![header, rows].spacing(6).into()
-}
-
-/// One filter line. A long stat name gets its own line so the bounds never squeeze the text (or fall
-/// outside the panel); a short one keeps the bounds next to it to save vertical space.
+/// One filter line. A long stat name gets its own line so the bounds never squeeze the text or fall
+/// outside the panel; a short one keeps the bounds next to it to save vertical space.
 fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
     let marker: Element<'_, Message> = if row.searchable {
         checkbox(row.include)
-            .size(16)
+            .size(15)
+            .style(checkbox_style)
             .on_toggle(move |include| Message::FilterToggled(index, include))
             .into()
     } else {
-        container(text("·").size(12).style(iced::widget::text::secondary))
-            .width(Length::Fixed(16.0))
-            .center_x(Length::Fixed(16.0))
+        container(text("·").size(12).color(DIM))
+            .width(Length::Fixed(15.0))
+            .center_x(Length::Fixed(15.0))
             .into()
     };
 
-    let label = text(row.label.clone())
-        .size(12)
-        .font(Font::MONOSPACE)
-        .wrapping(Wrapping::Word)
-        .width(Length::Fill);
-    let label: Element<'_, Message> = if row.searchable && row.include {
-        label.into()
-    } else {
-        label.style(iced::widget::text::secondary).into()
+    let label = || {
+        text(row.label.clone())
+            .size(11)
+            .font(MONO)
+            .color(if row.searchable && row.include {
+                TEXT
+            } else {
+                DIM
+            })
+            .wrapping(Wrapping::Word)
+            .width(Length::Fill)
     };
 
     if !(row.searchable && row.ranged) {
-        return row![marker, label]
+        return row![marker, label()]
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .into();
     }
 
+    let valid_min = bound(&row.min, &row.label).is_ok();
+    let valid_max = bound(&row.max, &row.label).is_ok();
     let bounds = || {
         row![
-            text("min").size(10).style(iced::widget::text::secondary),
-            text_input("min", &row.min)
+            text("min").size(9).color(DIM),
+            text_input("", &row.min)
                 .size(11)
-                .width(Length::Fixed(64.0))
+                .padding([4, 6])
+                .width(Length::Fixed(66.0))
+                .style(input_style(valid_min))
                 .on_input(move |text| Message::BoundChanged(index, false, text))
                 .on_submit(Message::ApplyFilters),
-            text("max").size(10).style(iced::widget::text::secondary),
-            text_input("max", &row.max)
+            text("max").size(9).color(DIM),
+            text_input("", &row.max)
                 .size(11)
-                .width(Length::Fixed(64.0))
+                .padding([4, 6])
+                .width(Length::Fixed(66.0))
+                .style(input_style(valid_max))
                 .on_input(move |text| Message::BoundChanged(index, true, text))
                 .on_submit(Message::ApplyFilters),
         ]
@@ -1116,140 +1484,266 @@ fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
         .align_y(iced::Alignment::Center)
     };
 
-    // 24 columns is where a line stops fitting next to two textual fields.
-    if row.label.chars().count() <= 32 {
-        row![marker, label, bounds()]
+    if row_inline(row) {
+        row![marker, label(), bounds()]
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .into()
     } else {
         column![
-            row![marker, label]
-                .spacing(6)
-                .align_y(iced::Alignment::Center),
-            row![space().width(Length::Fixed(22.0)), bounds()],
+            row![marker, label()].spacing(6).align_y(iced::Alignment::Center),
+            row![space().width(Length::Fixed(21.0)), bounds()],
         ]
-        .spacing(2)
+        .spacing(3)
         .into()
     }
 }
 
-/// The trade side of the panel: the cheapest listings for the parsed item, or why there are none.
-fn trade_view(state: &TradeState) -> Element<'_, Message> {
-    let frame = match state {
-        TradeState::Idle => return column![].into(),
-        TradeState::Searching => column![
-            text("searching the trade site...")
-                .size(13)
-                .style(iced::widget::text::secondary),
-        ],
-        TradeState::Failed(error) => {
-            column![text("not searched").size(14), text(error.clone()).size(12),]
-        }
-        TradeState::Ready(outcome) => {
-            let mut rows = column![].spacing(3);
-            if outcome.listings.is_empty() {
-                rows = rows.push(
-                    text("nothing found with these filters")
-                        .size(12)
-                        .style(iced::widget::text::secondary),
-                );
-            }
-            // The panel answers "what does it cost": the price, and how long ago the listing went
-            // up (a price from three weeks ago is often gone).
-            for listing in &outcome.listings {
-                rows = rows.push(
-                    row![
-                        text(listing.price().unwrap_or_else(|| String::from("no price")))
-                            .size(13)
-                            .font(Font::MONOSPACE)
-                            .width(Length::Fixed(130.0)),
-                        text(listing.listed().unwrap_or_default())
-                            .size(11)
-                            .style(iced::widget::text::secondary)
-                            .width(Length::Fill),
-                    ]
-                    .spacing(8),
-                );
-            }
-
-            column![
-                row![
-                    text(format!(
-                        "{} of {} listings in {}",
-                        outcome.listings.len(),
-                        outcome.total,
-                        outcome.league
-                    ))
-                    .size(12)
-                    .width(Length::Fill)
-                    .wrapping(Wrapping::Word),
-                    button("Open in browser")
-                        .padding(2)
-                        .on_press(Message::OpenSearch),
-                ]
-                .spacing(8),
-                rows,
-            ]
-        }
-    };
-
-    // A quiet divider keeps the prices from looking like part of the item text.
-    column![
-        text("cheapest on the trade site")
-            .size(11)
-            .style(iced::widget::text::secondary),
-        frame,
-    ]
-    .spacing(4)
-    .into()
+/// Whether a row's label and bounds fit on one line of the expanded editor.
+fn row_inline(row: &FilterRow) -> bool {
+    row.label.chars().count() <= 34
 }
 
-fn snapshot(host: &mut Host) -> GameSnapshot {
-    let display = host.display().to_owned();
-    match host.game() {
-        Ok(game) => GameSnapshot {
-            display,
-            title: game.title.clone(),
-            class: game.class.clone(),
-            x: game.geometry.x,
-            y: game.geometry.y,
-            width: game.geometry.width,
-            height: game.geometry.height,
-            focused: host.is_game_focused().unwrap_or(false),
+fn filter_row_height(row: &FilterRow) -> f32 {
+    if !(row.searchable && row.ranged) {
+        18.0
+    } else if row_inline(row) {
+        26.0
+    } else {
+        48.0
+    }
+}
+
+/// The chip text for an active filter: the stat's name and the bound it is searched with.
+fn chip_text(row: &FilterRow) -> String {
+    let label = match row.kind {
+        RowKind::Property(kind) => kind.short_label().to_owned(),
+        RowKind::Stat { .. } => stat_name(&row.label),
+    };
+    let label = shorten(&label, 26);
+
+    match (row.min.trim(), row.max.trim()) {
+        ("", "") => label,
+        (min, "") => format!("{label} ≥ {min}"),
+        ("", max) => format!("{label} ≤ {max}"),
+        (min, max) => format!("{label} {min}–{max}"),
+    }
+}
+
+/// A printed modifier starts with its own roll ("+35% to Fire Resistance"); the chip already shows
+/// the bound, so the roll and the filler words in front of the name are dropped.
+fn stat_name(printed: &str) -> String {
+    let name = printed
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | '%' | ' '));
+    let name = ["increased ", "reduced ", "more ", "less "]
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name);
+    let name = name.trim_start_matches("to ").trim();
+    if name.is_empty() {
+        return printed.to_owned();
+    }
+    sentence_case(name)
+}
+
+/// `energy shield` -> `Energy shield`: the property labels are written lowercase so they read as a
+/// value ("armour 420"), but a row label starts a line.
+fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// Trims a label to `limit` characters, with an ellipsis when it had to cut.
+fn shorten(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(limit.saturating_sub(1)).collect();
+    short.push('…');
+    short
+}
+
+/// `1` instead of `1.00`, but keep two decimals when the price has them.
+fn amount_text(amount: f64) -> String {
+    if (amount - amount.round()).abs() < 0.005 {
+        format!("{amount:.0}")
+    } else {
+        format!("{amount:.2}")
+    }
+}
+
+/// Fresh listings are bright, a day-old one is muted, an old one is dim: the panel answers "can I
+/// still buy this" as much as "what does it cost".
+fn age_color(age: Option<i64>) -> Color {
+    match age {
+        Some(seconds) if seconds < 3_600 => TEXT,
+        Some(seconds) if seconds < 86_400 => MUTED,
+        _ => DIM,
+    }
+}
+
+fn panel_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(BG.into()),
+        border: Border {
+            color: BORDER,
+            width: 1.0,
+            radius: 10.0.into(),
         },
-        Err(error) => GameSnapshot {
-            display,
-            title: error.to_string(),
-            class: None,
-            x: 0,
-            y: 0,
-            width: 0,
-            height: 0,
-            focused: false,
+        ..container::Style::default()
+    }
+}
+
+fn card_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(CARD.into()),
+        border: Border {
+            color: BORDER,
+            width: 1.0,
+            radius: 8.0.into(),
         },
+        ..container::Style::default()
+    }
+}
+
+fn button_primary(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let (background, text_color) = match status {
+        button::Status::Hovered => (ACCENT, ACCENT_INK),
+        button::Status::Pressed => (Color::from_rgb(0.58, 0.45, 0.90), ACCENT_INK),
+        button::Status::Disabled => (CARD, DIM),
+        button::Status::Active => (ACCENT, ACCENT_INK),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: Border {
+            color: background,
+            width: 0.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn button_secondary(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let (background, text_color, border) = match status {
+        button::Status::Hovered => (CARD_HOVER, TEXT, MUTED),
+        button::Status::Pressed => (CARD, TEXT, ACCENT),
+        button::Status::Disabled => (Color::TRANSPARENT, DIM, BORDER),
+        button::Status::Active => (Color::TRANSPARENT, MUTED, BORDER),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A button that is only a clickable line or chip; the colours live on its child text.
+fn button_plain(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => CARD,
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: TEXT,
+        border: Border::default(),
+        ..button::Style::default()
+    }
+}
+
+fn button_chip(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let (background, border) = match status {
+        button::Status::Hovered => (ACCENT_SOFT, ACCENT),
+        _ => (Color::from_rgb(0.13, 0.12, 0.19), Color::from_rgb(0.30, 0.26, 0.44)),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: ACCENT,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn checkbox_style(_theme: &iced::Theme, status: checkbox::Status) -> checkbox::Style {
+    let (is_checked, is_hovered, is_disabled) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true, false),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false, true),
+    };
+
+    checkbox::Style {
+        background: if is_checked {
+            ACCENT.into()
+        } else {
+            Color::TRANSPARENT.into()
+        },
+        icon_color: ACCENT_INK,
+        border: Border {
+            color: match (is_checked, is_hovered, is_disabled) {
+                (true, _, _) => ACCENT,
+                (_, _, true) => BORDER,
+                (_, true, _) => MUTED,
+                _ => DIM,
+            },
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        text_color: Some(if is_disabled { DIM } else { MUTED }),
+    }
+}
+
+/// A min/max field; `valid` is false when the text is not a number, which turns the border red
+/// instead of silently searching something else.
+fn input_style(valid: bool) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style {
+    move |_theme, status| {
+        let border = if !valid {
+            DANGER
+        } else {
+            match status {
+                text_input::Status::Focused { .. } => ACCENT,
+                text_input::Status::Hovered => MUTED,
+                _ => BORDER,
+            }
+        };
+
+        text_input::Style {
+            background: Color::from_rgb(0.035, 0.040, 0.050).into(),
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            icon: MUTED,
+            placeholder: DIM,
+            value: TEXT,
+            selection: ACCENT_SOFT,
+        }
     }
 }
 
 /// Runs a blocking clipboard round trip off the UI thread.
-async fn capture(host: Arc<Mutex<Host>>) -> Outcome {
+async fn capture(host: Arc<Mutex<Host>>) -> Result<CapturedItem, String> {
     run_blocking(move || {
-        let mut host = lock(&host);
-        let captured = host
+        lock(&host)
             .capture_item_text(&CaptureOptions::default())
-            .map_err(|error| error.to_string());
-        let snapshot = Some(snapshot(&mut host));
-        Outcome { captured, snapshot }
+            .map_err(|error| error.to_string())
     })
     .await
-    .unwrap_or_else(|error| Outcome {
-        captured: Err(error),
-        snapshot: None,
-    })
-}
-
-async fn refresh(host: Arc<Mutex<Host>>) -> Result<GameSnapshot, String> {
-    run_blocking(move || snapshot(&mut lock(&host))).await
+    .and_then(|result| result)
 }
 
 /// Runs the whole price check off the UI thread: league, query body, search and first page.
@@ -1265,10 +1759,28 @@ async fn price_check(
             .map_err(|error| error.to_string())?;
         client
             .price_check(&league, &request)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error_text(&error))
     })
     .await
     .and_then(|result| result)
+}
+
+/// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
+/// answer whose wait time matters, so it is spelled out instead of being retried silently.
+fn error_text(error: &pt_trade::Error) -> String {
+    match error {
+        pt_trade::Error::RateLimited {
+            retry_after: Some(seconds),
+        } => format!("Rate limited: try again in {seconds} s"),
+        pt_trade::Error::RateLimited { retry_after: None } => {
+            String::from("Rate limited: wait a minute before trying again")
+        }
+        pt_trade::Error::Network(_) => error.to_string(),
+        pt_trade::Error::Api { code, message } => {
+            format!("The trade site answered {code}: {message}")
+        }
+        _ => error.to_string(),
+    }
 }
 
 async fn run_blocking<T, F>(work: F) -> Result<T, String>

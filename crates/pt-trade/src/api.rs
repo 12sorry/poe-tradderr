@@ -30,6 +30,9 @@ pub enum Error {
     Network(#[from] ureq::Error),
     #[error("the trade site answered {code}: {message}")]
     Api { code: u16, message: String },
+    /// The site answered `429`; `retry_after` is what its `Retry-After` header asked for.
+    #[error("rate limited; the trade site wants a pause before the next search")]
+    RateLimited { retry_after: Option<u64> },
     #[error("cannot read the trade site response: {0}")]
     Decode(#[from] serde_json::Error),
     #[error("no trade league is available")]
@@ -149,7 +152,17 @@ fn read_json<T: DeserializeOwned>(
     mut response: ureq::http::Response<ureq::Body>,
 ) -> Result<T, Error> {
     let status = response.status().as_u16();
+    // The rate-limit answer is the one error whose wait matters to the player, so it is read
+    // before the body consumes the response.
+    let retry_after = response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok());
     let text = response.body_mut().read_to_string()?;
+    if status == 429 {
+        return Err(Error::RateLimited { retry_after });
+    }
     if !(200..300).contains(&status) {
         return Err(Error::Api {
             code: status,
@@ -295,12 +308,47 @@ impl AccountStatus {
     }
 }
 
+impl SearchOutcome {
+    /// The median price, when the page has enough listings in one currency to mean anything.
+    ///
+    /// The site sorts by price, so the first listing is the cheapest. Prices in another currency
+    /// (a divine among chaos listings) are left out instead of being converted: the panel does not
+    /// know today's rate, and inventing one would make the number worse than no number.
+    pub fn median_price(&self) -> Option<(f64, &str)> {
+        let currency = self.listings.first()?.currency.as_deref()?;
+        let mut amounts: Vec<f64> = self
+            .listings
+            .iter()
+            .filter(|listing| listing.currency.as_deref() == Some(currency))
+            .filter_map(|listing| listing.amount)
+            .collect();
+        if amounts.len() < 3 {
+            return None;
+        }
+        amounts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let middle = amounts.len() / 2;
+        let median = if amounts.len().is_multiple_of(2) {
+            (amounts[middle - 1] + amounts[middle]) / 2.0
+        } else {
+            amounts[middle]
+        };
+        Some((median, currency))
+    }
+}
+
 impl Pricing {
     /// How long ago the listing went up, coarsely: the trade site answers the moment it was indexed
     /// as an ISO timestamp, and a price check only cares whether a listing is fresh or has been
     /// sitting there for a week.
     pub fn listed(&self) -> Option<String> {
-        age(&self.indexed, SystemTime::now())
+        self.age_seconds().map(age_text)
+    }
+
+    /// The age in seconds, for the panel's freshness colour.
+    pub fn age_seconds(&self) -> Option<i64> {
+        let at = unix_seconds(&self.indexed)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        Some(now.saturating_sub(at))
     }
 
     pub fn price(&self) -> Option<String> {
@@ -344,18 +392,14 @@ impl Pricing {
     }
 }
 
-/// Turns `2026-11-29T01:23:45Z` into "7 min ago".
-fn age(indexed: &str, now: SystemTime) -> Option<String> {
-    let at = unix_seconds(indexed)?;
-    let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    let elapsed = now.saturating_sub(at);
-
-    Some(match elapsed {
+/// Turns a number of seconds into "7 min ago".
+fn age_text(elapsed: i64) -> String {
+    match elapsed {
         0..=59 => String::from("just now"),
         60..=3599 => format!("{} min ago", elapsed / 60),
         3600..=86_399 => format!("{} h ago", elapsed / 3600),
         _ => format!("{} d ago", elapsed / 86_400),
-    })
+    }
 }
 
 /// The seconds since the epoch for the trade site's `YYYY-MM-DDTHH:MM:SSZ` timestamps.
@@ -452,21 +496,15 @@ mod tests {
     #[test]
     fn listing_timestamps_become_a_coarse_age() {
         // 2026-11-29T01:23:45Z is 1_795_915_425 seconds after the epoch.
-        let now = UNIX_EPOCH + Duration::from_secs(1_795_915_425 + 3 * 3600 + 120);
-        assert_eq!(age("2026-11-29T01:23:45Z", now).as_deref(), Some("3 h ago"));
+        assert_eq!(unix_seconds("2026-11-29T01:23:45Z"), Some(1_795_915_425));
 
-        let now = UNIX_EPOCH + Duration::from_secs(1_795_915_425 + 30);
-        assert_eq!(
-            age("2026-11-29T01:23:45Z", now).as_deref(),
-            Some("just now")
-        );
-
-        let now = UNIX_EPOCH + Duration::from_secs(1_795_915_425 + 7 * 86_400);
-        assert_eq!(age("2026-11-29T01:23:45Z", now).as_deref(), Some("7 d ago"));
+        assert_eq!(age_text(3 * 3600 + 120), "3 h ago");
+        assert_eq!(age_text(30), "just now");
+        assert_eq!(age_text(7 * 86_400), "7 d ago");
 
         // Anything unexpected is left out rather than shown as 1970.
-        assert_eq!(age("", now), None);
-        assert_eq!(age("yesterday", now), None);
+        assert_eq!(unix_seconds(""), None);
+        assert_eq!(unix_seconds("yesterday"), None);
     }
 
     fn league(id: &str) -> League {

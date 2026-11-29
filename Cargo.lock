@@ -2601,6 +2601,7 @@ dependencies = [
  "pt-host",
  "pt-item",
  "pt-trade",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

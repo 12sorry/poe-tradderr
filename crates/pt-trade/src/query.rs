@@ -304,6 +304,25 @@ impl PropertyKind {
         }
     }
 
+    /// The name the collapsed filter chips use: the label has to fit in a chip next to a bound,
+    /// and the item's own numbers are the ones the trade site abbreviates anyway.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PropertyKind::Armour => "Armour",
+            PropertyKind::Evasion => "Evasion",
+            PropertyKind::EnergyShield => "ES",
+            PropertyKind::Ward => "Ward",
+            PropertyKind::Block => "Block",
+            PropertyKind::TotalDps => "DPS",
+            PropertyKind::PhysicalDps => "pDPS",
+            PropertyKind::ElementalDps => "eDPS",
+            PropertyKind::AttackSpeed => "APS",
+            PropertyKind::CriticalChance => "Crit",
+            PropertyKind::ItemLevel => "ilvl",
+            PropertyKind::Quality => "Quality",
+        }
+    }
+
     /// The group and key the site expects in `filters`.
     fn trade(self) -> (&'static str, &'static str) {
         match self {
