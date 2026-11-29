@@ -39,10 +39,14 @@ cargo run -p poetradderr -- --parse item.txt [lang]  # parse item text from disk
 cargo run -p poetradderr -- --price item.txt [lang]  # parse and search the live trade site
 ```
 
-The panel shows what the parser made of the captured item: name, base type, the properties the trade query will use,
-and every modifier line with the stat it resolved to. Below that is the trade search: the ten cheapest listings for
-the item (price, account, online state), and a button that opens the same search on the trade site in your browser. The
-overlay never embeds the site.
+The panel shows what the parser made of the captured item: name, base type and the properties the trade query will
+use. Every modifier line follows as a search filter with a checkbox and, when it has a roll, a `min`/`max` pair: clear
+a box to search the item without that line, or widen a range to ask for cheaper copies (Enter applies the typed
+bounds). Lines the trade site has no id for, such as anointment options, are listed without a checkbox. Game text no
+price check uses (requirements, gem help, flavour) is left out.
+
+Below the filters is the trade search: the ten cheapest listings (price and how long ago the listing went up) and a
+button that opens the same search on the trade site in your browser. The overlay never embeds the site.
 
 `--parse` prints the parse result plus the trade ids. `--price` does the whole price check in the terminal: it prints
 the request body it sends and then the listings, which is the fastest way to see why a search came back empty.
@@ -65,6 +69,15 @@ PREFIX=/usr/local sudo packaging/install.sh
 After that "Poe Traderr" shows up in the launcher with a tray-worthy icon, and `poetradderr` runs from anywhere.
 Re-running the script is the update path; `--link` avoids copying 17 MB of game data every time `cargo data-sync`
 pulls a new league.
+
+A launcher click starts the app without a terminal, so its output goes to a log instead:
+`~/.local/state/poe-tradderr/poetradderr.log` (the previous run is kept as `.log.1`). `PT_LOG=<path>` writes
+somewhere else and `PT_LOG=off` turns the file off; `RUST_LOG` sets the level. Launching a second copy does not
+start a second overlay: it toggles the panel of the running one.
+
+If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
+fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
+at all (a session where keys go elsewhere never sees them).
 
 Hotkeys:
 

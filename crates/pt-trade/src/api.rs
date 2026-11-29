@@ -5,7 +5,7 @@
 //! cookies. Rate limiting is handled by the site with a `429`; the message is passed through to the
 //! panel instead of retrying behind the player's back.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -296,6 +296,13 @@ impl AccountStatus {
 }
 
 impl Pricing {
+    /// How long ago the listing went up, coarsely: the trade site answers the moment it was indexed
+    /// as an ISO timestamp, and a price check only cares whether a listing is fresh or has been
+    /// sitting there for a week.
+    pub fn listed(&self) -> Option<String> {
+        age(&self.indexed, SystemTime::now())
+    }
+
     pub fn price(&self) -> Option<String> {
         let amount = self.amount?;
         let currency = self.currency.as_deref()?;
@@ -335,6 +342,53 @@ impl Pricing {
             indexed: listing.listing.indexed,
         }
     }
+}
+
+/// Turns `2026-11-29T01:23:45Z` into "7 min ago".
+fn age(indexed: &str, now: SystemTime) -> Option<String> {
+    let at = unix_seconds(indexed)?;
+    let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    let elapsed = now.saturating_sub(at);
+
+    Some(match elapsed {
+        0..=59 => String::from("just now"),
+        60..=3599 => format!("{} min ago", elapsed / 60),
+        3600..=86_399 => format!("{} h ago", elapsed / 3600),
+        _ => format!("{} d ago", elapsed / 86_400),
+    })
+}
+
+/// The seconds since the epoch for the trade site's `YYYY-MM-DDTHH:MM:SSZ` timestamps.
+///
+/// Written out instead of pulling in a date crate: the format is fixed, it is always UTC, and it is
+/// the only date this build ever reads.
+fn unix_seconds(stamp: &str) -> Option<i64> {
+    let stamp = stamp.trim_end_matches('Z');
+    let (date, time) = stamp.split_once('T')?;
+    let mut date = date.split('-');
+    let year: i64 = date.next()?.parse().ok()?;
+    let month: i64 = date.next()?.parse().ok()?;
+    let day: i64 = date.next()?.parse().ok()?;
+
+    let mut time = time.split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Howard Hinnant's `days_from_civil`: the day number of a calendar date, 1970-01-01 being zero.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,6 +448,26 @@ struct ListedItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_timestamps_become_a_coarse_age() {
+        // 2026-11-29T01:23:45Z is 1_795_915_425 seconds after the epoch.
+        let now = UNIX_EPOCH + Duration::from_secs(1_795_915_425 + 3 * 3600 + 120);
+        assert_eq!(age("2026-11-29T01:23:45Z", now).as_deref(), Some("3 h ago"));
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_795_915_425 + 30);
+        assert_eq!(
+            age("2026-11-29T01:23:45Z", now).as_deref(),
+            Some("just now")
+        );
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_795_915_425 + 7 * 86_400);
+        assert_eq!(age("2026-11-29T01:23:45Z", now).as_deref(), Some("7 d ago"));
+
+        // Anything unexpected is left out rather than shown as 1970.
+        assert_eq!(age("", now), None);
+        assert_eq!(age("yesterday", now), None);
+    }
 
     fn league(id: &str) -> League {
         League {

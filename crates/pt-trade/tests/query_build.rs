@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use pt_data::Data;
 use pt_item::Item;
-use pt_trade::query::{build_query, category_trade_id};
+use pt_trade::query::{build_query, build_query_with, category_trade_id};
 use pt_trade::{BuildError, SearchRequest};
 
 fn data_root() -> PathBuf {
@@ -203,4 +203,75 @@ fn categories_outside_the_map_are_not_sent() {
         Some("weapon.twosword")
     );
     assert_eq!(category_trade_id("Something New"), None);
+}
+
+/// The panel hands back the choices it was given, with one line switched off and one range widened:
+/// the query has to follow both.
+#[test]
+fn the_panel_edits_become_filters() {
+    let Some(item) = item("en", "rare_ring.txt") else {
+        return;
+    };
+
+    let mut choices = pt_trade::stat_choices(&item);
+    assert_eq!(choices.len(), 4, "{choices:#?}");
+    // Uncheck `+72 to maximum Life` (the second printed line) and widen the fire resistance roll
+    // from 38 to "anything from 30".
+    let life = choices
+        .iter_mut()
+        .find(|choice| {
+            item.mods[choice.modifier].stats[choice.stat]
+                .display()
+                .contains("maximum Life")
+        })
+        .expect("the ring prints life");
+    life.include = false;
+
+    let fire = choices
+        .iter_mut()
+        .find(|choice| {
+            item.mods[choice.modifier].stats[choice.stat]
+                .display()
+                .contains("Fire Resistance")
+        })
+        .expect("the ring prints fire resistance");
+    fire.min = Some(30.0);
+
+    let request = build_query_with(&item, "Covens", &choices).expect("the ring can be searched");
+    let stats = stat_filters(&request);
+
+    assert!(
+        !stats
+            .iter()
+            .any(|(id, _, _)| *id == "explicit.stat_3299347043"),
+        "the unchecked life stat is still in the query: {stats:?}"
+    );
+    assert!(
+        stats.contains(&("explicit.stat_3372524247", Some(30.0), None)),
+        "{stats:?}"
+    );
+
+    // The choices are the source of truth, so the same item searched with the defaults of a fresh
+    // capture still has all four lines.
+    let request = build_query(&item, "Covens").expect("the ring can be searched");
+    assert_eq!(stat_filters(&request).len(), 4);
+}
+
+/// A bound of `None` means "do not filter on this end", not "the printed value".
+#[test]
+fn a_cleared_range_searches_the_stat_alone() {
+    let Some(item) = item("en", "rare_ring.txt") else {
+        return;
+    };
+
+    let mut choices = pt_trade::stat_choices(&item);
+    for choice in &mut choices {
+        choice.min = None;
+        choice.max = None;
+    }
+
+    let request = build_query_with(&item, "Covens", &choices).expect("the ring can be searched");
+    for (id, min, max) in stat_filters(&request) {
+        assert_eq!((min, max), (None, None), "{id} still filters a roll");
+    }
 }

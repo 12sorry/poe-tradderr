@@ -112,8 +112,13 @@ realms are dropped, and the first league that is not `Standard` wins — current
 Searches always go to the English site (`www.pathofexile.com` with `ref_name`), not the localized domains, so one code
 path serves `en`, `ru`, `cmn-Hant` and `ko`; only the item names on the site differ.
 
-The overlay never embeds the trade site. It shows the ten cheapest listings (price, account, online state, item level)
-and a button that hands the search URL to `xdg-open`.
+The overlay never embeds the trade site. It shows the ten cheapest listings (price and how long ago the listing went
+up) and a button that hands the search URL to `xdg-open`.
+
+The panel does not send the item as captured. `pt_trade::stat_choices` turns every printed modifier line into a
+`StatChoice` (which modifier, which stat, the relaxed bounds), the panel edits that list, and `build_query_with`
+builds the body from the edited choices: a switched-off line is dropped, a typed bound replaces the relaxed one, and
+two empty bounds ask only that the stat exists. `build_query` is `build_query_with` over the unturned defaults.
 
 Known gaps:
 

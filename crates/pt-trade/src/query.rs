@@ -171,11 +171,80 @@ pub enum BuildError {
     Unsupported(&'static str),
 }
 
-/// Builds the search request for an item.
+/// One line of the item, as a search filter the player can switch on and narrow.
+///
+/// The panel edits these instead of handing the whole item to [`build_query`]: a price check is a
+/// negotiation with the market, and "the same ring with 60 life instead of 72" is a different
+/// question from "this ring exactly".
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatChoice {
+    /// Index into [`Item::mods`].
+    pub modifier: usize,
+    /// Index into that modifier's `stats`.
+    pub stat: usize,
+    /// Whether the stat may be searched at all: option stats (anointments, oils) and veiled lines
+    /// have no id this build can use, and the panel shows them without a checkbox.
+    pub searchable: bool,
+    /// Whether the player wants the stat in the query.
+    pub include: bool,
+    /// The lower bound in the units the game prints, or `None` for "no lower bound".
+    pub min: Option<f64>,
+    /// The upper bound in the units the game prints, or `None` for "no upper bound".
+    pub max: Option<f64>,
+}
+
+/// The filters a fresh capture starts with: every line that can be searched, relaxed the way the
+/// site's default preset relaxes it.
+pub fn stat_choices(item: &Item) -> Vec<StatChoice> {
+    let mut choices = Vec::new();
+    for (modifier_index, modifier) in item.mods.iter().enumerate() {
+        for (stat_index, stat) in modifier.stats.iter().enumerate() {
+            let searchable = is_searchable(stat, modifier.kind);
+            let (min, max) = match stat.roll {
+                Some(roll) if searchable => default_range(roll, stat.better, item.rarity),
+                _ => (None, None),
+            };
+            choices.push(StatChoice {
+                modifier: modifier_index,
+                stat: stat_index,
+                searchable,
+                include: true,
+                min,
+                max,
+            });
+        }
+    }
+    choices
+}
+
+/// Whether a printed line has a trade id this build can send.
+fn is_searchable(stat: &MatchedStat, kind: ModifierType) -> bool {
+    if stat.trade.option {
+        return false;
+    }
+    stat.trade
+        .ids
+        .get(kind.as_str())
+        .is_some_and(|ids| !ids.is_empty())
+}
+
+/// Builds the search request for an item, with the filters a capture starts with.
 ///
 /// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
 /// permanent leagues, because split items do not exist there.
 pub fn build_query(item: &Item, league: &str) -> Result<SearchRequest, BuildError> {
+    build_query_with(item, league, &stat_choices(item))
+}
+
+/// Builds the search request for an item from the filters the player chose.
+///
+/// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
+/// permanent leagues, because split items do not exist there.
+pub fn build_query_with(
+    item: &Item,
+    league: &str,
+    choices: &[StatChoice],
+) -> Result<SearchRequest, BuildError> {
     if let Some(category) = item.category.as_deref()
         && matches!(category, "Currency" | "Divination Card")
     {
@@ -271,28 +340,35 @@ pub fn build_query(item: &Item, league: &str) -> Result<SearchRequest, BuildErro
     }
 
     let mut groups = vec![StatGroup::and()];
-    for modifier in &item.mods {
-        if modifier.kind == ModifierType::Veiled {
+    for choice in choices {
+        if !choice.include || !choice.searchable {
             continue;
         }
-        for stat in &modifier.stats {
-            let Some(group) = stat_to_group(stat, modifier.kind, item) else {
-                continue;
-            };
-            if group.kind == "and" {
-                for filter in group.filters {
-                    let group = &mut groups[0];
-                    if !group
-                        .filters
-                        .iter()
-                        .any(|existing| existing.id == filter.id && existing.value == filter.value)
-                    {
-                        group.filters.push(filter);
-                    }
+        let Some(modifier) = item.mods.get(choice.modifier) else {
+            continue;
+        };
+        let Some(stat) = modifier.stats.get(choice.stat) else {
+            continue;
+        };
+        let Some(group) = stat_to_group(stat, modifier.kind, choice) else {
+            continue;
+        };
+
+        if group.kind == "and" {
+            // A single-id line joins the one `and` group, unless it is already there (two mods can
+            // resolve to the same stat).
+            for filter in group.filters {
+                let and = &mut groups[0];
+                if !and
+                    .filters
+                    .iter()
+                    .any(|existing| existing.id == filter.id && existing.value == filter.value)
+                {
+                    and.filters.push(filter);
                 }
-            } else {
-                groups.push(group);
             }
+        } else {
+            groups.push(group);
         }
     }
 
@@ -315,7 +391,7 @@ pub fn build_query(item: &Item, league: &str) -> Result<SearchRequest, BuildErro
 ///
 /// A stat with a single trade id becomes a normal `and` filter. A stat group (one printed line,
 /// several trade ids) becomes a `count` group: at least one of the ids has to match.
-fn stat_to_group(stat: &MatchedStat, kind: ModifierType, item: &Item) -> Option<StatGroup> {
+fn stat_to_group(stat: &MatchedStat, kind: ModifierType, choice: &StatChoice) -> Option<StatGroup> {
     // Option stats (anointments, oils, …) are searched by a site-side option id that comes from
     // modifier metadata this parser does not keep yet.
     if stat.trade.option {
@@ -336,16 +412,12 @@ fn stat_to_group(stat: &MatchedStat, kind: ModifierType, item: &Item) -> Option<
         .iter()
         .map(|id| {
             let parsed = TradeId::parse(id, stat.roll);
-            let value = match (parsed.drop_roll, stat.roll) {
-                (true, _) => None,
-                (false, Some(roll)) => Some(stat_value(
-                    roll,
-                    stat.better,
-                    item.rarity,
-                    stat.trade.inverted,
-                    parsed.divisor,
-                )),
-                (false, None) => None,
+            let value = match (parsed.drop_roll, choice.min, choice.max) {
+                (true, ..) => None,
+                // The player left both bounds empty: the stat has to be there, its roll does not
+                // matter.
+                (false, None, None) => None,
+                (false, min, max) => Some(value_of(min, max, stat.trade.inverted, parsed.divisor)),
             };
             StatFilter {
                 id: parsed.id.to_owned(),
@@ -398,7 +470,9 @@ impl<'a> TradeId<'a> {
     }
 }
 
-/// The `min`/`max` the query sends for a stat, following `create-stat-filters.ts`:
+/// The bounds a fresh capture puts in the panel, in the units the game prints.
+///
+/// The rules are the upstream ones (`create-stat-filters.ts`):
 ///
 /// - the search is relaxed by [`SEARCH_PERCENT`] around the printed value;
 /// - uniques are relaxed by the same percentage of their roll *range* instead, because a unique's
@@ -407,16 +481,14 @@ impl<'a> TradeId<'a> {
 ///   one (`Adds 10 to 20 Fire Damage`); a plain `+72 to maximum Life` has `min == max == 72`, so it
 ///   is searched exactly, the same way the upstream overlay does;
 /// - a stat where higher is better only sends `min`, one where lower is better only sends `max`.
-fn stat_value(
+pub fn default_range(
     roll: Roll,
     better: i32,
     rarity: Option<Rarity>,
-    inverted: bool,
-    divisor: f64,
-) -> Value {
+) -> (Option<f64>, Option<f64>) {
     let dp = roll.dp;
 
-    let (min, max) = if better == 0 {
+    if better == 0 {
         // Nothing is better, so the item has to match the printed value exactly.
         (Some(roll.value), Some(roll.value))
     } else {
@@ -442,9 +514,14 @@ fn stat_value(
         } else {
             (None, Some(max))
         }
-    };
+    }
+}
 
-    // `trade.inverted` stats are published by the site with the opposite sign.
+/// Turns the panel's bounds into the filter value the site expects.
+///
+/// `trade.inverted` stats are published by the site with the opposite sign, so the bounds swap with
+/// it, and `{div_by_100}` ids are stored divided by a hundred.
+fn value_of(min: Option<f64>, max: Option<f64>, inverted: bool, divisor: f64) -> Value {
     let sign = if inverted { -1.0 } else { 1.0 };
     let a = min.map(|value| value * sign / divisor);
     let b = max.map(|value| value * sign / divisor);
@@ -566,65 +643,33 @@ mod tests {
 
     #[test]
     fn ranges_grow_by_ten_percent_and_stay_inside_the_real_range() {
-        let value = stat_value(
-            roll(72.0, 60.0, 80.0, false),
-            1,
-            Some(Rarity::Rare),
-            false,
-            1.0,
-        );
-        assert_eq!(value.min, Some(64.0));
-        assert_eq!(value.max, None);
+        let (min, max) = default_range(roll(72.0, 60.0, 80.0, false), 1, Some(Rarity::Rare));
+        assert_eq!((min, max), (Some(64.0), None));
 
         // A top roll cannot relax upwards past the maximum.
-        let value = stat_value(
-            roll(80.0, 60.0, 80.0, false),
-            -1,
-            Some(Rarity::Rare),
-            false,
-            1.0,
-        );
-        assert_eq!(value.min, None);
-        assert_eq!(value.max, Some(80.0));
+        let (min, max) = default_range(roll(80.0, 60.0, 80.0, false), -1, Some(Rarity::Rare));
+        assert_eq!((min, max), (None, Some(80.0)));
     }
 
     #[test]
     fn uniques_relax_by_a_share_of_the_range() {
         // +/- 10% of a 0..40 range is +/- 4, not +/- 10% of the roll.
-        let value = stat_value(
-            roll(30.0, 20.0, 60.0, false),
-            1,
-            Some(Rarity::Unique),
-            false,
-            1.0,
-        );
-        assert_eq!(value.min, Some(26.0));
+        let (min, _) = default_range(roll(30.0, 20.0, 60.0, false), 1, Some(Rarity::Unique));
+        assert_eq!(min, Some(26.0));
     }
 
     #[test]
     fn a_roll_without_a_printed_range_is_searched_exactly() {
         // "+72 to maximum Life" carries no bounds, so `min` and `max` are the roll itself and the
         // 10% relaxation is clamped away. This is what the upstream overlay sends too.
-        let value = stat_value(
-            roll(72.0, 72.0, 72.0, false),
-            1,
-            Some(Rarity::Rare),
-            false,
-            1.0,
-        );
-        assert_eq!(value.min, Some(72.0));
-        assert_eq!(value.max, None);
+        let (min, max) = default_range(roll(72.0, 72.0, 72.0, false), 1, Some(Rarity::Rare));
+        assert_eq!((min, max), (Some(72.0), None));
     }
 
     #[test]
     fn stats_the_site_publishes_divided_by_hundred() {
-        let value = stat_value(
-            roll(72.0, 60.0, 80.0, false),
-            1,
-            Some(Rarity::Rare),
-            false,
-            100.0,
-        );
+        let (min, max) = default_range(roll(72.0, 60.0, 80.0, false), 1, Some(Rarity::Rare));
+        let value = value_of(min, max, false, 100.0);
         assert_eq!(value.min, Some(0.64));
     }
 
@@ -632,25 +677,15 @@ mod tests {
     fn inverted_stats_swap_the_bounds() {
         // "50% less Critical Strike Chance": the site publishes it as -50 increased chance, and a
         // higher printed value is worse, so the search needs `min = -55` (at most 55% less).
-        let value = stat_value(
-            roll(50.0, 40.0, 60.0, false),
-            -1,
-            Some(Rarity::Rare),
-            true,
-            1.0,
-        );
+        let (min, max) = default_range(roll(50.0, 40.0, 60.0, false), -1, Some(Rarity::Rare));
+        let value = value_of(min, max, true, 1.0);
         assert_eq!(value.min, Some(-55.0));
         assert_eq!(value.max, None);
 
         // The mirror case: higher printed value is better, so the published values have to stay
         // below the relaxed bound.
-        let value = stat_value(
-            roll(50.0, 25.0, 50.0, false),
-            1,
-            Some(Rarity::Rare),
-            true,
-            1.0,
-        );
+        let (min, max) = default_range(roll(50.0, 25.0, 50.0, false), 1, Some(Rarity::Rare));
+        let value = value_of(min, max, true, 1.0);
         assert_eq!(value.min, None);
         assert_eq!(value.max, Some(-45.0));
     }

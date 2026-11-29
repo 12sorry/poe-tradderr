@@ -8,6 +8,8 @@
 //!
 //! Modifier state is tracked by hand because raw key events carry only a keycode.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -58,6 +60,15 @@ const MODIFIER_KEYSYMS: [(u32, u16); 8] = [
 /// Guards against key auto-repeat and against the duplicate event the server sends for the master
 /// and the slave device.
 const REPEAT_GUARD: Duration = Duration::from_millis(250);
+
+/// How long to wait for the first raw event before saying that the session is not delivering them.
+///
+/// This exists because the failure is invisible: the listener sits in `wait_for_event` looking
+/// perfectly healthy while the player presses `Ctrl+D` and nothing happens. One line in the log is
+/// the difference between "the hotkey never arrived" and "the hotkey fired and the capture failed".
+/// It stays at `debug`: a session where nobody pressed a key in the first 20 seconds is normal, and
+/// an `info` line there would look like a failure on every launch.
+const DELIVERY_GRACE: Duration = Duration::from_secs(20);
 
 /// Listens for key combinations while the game has the focus.
 pub struct Hotkeys {
@@ -118,6 +129,8 @@ fn listen(
         }
     };
     let _ = ready.send(Ok(()));
+    let heard = Arc::new(AtomicBool::new(false));
+    watch_delivery(Arc::clone(&heard));
 
     let mut held = 0u16;
     let mut last: Option<(usize, Instant)> = None;
@@ -133,6 +146,9 @@ fn listen(
 
         match event {
             Event::XinputRawKeyPress(event) => {
+                if !heard.swap(true, Ordering::Relaxed) {
+                    tracing::debug!("raw key events are arriving");
+                }
                 let keycode = event.detail;
                 if let Some(&(_, modifier)) =
                     keys.modifiers.iter().find(|(code, _)| *code == keycode)
@@ -182,6 +198,26 @@ fn listen(
             Event::Error(error) => tracing::warn!(?error, "X11 error in the hotkey listener"),
             _ => {}
         }
+    }
+}
+
+/// Warns when no raw key has arrived at all, which is the one failure the listener cannot report
+/// on its own: it has no way to tell "nobody pressed anything" from "the events never arrive".
+fn watch_delivery(heard: Arc<AtomicBool>) {
+    let spawned = thread::Builder::new()
+        .name("pt-hotkeys-watch".to_owned())
+        .spawn(move || {
+            thread::sleep(DELIVERY_GRACE);
+            if !heard.load(Ordering::Relaxed) {
+                tracing::debug!(
+                    "no raw key events in the first {} s; set RUST_LOG=debug to see this while \
+                     checking whether Ctrl+D reaches the window",
+                    DELIVERY_GRACE.as_secs()
+                );
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::debug!(%error, "cannot start the hotkey watchdog");
     }
 }
 

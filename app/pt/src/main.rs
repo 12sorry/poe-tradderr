@@ -3,13 +3,15 @@
 //! A layer-shell panel on top of the game: `Ctrl+D` (or the button) sends `Ctrl+C` to the game,
 //! reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
+mod instance;
+mod logging;
 mod tray;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use iced::widget::{button, column, container, row, scrollable, text};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Color, Element, Font, Length, Subscription, Task};
 use iced_exwlshell::actions::RegionActionCB;
 use iced_exwlshell::layershell::application;
@@ -20,7 +22,7 @@ use pt_data::Data;
 use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
 use pt_item::Item;
-use pt_trade::SearchOutcome;
+use pt_trade::{SearchOutcome, StatChoice};
 
 const GAME_TITLE: &str = "Path of Exile";
 /// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
@@ -33,13 +35,6 @@ const PANEL_WIDTH: i32 = 560;
 const PANEL_HEIGHT: i32 = 520;
 
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--status" | "--capture-once") => return run_headless(&args),
@@ -47,6 +42,18 @@ fn main() -> anyhow::Result<()> {
         Some("--price") => return run_price(&args),
         Some(other) => anyhow::bail!("unknown argument {other:?}"),
         None => {}
+    }
+
+    // A second launch is a click on the launcher while the tray copy already runs: hand it to the
+    // running overlay instead of starting a rival panel. This has to happen before logging is
+    // initialised, because rotation would move the log out from under the running copy.
+    if instance::claim() == instance::Startup::Secondary {
+        return Ok(());
+    }
+
+    let log = logging::init();
+    if let Some(path) = &log {
+        tracing::info!(log = %path.display(), "poe traderr started");
     }
 
     application(App::boot, App::namespace, App::update, App::view)
@@ -139,15 +146,10 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
     println!("--- {} ---", outcome.league);
     for (index, listing) in outcome.listings.iter().enumerate() {
         println!(
-            "{:>2}. {:<16} {:<20} {:<8} ilvl {}",
+            "{:>2}. {:<16} {}",
             index + 1,
             listing.price().unwrap_or_else(|| String::from("no price")),
-            listing.account,
-            listing.status.label(),
-            listing
-                .item_level
-                .map(|level| level.to_string())
-                .unwrap_or_else(|| String::from("-")),
+            listing.listed().unwrap_or_default(),
         );
     }
     println!("{} listings of {}", outcome.listings.len(), outcome.total);
@@ -328,6 +330,10 @@ struct App {
     parsed: Option<Result<Item, String>>,
     /// The trade site client. Cloning it shares the connection pool with the worker threads.
     client: pt_trade::Client,
+    /// One row per printed modifier line: what goes into the trade query, and with which bounds.
+    filters: Vec<StatRow>,
+    /// Set when a bound was typed but not applied, so the panel can ask for a new search.
+    filters_dirty: bool,
     trade: TradeState,
     /// Counts captures so a search that finishes late cannot overwrite a newer one.
     search: u64,
@@ -336,6 +342,26 @@ struct App {
     /// Whether the panel is mapped and clickable. Hiding keeps the surface alive but makes it
     /// fully transparent and lets every click through to the game.
     visible: bool,
+}
+
+/// A printed modifier line in the panel, as a search filter.
+///
+/// The panel edits these instead of sending the item as captured: "the same ring with 60 life
+/// instead of 72" is a different question from "this ring exactly", and it is the one a price check
+/// usually wants to ask.
+#[derive(Debug, Clone)]
+struct StatRow {
+    modifier: usize,
+    stat: usize,
+    label: String,
+    /// Whether the trade site has an id this line can be searched by.
+    searchable: bool,
+    include: bool,
+    /// Whether the line carries a roll, and so gets the two value fields.
+    ranged: bool,
+    /// The bounds in the units the game prints, as the text of the two inputs.
+    min: String,
+    max: String,
 }
 
 /// What the panel knows about the trade search for the item it parsed.
@@ -362,6 +388,12 @@ enum Message {
     Searched(u64, Result<SearchOutcome, String>),
     /// Opens the search on the trade site in the player's browser.
     OpenSearch,
+    /// A stat row's checkbox was toggled; the bool is the new state.
+    StatToggled(usize, bool),
+    /// A value was typed into a row; the bool is `true` for the upper bound.
+    BoundChanged(usize, bool, String),
+    /// Runs the search again with the bounds that are in the panel.
+    ApplyFilters,
     /// A global hotkey fired while the game had the focus.
     Hotkey(Combo),
     /// Sent by the tray icon's left click.
@@ -387,6 +419,8 @@ impl App {
             captured: None,
             parsed: None,
             client: pt_trade::Client::new(),
+            filters: Vec::new(),
+            filters_dirty: false,
             trade: TradeState::Idle,
             search: 0,
             status: String::new(),
@@ -422,7 +456,12 @@ impl App {
             None => Subscription::none(),
         };
 
-        Subscription::batch([tray::subscription(), keys, hotkeys])
+        Subscription::batch([
+            tray::subscription(),
+            keys,
+            hotkeys,
+            instance::subscription(),
+        ])
     }
 
     fn connect(&mut self) {
@@ -444,17 +483,26 @@ impl App {
         }
     }
 
-    /// Starts the trade search for the item the panel just parsed.
+    /// Starts the trade search for the item the panel just parsed, with the filters as they are.
     fn start_search(&mut self) -> Task<Message> {
         let Some(Ok(item)) = self.parsed.as_ref() else {
             self.trade = TradeState::Idle;
             return Task::none();
         };
+        let choices = match choices_of(&self.filters) {
+            Ok(choices) => choices,
+            Err(error) => {
+                // A typo in a bound must not quietly become a different search.
+                self.status = error;
+                return Task::none();
+            }
+        };
+        self.filters_dirty = false;
         self.search += 1;
         self.trade = TradeState::Searching;
         let search = self.search;
         Task::perform(
-            price_check(self.client.clone(), item.clone()),
+            price_check(self.client.clone(), item.clone(), choices),
             move |result| Message::Searched(search, result),
         )
     }
@@ -486,8 +534,27 @@ impl App {
                 Task::perform(refresh(host), Message::Refreshed)
             }
             Message::Capture => self.start_capture(),
+            Message::StatToggled(index, include) => {
+                if let Some(row) = self.filters.get_mut(index) {
+                    row.include = include;
+                }
+                // A checkbox is a yes/no question, so it applies at once.
+                self.start_search()
+            }
+            Message::BoundChanged(index, upper, text) => {
+                if let Some(row) = self.filters.get_mut(index) {
+                    if upper {
+                        row.max = text;
+                    } else {
+                        row.min = text;
+                    }
+                }
+                self.filters_dirty = true;
+                Task::none()
+            }
+            Message::ApplyFilters => self.start_search(),
             Message::Hotkey(combo) => {
-                tracing::debug!(?combo, "hotkey triggered a capture");
+                tracing::info!(?combo, "hotkey triggered a capture");
                 // A price check from the game has to reveal the panel, otherwise the result lands in
                 // a surface that draws nothing.
                 let reveal = if self.visible {
@@ -526,6 +593,10 @@ impl App {
                             Ok(item) => format!("{} - {}", item.name, item.category_hint()),
                             Err(error) => error.clone(),
                         };
+                        if let Ok(item) = &parsed {
+                            self.filters = stat_rows(item);
+                            self.filters_dirty = false;
+                        }
                         self.parsed = Some(parsed);
                         self.captured = Some(captured);
                         return self.start_search();
@@ -651,9 +722,13 @@ impl App {
             .spacing(8)
             .into(),
             None => match &self.parsed {
-                Some(Ok(item)) => column![item_view(item), trade_view(&self.trade)]
-                    .spacing(12)
-                    .into(),
+                Some(Ok(item)) => column![
+                    item_view(item),
+                    filters_view(&self.filters, self.filters_dirty),
+                    trade_view(&self.trade),
+                ]
+                .spacing(12)
+                .into(),
                 Some(Err(error)) => column![
                     text("cannot read the item text").size(14),
                     text(error).size(12),
@@ -774,6 +849,58 @@ fn field(label: &'static str, value: String) -> Element<'static, Message> {
     .into()
 }
 
+/// The rows a fresh capture starts with: every printed line, with the bounds the site's preset
+/// would search.
+fn stat_rows(item: &Item) -> Vec<StatRow> {
+    pt_trade::stat_choices(item)
+        .into_iter()
+        .map(|choice| {
+            let stat = &item.mods[choice.modifier].stats[choice.stat];
+            StatRow {
+                modifier: choice.modifier,
+                stat: choice.stat,
+                label: stat.display(),
+                searchable: choice.searchable,
+                include: choice.include,
+                ranged: stat.roll.is_some(),
+                min: bound_text(choice.min),
+                max: bound_text(choice.max),
+            }
+        })
+        .collect()
+}
+
+/// The panel's rows as the choices the query builder takes.
+fn choices_of(rows: &[StatRow]) -> Result<Vec<StatChoice>, String> {
+    rows.iter()
+        .map(|row| {
+            Ok(StatChoice {
+                modifier: row.modifier,
+                stat: row.stat,
+                searchable: row.searchable,
+                include: row.include,
+                min: bound(&row.min, &row.label)?,
+                max: bound(&row.max, &row.label)?,
+            })
+        })
+        .collect()
+}
+
+/// An empty field means "no bound"; anything else has to be a number.
+fn bound(text: &str, label: &str) -> Result<Option<f64>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<f64>()
+        .map(Some)
+        .map_err(|_| format!("{text:?} is not a number: {label}"))
+}
+
+fn bound_text(value: Option<f64>) -> String {
+    value.map(|value| format!("{value}")).unwrap_or_default()
+}
+
 /// The parsed item: name plate, the values the trade query will use, and the remaining lines.
 fn item_view(item: &Item) -> Element<'_, Message> {
     let name = column![
@@ -807,34 +934,86 @@ fn item_view(item: &Item) -> Element<'_, Message> {
         properties = properties.push(field("influences", names.join(", ")));
     }
 
-    let mut lines = column![].spacing(2);
-    for modifier in &item.mods {
-        for stat in &modifier.stats {
-            let line = text(stat.display()).size(12).font(Font::MONOSPACE);
-            let line = if modifier.kind == pt_item::ModifierType::Implicit {
-                line.style(iced::widget::text::secondary)
-            } else {
-                line
-            };
-            lines = lines.push(line);
-        }
-        for unknown in &modifier.unknown {
-            lines = lines.push(
-                text(unknown.clone())
-                    .size(11)
+    // The modifier lines are not repeated here: they are the search filters below, where each one
+    // can be switched off or given a range. Requirements, gem help text and flavour are game text
+    // that no price check uses, so the panel leaves them out.
+    column![name, properties].spacing(10).into()
+}
+
+/// The printed modifier lines as search filters.
+///
+/// A price check is a question about the market, not a copy of the item: switching a line off asks
+/// for "the same ring without the life roll", and widening a range asks for "any fire resistance
+/// from 30". The lines the trade site has no id for (veiled, anointment options) are listed without
+/// a checkbox so the panel does not pretend they are searched.
+fn filters_view(filters: &[StatRow], dirty: bool) -> Element<'_, Message> {
+    if filters.is_empty() {
+        return column![].into();
+    }
+
+    let mut rows = column![].spacing(3);
+    for (index, row) in filters.iter().enumerate() {
+        let mut line = row![].spacing(6).align_y(iced::Alignment::Center);
+        if row.searchable {
+            line = line.push(
+                checkbox(row.include)
+                    .size(16)
+                    .on_toggle(move |include| Message::StatToggled(index, include)),
+            );
+        } else {
+            line = line.push(
+                text("·")
+                    .size(12)
+                    .width(Length::Fixed(16.0))
                     .style(iced::widget::text::secondary),
             );
         }
+
+        let label = text(row.label.clone()).size(12).font(Font::MONOSPACE);
+        let label = if row.searchable && row.include {
+            label
+        } else {
+            label.style(iced::widget::text::secondary)
+        };
+        line = line.push(label.width(Length::Fill));
+
+        if row.searchable && row.ranged {
+            line = line.push(
+                text_input("min", &row.min)
+                    .size(11)
+                    .width(Length::Fixed(60.0))
+                    .on_input(move |text| Message::BoundChanged(index, false, text))
+                    .on_submit(Message::ApplyFilters),
+            );
+            line = line.push(
+                text_input("max", &row.max)
+                    .size(11)
+                    .width(Length::Fixed(60.0))
+                    .on_input(move |text| Message::BoundChanged(index, true, text))
+                    .on_submit(Message::ApplyFilters),
+            );
+        }
+
+        rows = rows.push(line);
     }
-    for line in item.leftover_lines() {
-        lines = lines.push(
-            text(line.to_owned())
+
+    let mut header = row![
+        text("search filters")
+            .size(11)
+            .style(iced::widget::text::secondary),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    if dirty {
+        header = header.push(button("Apply").padding(2).on_press(Message::ApplyFilters));
+        header = header.push(
+            text("bounds changed")
                 .size(11)
                 .style(iced::widget::text::secondary),
         );
     }
 
-    column![name, properties, lines].spacing(10).into()
+    column![header, rows].spacing(4).into()
 }
 
 /// The trade side of the panel: the cheapest listings for the parsed item, or why there are none.
@@ -858,6 +1037,8 @@ fn trade_view(state: &TradeState) -> Element<'_, Message> {
                         .style(iced::widget::text::secondary),
                 );
             }
+            // The panel answers "what does it cost": the price, and how long ago the listing went
+            // up (a price from three weeks ago is often gone).
             for listing in &outcome.listings {
                 rows = rows.push(
                     row![
@@ -865,18 +1046,10 @@ fn trade_view(state: &TradeState) -> Element<'_, Message> {
                             .size(13)
                             .font(Font::MONOSPACE)
                             .width(Length::Fixed(130.0)),
-                        text(listing.account.clone()).size(12).width(Length::Fill),
-                        text(listing.status.label())
+                        text(listing.listed().unwrap_or_default())
                             .size(11)
-                            .style(iced::widget::text::secondary),
-                        text(
-                            listing
-                                .item_level
-                                .map(|level| format!("ilvl {level}"))
-                                .unwrap_or_default()
-                        )
-                        .size(11)
-                        .style(iced::widget::text::secondary),
+                            .style(iced::widget::text::secondary)
+                            .width(Length::Fill),
                     ]
                     .spacing(8),
                 );
@@ -960,10 +1133,15 @@ async fn refresh(host: Arc<Mutex<Host>>) -> Result<GameSnapshot, String> {
 }
 
 /// Runs the whole price check off the UI thread: league, query body, search and first page.
-async fn price_check(client: pt_trade::Client, item: Item) -> Result<SearchOutcome, String> {
+async fn price_check(
+    client: pt_trade::Client,
+    item: Item,
+    choices: Vec<StatChoice>,
+) -> Result<SearchOutcome, String> {
     run_blocking(move || {
         let league = search_league(&client)?;
-        let request = pt_trade::build_query(&item, &league).map_err(|error| error.to_string())?;
+        let request = pt_trade::build_query_with(&item, &league, &choices)
+            .map_err(|error| error.to_string())?;
         client
             .price_check(&league, &request)
             .map_err(|error| error.to_string())
