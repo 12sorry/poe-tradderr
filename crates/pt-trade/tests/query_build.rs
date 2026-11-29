@@ -272,6 +272,71 @@ fn the_panel_edits_become_filters() {
 
 /// A total is built from the lines it sums, and those lines are switched off: asking for both would
 /// only find an item that rolled all of them again.
+/// An influence is a yes/no pseudo stat, not a sum. Upstream leaves it off in the default preset,
+/// so the row exists but the query only carries it once the player ticks it.
+#[test]
+fn influences_are_optional_pseudo_stats() {
+    let Some((data, _)) = item("en", "rare_ring.txt") else {
+        return;
+    };
+    let text = "\
+Item Class: Helmets
+Rarity: Rare
+Corpse Crown
+Hubris Circlet
+--------
+Item Level: 84
+--------
++50 to maximum Life
+--------
+Shaper Item
+Crusader Item
+--------
+Mirrored
+";
+    let helm = pt_item::parse(text, &data).expect("the helmet parses");
+    let (_, mut pseudo) = pt_trade::default_choices(&helm, &data);
+
+    let influences: Vec<(&str, bool)> = pseudo
+        .iter()
+        .filter(|choice| choice.id.contains("_influence"))
+        .map(|choice| (choice.id.as_str(), choice.include))
+        .collect();
+    assert_eq!(
+        influences,
+        [
+            ("pseudo.pseudo_has_shaper_influence", false),
+            ("pseudo.pseudo_has_crusader_influence", false),
+        ]
+    );
+
+    for choice in &mut pseudo {
+        choice.include = choice.id == "pseudo.pseudo_has_shaper_influence";
+    }
+    let request = build_query_full(
+        &helm,
+        "Covens",
+        &pt_trade::stat_choices(&helm),
+        &pt_trade::property_choices(&helm),
+        &pseudo,
+    )
+    .expect("the helmet can be searched");
+    let stats = stat_filters(&request);
+
+    assert!(
+        stats
+            .iter()
+            .any(|(id, _, _)| *id == "pseudo.pseudo_has_shaper_influence"),
+        "{stats:?}"
+    );
+    assert!(
+        !stats
+            .iter()
+            .any(|(id, _, _)| *id == "pseudo.pseudo_has_crusader_influence"),
+        "the unticked influence is in the query: {stats:?}"
+    );
+}
+
 #[test]
 fn a_total_takes_the_place_of_the_lines_it_sums() {
     let Some((data, ring)) = item("en", "rare_ring.txt") else {

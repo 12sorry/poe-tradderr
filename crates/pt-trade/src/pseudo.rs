@@ -11,7 +11,7 @@
 //! rares roll alike. The lines stay in the panel, switched off, so they can be turned back on.
 
 use pt_data::Data;
-use pt_item::{Item, Rarity, Roll};
+use pt_item::{Influence, Item, Rarity, Roll};
 
 use crate::query::default_range;
 
@@ -149,7 +149,40 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
         true,
     );
 
+    // Influences are pseudo stats too, but they are not sums: `Has Shaper Influence` is a yes/no
+    // question. Upstream leaves them switched off in the default preset, and so does this; the row
+    // is visible so an influenced item can be narrowed with one click.
+    for influence in &item.influences {
+        let reference = influence_label(*influence);
+        let Some(pseudo) = data.stat_by_ref(reference) else {
+            continue;
+        };
+        let Some(id) = pseudo.filter_ids("pseudo").first() else {
+            continue;
+        };
+        choices.push(PseudoChoice {
+            id: id.clone(),
+            label: reference.to_owned(),
+            sources: Vec::new(),
+            include: false,
+            min: None,
+            max: None,
+        });
+    }
+
     choices
+}
+
+/// The pseudo stat the site uses for "this item carries that influence".
+fn influence_label(influence: Influence) -> &'static str {
+    match influence {
+        Influence::Crusader => "Has Crusader Influence",
+        Influence::Elder => "Has Elder Influence",
+        Influence::Hunter => "Has Hunter Influence",
+        Influence::Redeemer => "Has Redeemer Influence",
+        Influence::Shaper => "Has Shaper Influence",
+        Influence::Warlord => "Has Warlord Influence",
+    }
 }
 
 /// Sums the lines `weight` accepts into the pseudo stat `pseudo_ref` names, and pushes the result.
