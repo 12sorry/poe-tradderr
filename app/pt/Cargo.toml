@@ -1,0 +1,23 @@
+[package]
+name = "poetradderr"
+description = "Native Linux price checker for Path of Exile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "poetradderr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+iced.workspace = true
+iced_exwlshell.workspace = true
+ksni.workspace = true
+pt-host.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

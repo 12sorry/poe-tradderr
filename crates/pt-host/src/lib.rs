@@ -1,0 +1,244 @@
+//! Linux host layer: everything that talks to Path of Exile running under XWayland.
+//!
+//! The game is a Windows build under Proton, so it is an X11 client even on a pure Wayland
+//! session. Window lookup, key injection and the clipboard therefore go through X11, while the
+//! overlay itself is a native Wayland surface (see `app/pt`).
+
+pub mod clipboard;
+pub mod display;
+pub mod game;
+pub mod input;
+
+use std::time::Duration;
+
+use x11rb::connection::Connection as _;
+use x11rb::protocol::xproto::Window;
+use x11rb::rust_connection::RustConnection;
+
+pub use game::{GameWindow, WindowGeometry};
+
+/// How long to wait for the game to put the item text into the clipboard.
+const POLL_DELAY: Duration = Duration::from_millis(48);
+const POLL_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("no X display with a window titled {title:?} found (tried {displays})")]
+    NoDisplay { title: String, displays: String },
+    #[error(transparent)]
+    Connection(#[from] x11rb::errors::ConnectionError),
+    #[error(transparent)]
+    Reply(#[from] x11rb::errors::ReplyError),
+    #[error(transparent)]
+    Id(#[from] x11rb::errors::ReplyOrIdError),
+    #[error("the game window is gone")]
+    GameWindowGone,
+    #[error("the game window is not focused")]
+    GameNotFocused,
+    #[error("no item text in the clipboard after {0:?}")]
+    ClipboardTimeout(Duration),
+    #[error("clipboard owner failed: {0}")]
+    ClipboardOwner(String),
+    #[error("keysym {0:#x} is not in the keymap")]
+    Keycode(u32),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A captured item, as the game put it into the clipboard.
+#[derive(Debug, Clone)]
+pub struct CapturedItem {
+    /// Raw "Ctrl+C" text of the item.
+    pub text: String,
+    /// Client language detected from the first line.
+    pub language: &'static str,
+}
+
+/// First lines of the item text, per client language.
+const LANGUAGE_DETECTOR: [(&str, &str); 10] = [
+    ("en", "Item Class: "),
+    ("ru", "Класс предмета: "),
+    ("fr", "Classe d'objet: "),
+    ("de", "Gegenstandsklasse: "),
+    ("pt", "Classe do Item: "),
+    ("es", "Clase de objeto: "),
+    ("th", "ชนิดไอเทม: "),
+    ("ko", "아이템 종류: "),
+    ("cmn-Hant", "物品種類: "),
+    ("cmn-Hans", "物品类别: "),
+];
+
+/// Detects the client language of a clipboard text, if it looks like a PoE item at all.
+pub fn detect_language(text: &str) -> Option<&'static str> {
+    LANGUAGE_DETECTOR
+        .iter()
+        .find(|(_, first_line)| text.starts_with(first_line))
+        .map(|(language, _)| *language)
+}
+
+/// Options of the clipboard round trip.
+#[derive(Debug, Clone)]
+pub struct CaptureOptions {
+    /// Put the previous clipboard content back once the item text is read.
+    pub restore_clipboard: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            restore_clipboard: true,
+        }
+    }
+}
+
+/// Connection to the game side: the X11 display the game lives on, its window, and the clipboard.
+pub struct Host {
+    conn: RustConnection,
+    root: Window,
+    /// X11 display the game was found on, e.g. `:0`.
+    display: String,
+    title: String,
+    game: Option<GameWindow>,
+    /// Input-only helper window used as the requestor of clipboard conversions.
+    clipboard_window: Window,
+    clipboard_owner: clipboard::Owner,
+}
+
+impl Host {
+    /// Finds the X display that hosts the window titled `title` and connects to it.
+    pub fn connect(title: &str) -> Result<Self> {
+        let mut tried = Vec::new();
+
+        for display_name in display::candidates() {
+            let Ok((conn, screen_num)) = RustConnection::connect(Some(&display_name)) else {
+                tried.push(format!("{display_name} (unreachable)"));
+                continue;
+            };
+            let screen = conn.setup().roots.get(screen_num).expect("X11 screen");
+            let root = screen.root;
+
+            match game::find(&conn, root, title)? {
+                Some(window) => {
+                    tracing::info!(
+                        x_display = %display_name,
+                        window = window.id,
+                        title = %window.title,
+                        class = ?window.class,
+                        "game window found"
+                    );
+                    let clipboard_window = clipboard::create_helper_window(&conn, root)?;
+                    let clipboard_owner = clipboard::Owner::start(&display_name)?;
+                    return Ok(Self {
+                        conn,
+                        root,
+                        display: display_name,
+                        title: title.to_owned(),
+                        game: Some(window),
+                        clipboard_window,
+                        clipboard_owner,
+                    });
+                }
+                None => tried.push(format!("{display_name} (no game window)")),
+            }
+        }
+
+        Err(Error::NoDisplay {
+            title: title.to_owned(),
+            displays: tried.join(", "),
+        })
+    }
+
+    pub fn display(&self) -> &str {
+        &self.display
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Re-reads the geometry of the game window and finds it again if it was recreated.
+    pub fn game(&mut self) -> Result<&GameWindow> {
+        let known_alive = match &self.game {
+            Some(game) => game::exists(&self.conn, game.id)?,
+            None => false,
+        };
+
+        if !known_alive {
+            self.game = game::find(&self.conn, self.root, &self.title)?;
+        } else if let Some(game) = &mut self.game {
+            game.refresh(&self.conn)?;
+        }
+
+        self.game.as_ref().ok_or(Error::GameWindowGone)
+    }
+
+    /// Whether the game window currently has the keyboard focus (in the X11 sense).
+    pub fn is_game_focused(&self) -> Result<bool> {
+        let Some(game) = &self.game else {
+            return Ok(false);
+        };
+        game::is_focused(&self.conn, self.root, game.id)
+    }
+
+    /// Reads the clipboard, leaving the selection untouched.
+    pub fn read_clipboard(&self) -> Result<Option<String>> {
+        clipboard::read(&self.conn, self.clipboard_window)
+    }
+
+    /// Replaces the clipboard content. The text is served by a background thread, so it stays
+    /// available for as long as this process lives.
+    pub fn write_clipboard(&self, text: impl Into<String>) {
+        self.clipboard_owner.set(text.into());
+    }
+
+    /// Sends Ctrl+C to the game and reads the item text it puts into the clipboard.
+    ///
+    /// Mirrors the Electron implementation: the clipboard is emptied first, because both Proton 10
+    /// and KDE's "prevent empty clipboard" feature can otherwise hand back the previous content
+    /// instead of the item text.
+    pub fn capture_item_text(&mut self, options: &CaptureOptions) -> Result<CapturedItem> {
+        let game_id = self.game()?.id;
+
+        if !game::is_focused(&self.conn, self.root, game_id)? {
+            return Err(Error::GameNotFocused);
+        }
+
+        let previous = self.read_clipboard().unwrap_or(None);
+        let placeholder = format!("__PT_FORCE_EMPTY_{}", now_millis());
+        self.write_clipboard(placeholder.clone());
+
+        input::send_ctrl_c(&self.conn, self.root)?;
+
+        let deadline = std::time::Instant::now() + POLL_TIMEOUT;
+        let captured = loop {
+            std::thread::sleep(POLL_DELAY);
+
+            let text = self.read_clipboard().unwrap_or(None).unwrap_or_default();
+            if let Some(language) = detect_language(&text) {
+                break Some(CapturedItem { text, language });
+            }
+
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+        };
+
+        if options.restore_clipboard {
+            match previous {
+                Some(text) => self.write_clipboard(text),
+                None => self.write_clipboard(String::new()),
+            }
+        }
+
+        captured.ok_or(Error::ClipboardTimeout(POLL_TIMEOUT))
+    }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or_default()
+}

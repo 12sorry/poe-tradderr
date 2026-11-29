@@ -1,0 +1,18 @@
+[package]
+name = "pt-host"
+description = "Linux host layer: the Path of Exile window under XWayland, clipboard and input injection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+x11rb.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
