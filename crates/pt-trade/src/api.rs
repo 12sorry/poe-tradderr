@@ -64,26 +64,7 @@ impl Client {
 
     /// Picks the league to search: the current challenge league, or Standard between leagues.
     pub fn default_league(&self) -> Result<String, Error> {
-        let leagues = self.leagues()?;
-        let candidates: Vec<&League> = leagues
-            .iter()
-            .filter(|league| {
-                // Hardcore, SSF and Ruthless are separate economies; the site's default pick is the
-                // softcore challenge league.
-                league.id != "Hardcore"
-                    && !league.id.contains("Ruthless")
-                    && !league.rules.iter().any(|rule| {
-                        rule.id == "NoParties" || (rule.id == "HardMode" && !league.event)
-                    })
-            })
-            .collect();
-
-        candidates
-            .iter()
-            .find(|league| league.id != "Standard")
-            .or_else(|| candidates.first())
-            .map(|league| league.id.clone())
-            .ok_or(Error::NoLeague)
+        pick_league(&self.leagues()?).ok_or(Error::NoLeague)
     }
 
     fn leagues(&self) -> Result<Vec<League>, Error> {
@@ -176,6 +157,37 @@ fn read_json<T: DeserializeOwned>(
         });
     }
     serde_json::from_str(&text).map_err(Error::Decode)
+}
+
+/// Picks the softcore challenge league out of the list `/api/leagues` returns.
+///
+/// Hardcore, SSF and Ruthless are separate economies with their own listings, and a private league
+/// has nobody to trade with, so they are dropped. What is left starts with `Standard`; any other
+/// league is the current challenge league. Upstream takes the second entry of that filtered list,
+/// which amounts to the same thing while the API keeps returning the challenge league second.
+fn pick_league(leagues: &[League]) -> Option<String> {
+    let searchable: Vec<&League> = leagues
+        .iter()
+        .filter(|league| is_searchable(league))
+        .collect();
+    searchable
+        .iter()
+        .find(|league| league.id != "Standard")
+        .or_else(|| searchable.first())
+        .map(|league| league.id.clone())
+}
+
+/// Whether a league is a softcore trade league that anyone can join.
+fn is_searchable(league: &League) -> bool {
+    let id = league.id.as_str();
+    !id.contains("Hardcore")
+        && !id.contains("SSF")
+        && !id.contains("Ruthless")
+        && !league.rules.iter().any(|rule| {
+            // `NoParties` is SSF; `HardMode` alone is a hard-mode realm, unless the whole league is
+            // an event, in which case hard mode is the point of it.
+            rule.id == "NoParties" || (rule.id == "HardMode" && !league.event)
+        })
 }
 
 /// Pulls `error.message` out of a trade site error body, falling back to the raw text.
@@ -382,6 +394,69 @@ struct ListedItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn league(id: &str) -> League {
+        League {
+            id: id.to_owned(),
+            event: false,
+            rules: Vec::new(),
+        }
+    }
+
+    fn with_rules(id: &str, rules: &[&str], event: bool) -> League {
+        League {
+            id: id.to_owned(),
+            event,
+            rules: rules
+                .iter()
+                .map(|id| LeagueRule {
+                    id: (*id).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_softcore_challenge_league_wins() {
+        let leagues = [
+            league("Standard"),
+            league("Hardcore"),
+            league("Covens"),
+            league("Hardcore Covens"),
+            league("Ruthless Covens"),
+            league("Hardcore Ruthless Covens"),
+        ];
+        assert_eq!(pick_league(&leagues).as_deref(), Some("Covens"));
+    }
+
+    #[test]
+    fn ssf_and_hard_mode_realms_are_skipped() {
+        let leagues = [
+            league("Standard"),
+            with_rules("SSF Covens", &["NoParties"], false),
+            with_rules("HardMode Covens", &["HardMode"], false),
+            league("Covens"),
+        ];
+        assert_eq!(pick_league(&leagues).as_deref(), Some("Covens"));
+    }
+
+    #[test]
+    fn a_hard_mode_event_is_still_searchable() {
+        // Hard mode is what an event realm is about, so it is not a reason to skip it.
+        let leagues = [
+            league("Standard"),
+            with_rules("HardMode Event", &["HardMode"], true),
+        ];
+        assert_eq!(pick_league(&leagues).as_deref(), Some("HardMode Event"));
+    }
+
+    #[test]
+    fn standard_is_the_fallback_between_leagues() {
+        let leagues = [league("Standard"), league("Hardcore")];
+        assert_eq!(pick_league(&leagues).as_deref(), Some("Standard"));
+        assert_eq!(pick_league(&[]), None);
+        assert_eq!(pick_league(&[league("Hardcore")]), None);
+    }
 
     #[test]
     fn league_names_are_path_encoded() {
