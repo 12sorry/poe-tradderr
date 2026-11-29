@@ -1917,10 +1917,6 @@ where
 mod tests {
     use super::*;
 
-    /// Regression: the debounce used to be `tokio::time::sleep`, which panics on the futures
-    /// thread pool iced uses ("there is no reactor running") — a bound edit then killed a worker
-    /// and never started the search. Running the real debounce on a runtime-less executor proves
-    /// the replacement timer resolves there.
     #[test]
     fn amounts_drop_the_decimal_noise() {
         assert_eq!(amount_text(204.0), "204");
@@ -1939,6 +1935,10 @@ mod tests {
         assert_eq!(loosened(0.0), 0.0);
     }
 
+    /// Regression: the debounce used to be `tokio::time::sleep`, which panics on the futures
+    /// thread pool iced uses ("there is no reactor running") — a bound edit then killed a worker
+    /// and never started the search. Running the real debounce on a runtime-less executor proves
+    /// the replacement timer resolves there.
     #[test]
     fn the_debounce_timer_runs_without_a_runtime() {
         let started = std::time::Instant::now();
