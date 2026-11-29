@@ -113,13 +113,14 @@ Known gaps, in the order they matter:
 | The implicit marker `(implicit)` is hardcoded in English, exactly like upstream. Whether the `ru` client writes it in English is unverified. | A localized marker would leave implicit mods as unknown lines. |
 | Crafted and fractured mods carry no marker in plain copied text (upstream gets them from advanced mod descriptions). | Those mods are searched as explicit ones. |
 | Advanced mod descriptions (`{ ... }` blocks with tier and tags) are not parsed yet. | No tier/tag data, and veiled mods are only recognised by their `Veiled Prefix`/`Veiled Suffix` lines. |
-| Pseudo stats (total resistance, total life, …) are not computed. | The trade query will not include them until M3. |
+| Pseudo stats are limited to the resistance and maximum-life totals. | Attribute, mana, energy-shield and speed totals are not computed, so those queries are broader than upstream's. |
 
 ## Trade search
 
-`pt-trade` has two modules and no async runtime:
+`pt-trade` has three modules and no async runtime:
 
 - `query` builds the JSON body of `POST /api/trade/search/<league>` from an [`Item`].
+- `pseudo` derives the totals the site computes from several printed lines, like the elemental resistance of a rare.
 - `api` is the client: `default_league`, `search`, `fetch` (ten ids at a time) and `price_check`, which does all three
   and returns the first page of listings plus the URL a browser should open.
 
@@ -139,6 +140,7 @@ What the query contains, ported from `pathofexile-trade.ts` and `create-stat-fil
 | item level / quality | `misc_filters.ilvl` and `misc_filters.quality`, switched off by default and searched exactly when a player ticks them |
 | currency of price | `chaos_divine` only for non-craftable items — a rare is regularly the cheapest in alchemy orbs |
 | stats | one `and` group; a printed line that resolves to several trade ids becomes a `count(min 1)` group |
+| pseudo totals | resistances and maximum life are summed from the lines that feed them; a switched-on total replaces those lines, so the query asks for the sum instead of repeating the roll |
 
 Rolls are relaxed the way the site's default preset does it: ±10 % around the printed value, clamped to the roll's
 range. A plain `+72 to maximum Life` has no printed range, so `min == max == 72` and it is searched exactly; a
@@ -154,12 +156,12 @@ path serves `en`, `ru`, `cmn-Hant` and `ko`; only the item names on the site dif
 The overlay never embeds the trade site. It shows the five cheapest listings (price and how long ago the listing went
 up) and a button that hands the search URL to `xdg-open`.
 
-The panel does not send the item as captured. `pt_trade::stat_choices` turns every printed modifier line into a
-`StatChoice` (which modifier, which stat, the relaxed bounds) and `pt_trade::property_choices` does the same for the
-item's own numbers (`PropertyChoice`), the panel edits both lists, and `build_query_full` builds the body from the
-edited choices: a switched-off line is dropped, a typed bound replaces the relaxed one, and two empty bounds ask only
-that the stat exists. `build_query_with` is `build_query_full` over the default properties, and `build_query` is
-`build_query_with` over the unturned defaults. Bounds are written as integers when they are whole numbers, because
+The panel does not send the item as captured. `pt_trade::default_choices` turns every printed modifier line into a
+`StatChoice` (which modifier, which stat, the relaxed bounds), the item's own numbers into `PropertyChoice`, and the
+lines that add up into a `PseudoChoice` (trade id, printed label, bounds, the lines it sums); the panel edits the three
+lists, and `build_query_full` builds the body from them: a switched-off line is dropped, a typed bound replaces the
+relaxed one, and two empty bounds ask only that the stat exists. `build_query_with` is `build_query_full` over the
+default properties and no totals, and `build_query` is the query a fresh capture sends, totals included. Bounds are written as integers when they are whole numbers, because
 the site rejects `6.0` as a link count or gem level.
 
 Searches are paced, because a price check is one keypress away and the site answers bursts with a `429`. The client
@@ -178,7 +180,7 @@ Known gaps:
 | Gap | Effect |
 |---|---|
 | Currency, divination cards and other bulk items are rejected with a message. | The currency exchange is a different API and is not implemented. |
-| Pseudo stats (total resistance, total life), influences and anointments/oils are not searched. | The query uses fewer filters than upstream's, so results are broader. |
+| Influences, anointments/oils and the attribute/mana/energy-shield totals are not searched. | The query uses fewer filters than upstream's, so results are broader. |
 | A unique stat without a printed range is sent as an exact filter, where upstream hides it. | Harmless for fixed stats; could narrow a variable one. |
 | No currency conversion (divine ↔ chaos). | The panel shows the price in the listed currency. |
 
@@ -191,12 +193,13 @@ Known gaps:
   `hotkey_probe`).
 - **M1 — data and parser (done)**: `cargo data-sync`, `pt-data` (items, stats, client strings), `pt-item` (sections,
   name plate, base type, properties, flags, modifier/stat matching), fixture corpus in `en` and `ru`,
-  `--parse <file> [lang]` entry point. Still missing: advanced mod descriptions, pseudo stats, the remaining
-  item-specific section parsers, and the oracle diff against the TypeScript parser.
+  `--parse <file> [lang]` entry point. Still missing: advanced mod descriptions, the remaining item-specific section
+  parsers, and the oracle diff against the TypeScript parser.
 - **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel shows the price,
   the five cheapest listings and the editable filter list, `--price <file> [lang]` runs the same path headless, `Open
   in browser` hands the search URL to `xdg-open`.
-- **M3 — price-check parity**: filters (3274 lines), advanced mod descriptions, pseudo stats, bulk exchange.
+- **M3 — price-check parity**: filters (3274 lines), advanced mod descriptions, the remaining pseudo totals, bulk
+  exchange. The resistance and maximum-life totals are already in.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.
