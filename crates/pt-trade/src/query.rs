@@ -2,14 +2,17 @@
 //!
 //! This is a reduced port of the upstream `pathofexile-trade.ts`: the same field names, the same
 //! "10 % around the roll" relaxation the site's default preset uses, and the same way stat ids are
-//! grouped. What is left out is everything that needs more than one item: pseudo stats (total
-//! resistance, total life), influenced-item pseudo stats, bulk exchange and the UI filter toggles.
+//! grouped. The pseudo totals built from several lines live in [`crate::pseudo`]; what is left out
+//! here is bulk exchange and the influenced-item pseudo stats.
 //!
 //! The query is deliberately a plain data structure so it can be printed, diffed in tests and sent
 //! to `xdg-open` as a trade site URL.
 
+use pt_data::Data;
 use pt_item::{Item, MatchedStat, ModifierType, Rarity, Roll};
 use serde::Serialize;
+
+use crate::pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 
 /// How far around the printed roll the default search relaxes, in percent.
 ///
@@ -232,7 +235,29 @@ pub struct StatChoice {
 }
 
 /// The filters a fresh capture starts with: every line that can be searched, relaxed the way the
-/// site's default preset relaxes it.
+/// site's default preset relaxes it, plus the pseudo totals.
+pub fn default_choices(item: &Item, data: &Data) -> (Vec<StatChoice>, Vec<PseudoChoice>) {
+    let pseudo = pseudo_choices(item, data);
+    let mut stats = stat_choices(item);
+    // A line that feeds a switched-on total is switched off, because the total asks for the sum
+    // across every line: the search would otherwise demand that this exact rare sold again. A
+    // total that is off by default (the single-element totals) leaves its lines alone.
+    for choice in &mut stats {
+        let source = PseudoSource {
+            modifier: choice.modifier,
+            stat: choice.stat,
+        };
+        if pseudo
+            .iter()
+            .any(|total| total.include && total.sources.contains(&source))
+        {
+            choice.include = false;
+        }
+    }
+    (stats, pseudo)
+}
+
+/// The stat filters for every line that can be searched, all switched on.
 pub fn stat_choices(item: &Item) -> Vec<StatChoice> {
     let mut choices = Vec::new();
     for (modifier_index, modifier) in item.mods.iter().enumerate() {
@@ -444,11 +469,13 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
 ///
 /// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
 /// permanent leagues, because split items do not exist there.
-pub fn build_query(item: &Item, league: &str) -> Result<SearchRequest, BuildError> {
-    build_query_with(item, league, &stat_choices(item))
+pub fn build_query(item: &Item, league: &str, data: &Data) -> Result<SearchRequest, BuildError> {
+    let (stats, pseudo) = default_choices(item, data);
+    build_query_full(item, league, &stats, &property_choices(item), &pseudo)
 }
 
-/// Builds the search request for an item from the filters the player chose.
+/// Builds the search request for an item from the stat filters the player chose, with the pseudo
+/// totals a fresh capture would use.
 ///
 /// `league` matters for one thing only: the upstream default keeps a `Split = No` filter out of
 /// permanent leagues, because split items do not exist there.
@@ -457,15 +484,16 @@ pub fn build_query_with(
     league: &str,
     choices: &[StatChoice],
 ) -> Result<SearchRequest, BuildError> {
-    build_query_full(item, league, choices, &property_choices(item))
+    build_query_full(item, league, choices, &property_choices(item), &[])
 }
 
-/// Builds the search request from the stat choices and the property choices the panel holds.
+/// Builds the search request from the choices the panel holds.
 pub fn build_query_full(
     item: &Item,
     league: &str,
     choices: &[StatChoice],
     properties: &[PropertyChoice],
+    pseudo: &[PseudoChoice],
 ) -> Result<SearchRequest, BuildError> {
     if let Some(category) = item.category.as_deref()
         && matches!(category, "Currency" | "Divination Card")
@@ -591,6 +619,22 @@ pub fn build_query_full(
             }
         } else {
             groups.push(group);
+        }
+    }
+
+    for choice in pseudo {
+        if !choice.include {
+            continue;
+        }
+        let filter = StatFilter {
+            id: choice.id.clone(),
+            // Both bounds empty asks only that the total exists, like any other stat filter.
+            value: (choice.min.is_some() || choice.max.is_some())
+                .then(|| value_of(choice.min, choice.max, false, 1.0)),
+        };
+        let and = &mut groups[0];
+        if !and.filters.contains(&filter) {
+            and.filters.push(filter);
         }
     }
 

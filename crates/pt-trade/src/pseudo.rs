@@ -1,0 +1,286 @@
+//! Pseudo stats: one filter the trade site computes from several printed lines.
+//!
+//! A rare with `+45% to Fire Resistance` and `+38% to Cold Resistance` is priced by what it adds up
+//! to, not by the pair of lines: the site can search `+#% total Elemental Resistance`, and that is
+//! the question a buyer asks. This is a reduced port of the `pseudo` half of upstream's
+//! `create-stat-filters.ts`, limited to the totals that decide a price: the resistances and maximum
+//! life.
+//!
+//! A switched-on total replaces the lines it was built from, the way upstream does it. Asking for
+//! the total and every line at once would only find the rare that rolled all of them, and no two
+//! rares roll alike. The lines stay in the panel, switched off, so they can be turned back on.
+
+use pt_data::Data;
+use pt_item::{Item, Rarity, Roll};
+
+use crate::query::default_range;
+
+/// One printed line that feeds a pseudo total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PseudoSource {
+    /// Index into [`Item::mods`].
+    pub modifier: usize,
+    /// Index into that modifier's `stats`.
+    pub stat: usize,
+}
+
+/// A filter the trade site derives from several printed lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PseudoChoice {
+    /// The trade id, taken from the game data so a renamed stat cannot silently break a query.
+    pub id: String,
+    /// The line the panel shows, with the sum in it: `+137% total Elemental Resistance`.
+    pub label: String,
+    /// The lines the sum was built from.
+    pub sources: Vec<PseudoSource>,
+    /// Whether the filter goes into the query.
+    pub include: bool,
+    /// The lower bound in the units the game prints, or `None` for "no lower bound".
+    pub min: Option<f64>,
+    /// The upper bound in the units the game prints, or `None` for "no upper bound".
+    pub max: Option<f64>,
+}
+
+/// A resistance printed as a line, and the elements it adds.
+///
+/// The count matters: `+#% to All Resistances` adds three times its value to the elemental total,
+/// a single-element line once. That is what makes the total worth searching instead of the lines.
+const RESISTANCES: [(&str, &[Element]); 12] = [
+    (
+        "+#% to All Resistances",
+        &[Element::Fire, Element::Cold, Element::Lightning],
+    ),
+    (
+        "+#% to all Elemental Resistances",
+        &[Element::Fire, Element::Cold, Element::Lightning],
+    ),
+    ("+#% to Fire Resistance", &[Element::Fire]),
+    ("+#% to Cold Resistance", &[Element::Cold]),
+    ("+#% to Lightning Resistance", &[Element::Lightning]),
+    (
+        "+#% to Fire and Lightning Resistances",
+        &[Element::Fire, Element::Lightning],
+    ),
+    (
+        "+#% to Fire and Cold Resistances",
+        &[Element::Fire, Element::Cold],
+    ),
+    (
+        "+#% to Cold and Lightning Resistances",
+        &[Element::Cold, Element::Lightning],
+    ),
+    ("+#% to Chaos Resistance", &[Element::Chaos]),
+    (
+        "+#% to Fire and Chaos Resistances",
+        &[Element::Fire, Element::Chaos],
+    ),
+    (
+        "+#% to Cold and Chaos Resistances",
+        &[Element::Cold, Element::Chaos],
+    ),
+    (
+        "+#% to Lightning and Chaos Resistances",
+        &[Element::Lightning, Element::Chaos],
+    ),
+];
+
+/// Ten strength is five life, so a strength line adds half its value to the life total.
+const LIFE_ATTRIBUTES: [&str; 4] = [
+    "+# to Strength",
+    "+# to all Attributes",
+    "+# to Strength and Intelligence",
+    "+# to Strength and Dexterity",
+];
+
+/// The largest total of each kind: the elemental sum, the five individual ones, and life.
+///
+/// Upstream keeps the elemental total and the life total switched on (`disabled: false`) and the
+/// individual elemental totals off: the elemental total already covers them, and one filter is
+/// worth more than four. Chaos is the exception on the panel — it is not part of the elemental
+/// total — but it is off by default there too.
+pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
+    let mut choices = Vec::new();
+
+    total(
+        &mut choices,
+        item,
+        data,
+        "+#% total Elemental Resistance",
+        None,
+        |reference| {
+            let count = elements_of(reference)?
+                .iter()
+                .filter(|element| **element != Element::Chaos)
+                .count();
+            (count > 0).then_some(count as f64)
+        },
+        true,
+    );
+
+    for (element, pseudo) in [
+        (Element::Fire, "+#% total to Fire Resistance"),
+        (Element::Cold, "+#% total to Cold Resistance"),
+        (Element::Lightning, "+#% total to Lightning Resistance"),
+        (Element::Chaos, "+#% total to Chaos Resistance"),
+    ] {
+        total(
+            &mut choices,
+            item,
+            data,
+            pseudo,
+            None,
+            |reference| elements_of(reference)?.contains(&element).then_some(1.0),
+            false,
+        );
+    }
+
+    // The life rule needs a life line to exist at all: strength alone is not "maximum life".
+    total(
+        &mut choices,
+        item,
+        data,
+        "+# total maximum Life",
+        Some("+# to maximum Life"),
+        |reference| match reference {
+            "+# to maximum Life" => Some(1.0),
+            reference if LIFE_ATTRIBUTES.contains(&reference) => Some(0.5),
+            _ => None,
+        },
+        true,
+    );
+
+    choices
+}
+
+/// Sums the lines `weight` accepts into the pseudo stat `pseudo_ref` names, and pushes the result.
+fn total(
+    choices: &mut Vec<PseudoChoice>,
+    item: &Item,
+    data: &Data,
+    pseudo_ref: &str,
+    required: Option<&str>,
+    weight: impl Fn(&str) -> Option<f64>,
+    include: bool,
+) {
+    let Some(pseudo) = data.stat_by_ref(pseudo_ref) else {
+        return;
+    };
+    let Some(id) = pseudo.filter_ids("pseudo").first() else {
+        return;
+    };
+
+    if let Some(required) = required
+        && !item
+            .mods
+            .iter()
+            .flat_map(|modifier| &modifier.stats)
+            .any(|stat| stat.stat == required && stat.roll.is_some())
+    {
+        return;
+    }
+
+    let (mut value, mut min, mut max) = (0.0, 0.0, 0.0);
+    let mut sources = Vec::new();
+    for (modifier_index, modifier) in item.mods.iter().enumerate() {
+        for (stat_index, stat) in modifier.stats.iter().enumerate() {
+            let Some(multiplier) = weight(&stat.stat) else {
+                continue;
+            };
+            let Some(roll) = stat.roll else {
+                continue;
+            };
+            value += roll.value * multiplier;
+            min += roll.min * multiplier;
+            max += roll.max * multiplier;
+            sources.push(PseudoSource {
+                modifier: modifier_index,
+                stat: stat_index,
+            });
+        }
+    }
+
+    // One line is a stat, not a total: upstream asks for at least two before calling a unique's
+    // roll a total, and a single line is searched better by its own id.
+    let least = if item.rarity == Some(Rarity::Unique) {
+        2
+    } else {
+        1
+    };
+    if sources.len() < least {
+        return;
+    }
+
+    let roll = Roll {
+        unscalable: false,
+        dp: pseudo.dp,
+        value,
+        min,
+        max,
+        legacy: false,
+    };
+    let (min, max) = default_range(roll, pseudo.better, item.rarity);
+    choices.push(PseudoChoice {
+        id: id.clone(),
+        label: print(&pseudo.ref_name, value, pseudo.dp),
+        sources,
+        include,
+        min,
+        max,
+    });
+}
+
+/// The elements a resistance line adds, or `None` when the line is not a resistance.
+fn elements_of(reference: &str) -> Option<&'static [Element]> {
+    RESISTANCES
+        .iter()
+        .find_map(|(printed, elements)| (*printed == reference).then_some(*elements))
+}
+
+/// Puts the sum into the stat's printed shape: `+#% total Elemental Resistance` becomes
+/// `+137% total Elemental Resistance`.
+fn print(reference: &str, value: f64, dp: bool) -> String {
+    let number = if dp {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    };
+    reference.replacen('#', &number, 1)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Element {
+    Fire,
+    Cold,
+    Lightning,
+    Chaos,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resistance_line_lists_the_elements_it_adds() {
+        assert_eq!(
+            elements_of("+#% to All Resistances"),
+            Some(&[Element::Fire, Element::Cold, Element::Lightning][..])
+        );
+        assert_eq!(
+            elements_of("+#% to Lightning and Chaos Resistances"),
+            Some(&[Element::Lightning, Element::Chaos][..])
+        );
+        assert_eq!(elements_of("+# to maximum Life"), None);
+    }
+
+    #[test]
+    fn the_sum_takes_the_place_of_the_hash() {
+        assert_eq!(
+            print("+#% total Elemental Resistance", 137.0, false),
+            "+137% total Elemental Resistance"
+        );
+        assert_eq!(
+            print("+# total maximum Life", 72.0, false),
+            "+72 total maximum Life"
+        );
+    }
+}

@@ -22,7 +22,8 @@ fn data(lang: &str) -> Option<Data> {
     Some(Data::load(root, lang).expect("the snapshot loads"))
 }
 
-fn item(lang: &str, name: &str) -> Option<Item> {
+/// The parsed fixture and the game data it was parsed with, which the query builder needs too.
+fn item(lang: &str, name: &str) -> Option<(Data, Item)> {
     let data = data(lang)?;
     let path = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -31,7 +32,8 @@ fn item(lang: &str, name: &str) -> Option<Item> {
     .join(lang)
     .join(name);
     let text = std::fs::read_to_string(path).expect("the fixture is committed");
-    Some(pt_item::parse(&text, &data).expect("the fixture parses"))
+    let item = pt_item::parse(&text, &data).expect("the fixture parses");
+    Some((data, item))
 }
 
 /// Every stat filter of the request, in group order.
@@ -53,10 +55,10 @@ fn stat_filters(request: &SearchRequest) -> Vec<(&str, Option<f64>, Option<f64>)
 
 #[test]
 fn a_rare_ring_searches_its_base_and_its_mods() {
-    let Some(item) = item("en", "rare_ring.txt") else {
+    let Some((data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the ring can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the ring can be searched");
     let query = &request.query;
 
     assert_eq!(query.base_type.as_deref(), Some("Gold Ring"));
@@ -80,19 +82,19 @@ fn a_rare_ring_searches_its_base_and_its_mods() {
     assert!(!query.filters.groups.contains_key("trade_filters"));
 
     let stats = stat_filters(&request);
-    // The fixture prints no roll ranges, so `min` and `max` of the roll are the roll itself and the
-    // 10% relaxation is clamped away: each stat is searched at its printed value.
-    assert!(
-        stats.contains(&("explicit.stat_3299347043", Some(72.0), None)),
-        "{stats:?}"
-    );
-    // Implicits are searched like any other modifier.
-    assert!(
-        stats.contains(&("implicit.stat_2901986750", Some(18.0), None)),
-        "{stats:?}"
-    );
-    assert!(
-        stats.contains(&("explicit.stat_4220027924", Some(38.0), None)),
+    // The resistance and life lines are summed into the two totals the site searches, so the query
+    // asks for those instead of the individual rolls. The fixture prints no roll ranges, so `min`
+    // and `max` of each roll are the roll itself and the 10% relaxation is clamped away.
+    assert_eq!(
+        stats,
+        vec![
+            (
+                "pseudo.pseudo_total_elemental_resistance",
+                Some(137.0),
+                None
+            ),
+            ("pseudo.pseudo_total_life", Some(72.0), None),
+        ],
         "{stats:?}"
     );
     // `#% increased Rarity of Items found` only exists as a pseudo stat, so it is not searched:
@@ -112,10 +114,10 @@ fn a_rare_ring_searches_its_base_and_its_mods() {
 
 #[test]
 fn a_unique_searches_by_name_and_base() {
-    let Some(item) = item("en", "unique_belt.txt") else {
+    let Some((data, item)) = item("en", "unique_belt.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the belt can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the belt can be searched");
     let query = &request.query;
 
     assert_eq!(query.name.as_deref(), Some("Headhunter"));
@@ -133,10 +135,10 @@ fn a_unique_searches_by_name_and_base() {
 
 #[test]
 fn a_gem_searches_its_level_and_quality() {
-    let Some(item) = item("en", "gem.txt") else {
+    let Some((data, item)) = item("en", "gem.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the gem can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the gem can be searched");
     let query = &request.query;
 
     assert_eq!(query.base_type.as_deref(), Some("Fireball"));
@@ -148,40 +150,41 @@ fn a_gem_searches_its_level_and_quality() {
 
 #[test]
 fn currency_is_reported_as_unsupported() {
-    let Some(item) = item("en", "currency.txt") else {
+    let Some((data, item)) = item("en", "currency.txt") else {
         return;
     };
-    let error = build_query(&item, "Covens").expect_err("currency is not searched as an item");
+    let error =
+        build_query(&item, "Covens", &data).expect_err("currency is not searched as an item");
     assert!(matches!(error, BuildError::Unsupported(_)));
     assert!(error.to_string().contains("bulk exchange"));
 }
 
 #[test]
 fn a_short_link_group_is_not_filtered() {
-    let Some(item) = item("en", "six_link.txt") else {
+    let Some((data, item)) = item("en", "six_link.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
     // "B-B-W-W G" is a four-link, and white sockets are only filtered on request.
     assert!(!request.query.filters.groups.contains_key("socket_filters"));
 }
 
 #[test]
 fn a_six_link_becomes_a_link_filter() {
-    let Some(item) = item("en", "linked_armour.txt") else {
+    let Some((data, item)) = item("en", "linked_armour.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
     let sockets = &request.query.filters.groups["socket_filters"].filters;
     assert_eq!(sockets["links"].min, Some(6.0));
 }
 
 #[test]
 fn the_body_serialises_the_way_the_trade_site_expects() {
-    let Some(item) = item("en", "rare_ring.txt") else {
+    let Some((data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the ring can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the ring can be searched");
     let json = serde_json::to_value(&request).expect("serialises");
 
     assert_eq!(json["sort"]["price"], "asc");
@@ -209,7 +212,7 @@ fn categories_outside_the_map_are_not_sent() {
 /// the query has to follow both.
 #[test]
 fn the_panel_edits_become_filters() {
-    let Some(item) = item("en", "rare_ring.txt") else {
+    let Some((data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
 
@@ -251,16 +254,77 @@ fn the_panel_edits_become_filters() {
         "{stats:?}"
     );
 
-    // The choices are the source of truth, so the same item searched with the defaults of a fresh
-    // capture still has all four lines.
-    let request = build_query(&item, "Covens").expect("the ring can be searched");
-    assert_eq!(stat_filters(&request).len(), 4);
+    // A fresh capture asks for the totals instead of the lines they sum, so the same item searched
+    // with the defaults carries the two pseudo filters and none of the four printed lines.
+    let request = build_query(&item, "Covens", &data).expect("the ring can be searched");
+    assert_eq!(
+        stat_filters(&request),
+        vec![
+            (
+                "pseudo.pseudo_total_elemental_resistance",
+                Some(137.0),
+                None
+            ),
+            ("pseudo.pseudo_total_life", Some(72.0), None),
+        ]
+    );
+}
+
+/// A total is built from the lines it sums, and those lines are switched off: asking for both would
+/// only find an item that rolled all of them again.
+#[test]
+fn a_total_takes_the_place_of_the_lines_it_sums() {
+    let Some((data, ring)) = item("en", "rare_ring.txt") else {
+        return;
+    };
+
+    let (stats, pseudo) = pt_trade::default_choices(&ring, &data);
+
+    assert!(
+        stats.iter().all(|choice| !choice.include),
+        "a summed line is still searched on its own: {stats:#?}"
+    );
+    let included: Vec<&str> = pseudo
+        .iter()
+        .filter(|choice| choice.include)
+        .map(|choice| choice.id.as_str())
+        .collect();
+    assert_eq!(
+        included,
+        [
+            "pseudo.pseudo_total_elemental_resistance",
+            "pseudo.pseudo_total_life"
+        ]
+    );
+    // `+18% to all Elemental Resistances` is a resistance line like any other: the implicit adds
+    // three times its roll to the elemental total.
+    let label = |id: &str| {
+        pseudo
+            .iter()
+            .find(|choice| choice.id == id)
+            .map(|choice| choice.label.as_str())
+    };
+    assert_eq!(
+        label("pseudo.pseudo_total_elemental_resistance"),
+        Some("+137% total Elemental Resistance")
+    );
+    assert_eq!(
+        label("pseudo.pseudo_total_life"),
+        Some("+72 total maximum Life")
+    );
+
+    // An item with neither resistances nor life gets no totals at all.
+    let Some((_, gem)) = item("en", "gem.txt") else {
+        return;
+    };
+    let (_, pseudo) = pt_trade::default_choices(&gem, &data);
+    assert!(pseudo.is_empty(), "{pseudo:#?}");
 }
 
 /// A bound of `None` means "do not filter on this end", not "the printed value".
 #[test]
 fn a_cleared_range_searches_the_stat_alone() {
-    let Some(item) = item("en", "rare_ring.txt") else {
+    let Some((_data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
 
@@ -280,10 +344,10 @@ fn a_cleared_range_searches_the_stat_alone() {
 /// not left to the stat filters: a body armour is compared by its armour, not only by its mods.
 #[test]
 fn the_property_block_becomes_defence_filters() {
-    let Some(item) = item("ru", "magic_body_armour.txt") else {
+    let Some((data, item)) = item("ru", "magic_body_armour.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
     let armour = &request.query.filters.groups["armour_filters"].filters;
 
     assert_eq!(armour["ar"].min, Some(378.0));
@@ -296,10 +360,10 @@ fn the_property_block_becomes_defence_filters() {
 /// what the weapon is for.
 #[test]
 fn a_weapon_searches_its_dps() {
-    let Some(item) = item("en", "rare_axe.txt") else {
+    let Some((data, item)) = item("en", "rare_axe.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the axe can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the axe can be searched");
     let weapon = &request.query.filters.groups["weapon_filters"].filters;
 
     // (250 + 50) * 1.5 = 450, and 250 * 1.5 = 375, both relaxed by 10%.
@@ -313,10 +377,10 @@ fn a_weapon_searches_its_dps() {
 /// The site rejects `6.0` as a link count, so whole numbers are written without a fraction.
 #[test]
 fn whole_numbers_are_written_as_integers() {
-    let Some(item) = item("en", "linked_armour.txt") else {
+    let Some((data, item)) = item("en", "linked_armour.txt") else {
         return;
     };
-    let request = build_query(&item, "Covens").expect("the body armour can be searched");
+    let request = build_query(&item, "Covens", &data).expect("the body armour can be searched");
     let json = serde_json::to_value(&request).expect("serialises");
 
     assert_eq!(
@@ -333,7 +397,7 @@ fn whole_numbers_are_written_as_integers() {
 /// same ring at item level 80 is not the same market as at 82.
 #[test]
 fn item_level_is_an_optional_property_filter() {
-    let Some(item) = item("en", "rare_ring.txt") else {
+    let Some((_data, item)) = item("en", "rare_ring.txt") else {
         return;
     };
 
@@ -345,8 +409,14 @@ fn item_level_is_an_optional_property_filter() {
     assert!(!properties[level].include);
     assert_eq!(properties[level].min, Some(82.0));
 
-    let request = build_query_full(&item, "Covens", &pt_trade::stat_choices(&item), &properties)
-        .expect("the ring can be searched");
+    let request = build_query_full(
+        &item,
+        "Covens",
+        &pt_trade::stat_choices(&item),
+        &properties,
+        &[],
+    )
+    .expect("the ring can be searched");
     assert!(
         !request.query.filters.groups.contains_key("misc_filters") || {
             let misc = &request.query.filters.groups["misc_filters"].filters;
@@ -355,8 +425,14 @@ fn item_level_is_an_optional_property_filter() {
     );
 
     properties[level].include = true;
-    let request = build_query_full(&item, "Covens", &pt_trade::stat_choices(&item), &properties)
-        .expect("the ring can be searched");
+    let request = build_query_full(
+        &item,
+        "Covens",
+        &pt_trade::stat_choices(&item),
+        &properties,
+        &[],
+    )
+    .expect("the ring can be searched");
     let misc = &request.query.filters.groups["misc_filters"].filters;
     assert_eq!(misc["ilvl"].min, Some(82.0));
 }

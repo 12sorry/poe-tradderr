@@ -29,7 +29,7 @@ use pt_data::Data;
 use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
 use pt_item::Item;
-use pt_trade::{PropertyChoice, PropertyKind, SearchOutcome, StatChoice};
+use pt_trade::{PropertyChoice, PropertyKind, PseudoChoice, SearchOutcome, StatChoice};
 
 const GAME_TITLE: &str = "Path of Exile";
 /// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
@@ -108,13 +108,15 @@ fn main() -> anyhow::Result<()> {
 ///
 /// This is the layout workbench: it shows the filters, the wrapping and the trade listings for a
 /// real capture without needing the game focused, and it runs next to a normal copy.
-fn preview_item(args: &[String]) -> anyhow::Result<Item> {
+fn preview_item(args: &[String]) -> anyhow::Result<(Arc<Data>, Item)> {
     let Some(path) = args.get(1) else {
         anyhow::bail!("usage: poetradderr --preview <item.txt> [lang]");
     };
     let lang = args.get(2).map(String::as_str).unwrap_or("en");
     let text = std::fs::read_to_string(path)?;
-    parse_item(&text, lang).map_err(anyhow::Error::msg)
+    let data = game_data(lang).map_err(anyhow::Error::msg)?;
+    let item = pt_item::parse(&text, &data).map_err(anyhow::Error::msg)?;
+    Ok((data, item))
 }
 
 /// Command line entry points that exercise the host without starting the overlay.
@@ -180,9 +182,10 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
     let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
     print_item(&item);
 
+    let data = game_data(lang).map_err(anyhow::Error::msg)?;
     let client = pt_trade::Client::new();
     let league = search_league(&client).map_err(anyhow::Error::msg)?;
-    let request = pt_trade::build_query(&item, &league).map_err(anyhow::Error::msg)?;
+    let request = pt_trade::build_query(&item, &league, &data).map_err(anyhow::Error::msg)?;
     println!("--- query ---");
     println!("{}", request.to_pretty_json()?);
 
@@ -388,8 +391,10 @@ struct App {
     parsed: Option<Result<Item, String>>,
     /// The trade site client. Cloning it shares the connection pool with the worker threads.
     client: pt_trade::Client,
-    /// The search filters: the item's numbers and every printed modifier line.
+    /// The search filters: the item's numbers, its printed modifier lines and the pseudo totals.
     filters: Vec<FilterRow>,
+    /// The pseudo totals the rows were built from: their ids and the lines each one sums.
+    pseudo: Vec<PseudoChoice>,
     /// Whether the filter editor is expanded. It starts collapsed, showing only active chips.
     filters_open: bool,
     /// Counts bound edits so a debounce timer for an older edit cannot start a search.
@@ -419,10 +424,18 @@ struct App {
     panel_height: i32,
 }
 
-/// What a filter row edits: a printed modifier line, or one of the item's own numbers.
+/// What a filter row edits: a printed modifier line, a total the site computes from several lines,
+/// or one of the item's own numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKind {
-    Stat { modifier: usize, stat: usize },
+    Stat {
+        modifier: usize,
+        stat: usize,
+    },
+    /// Index into the app's pseudo choices, which hold the id and the lines the total sums.
+    Pseudo {
+        index: usize,
+    },
     Property(PropertyKind),
 }
 
@@ -501,7 +514,7 @@ enum Message {
 }
 
 impl App {
-    fn boot(preview: Option<Item>) -> (Self, Task<Message>) {
+    fn boot(preview: Option<(Arc<Data>, Item)>) -> (Self, Task<Message>) {
         let mut app = Self {
             host: None,
             display: None,
@@ -510,6 +523,7 @@ impl App {
             parsed: None,
             client: pt_trade::Client::new(),
             filters: Vec::new(),
+            pseudo: Vec::new(),
             filters_open: false,
             filter_revision: 0,
             trade: TradeState::Idle,
@@ -526,12 +540,14 @@ impl App {
             panel_height: PANEL_HEIGHT,
         };
         let mut tasks = Vec::new();
-        if let Some(item) = preview {
+        if let Some((data, item)) = preview {
             // A preview is a layout workbench for a file: it deliberately does not connect to
             // the game, so it neither listens for the global hotkey nor replaces the item with
             // whatever the player has under the cursor.
-            app.parsed = Some(Ok(item.clone()));
-            app.filters = filter_rows(&item);
+            let (stats, pseudo) = pt_trade::default_choices(&item, &data);
+            app.filters = filter_rows(&item, stats, &pseudo);
+            app.pseudo = pseudo;
+            app.parsed = Some(Ok(item));
             // The layout workbench: `--preview` with this set opens the editor without a click, so
             // the expanded panel can be screenshotted.
             app.filters_open = std::env::var_os("PT_FILTERS_OPEN").is_some();
@@ -599,7 +615,7 @@ impl App {
             self.searching = false;
             return Task::none();
         };
-        let (choices, properties) = match choices_of(&self.filters) {
+        let (choices, properties, pseudo) = match choices_of(&self.filters, &self.pseudo) {
             Ok(choices) => choices,
             Err(error) => {
                 // A typo in a bound is not a search; the field is marked and the footer says why.
@@ -614,6 +630,7 @@ impl App {
         let search = self.search;
         let item = item.clone();
         let client = self.client.clone();
+        let pseudo = pseudo.clone();
         // A stream rather than a `Task::perform`, because a rate-limited search has something to
         // say before it finishes: the panel shows the wait while the worker sits it out.
         Task::stream(iced::stream::channel(4, async move |mut output| {
@@ -621,7 +638,7 @@ impl App {
             let notice = move |notice: pt_trade::Notice| {
                 let _ = reports.try_send(Message::TradeNotice(search, notice));
             };
-            let result = price_check(client, item, choices, properties, notice).await;
+            let result = price_check(client, item, choices, properties, pseudo, notice).await;
             let _ = output.send(Message::Searched(search, result)).await;
         }))
     }
@@ -660,8 +677,31 @@ impl App {
             Message::Refresh => self.start_search(),
             Message::Capture => self.start_capture(),
             Message::FilterToggled(index, include) => {
-                if let Some(row) = self.filters.get_mut(index) {
+                let sources = if let Some(row) = self.filters.get_mut(index) {
                     row.include = include;
+                    match row.kind {
+                        RowKind::Pseudo { index } => {
+                            self.pseudo.get(index).map(|choice| choice.sources.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                // A total and the lines it sums are one question: switching the total on switches
+                // the individual lines off, because asking for both would only find an item that
+                // rolled every line at once. Switching the total off leaves them as they are, so
+                // the total can be swapped back for a line without a second click.
+                if include && let Some(sources) = sources {
+                    for source in sources {
+                        let kind = RowKind::Stat {
+                            modifier: source.modifier,
+                            stat: source.stat,
+                        };
+                        if let Some(row) = self.filters.iter_mut().find(|row| row.kind == kind) {
+                            row.include = false;
+                        }
+                    }
                 }
                 // A checkbox is a yes/no question, so it applies at once.
                 self.start_search()
@@ -770,8 +810,12 @@ impl App {
                             Ok(_) => None,
                             Err(error) => Some(error.clone()),
                         };
-                        if let Ok(item) = &parsed {
-                            self.filters = filter_rows(item);
+                        if let Ok(item) = &parsed
+                            && let Ok(data) = game_data(captured.language)
+                        {
+                            let (stats, pseudo) = pt_trade::default_choices(item, &data);
+                            self.filters = filter_rows(item, stats, &pseudo);
+                            self.pseudo = pseudo;
                             // A new item starts with the filters as the site would search them.
                             self.filters_open = false;
                         } else {
@@ -1449,9 +1493,9 @@ fn lock(host: &Arc<Mutex<Host>>) -> MutexGuard<'_, Host> {
     host.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The rows a fresh capture starts with: every printed line, with the bounds the site's preset
-/// would search.
-fn filter_rows(item: &Item) -> Vec<FilterRow> {
+/// The rows a fresh capture starts with: every printed line and every pseudo total, with the bounds
+/// the site's preset would search.
+fn filter_rows(item: &Item, stats: Vec<StatChoice>, pseudo: &[PseudoChoice]) -> Vec<FilterRow> {
     let properties = pt_trade::property_choices(item)
         .into_iter()
         .map(|choice| FilterRow {
@@ -1464,7 +1508,17 @@ fn filter_rows(item: &Item) -> Vec<FilterRow> {
             max: bound_text(choice.max),
         });
 
-    let stats = pt_trade::stat_choices(item).into_iter().map(|choice| {
+    let totals = pseudo.iter().enumerate().map(|(index, choice)| FilterRow {
+        kind: RowKind::Pseudo { index },
+        label: choice.label.clone(),
+        searchable: true,
+        include: choice.include,
+        ranged: choice.min.is_some() || choice.max.is_some(),
+        min: bound_text(choice.min),
+        max: bound_text(choice.max),
+    });
+
+    let stats = stats.into_iter().map(|choice| {
         let stat = &item.mods[choice.modifier].stats[choice.stat];
         FilterRow {
             kind: RowKind::Stat {
@@ -1480,13 +1534,17 @@ fn filter_rows(item: &Item) -> Vec<FilterRow> {
         }
     });
 
-    properties.chain(stats).collect()
+    properties.chain(totals).chain(stats).collect()
 }
 
+/// The three lists a search is built from, in the order the builder takes them.
+type Choices = (Vec<StatChoice>, Vec<PropertyChoice>, Vec<PseudoChoice>);
+
 /// The panel's rows as the choices the query builder takes.
-fn choices_of(rows: &[FilterRow]) -> Result<(Vec<StatChoice>, Vec<PropertyChoice>), String> {
+fn choices_of(rows: &[FilterRow], pseudo: &[PseudoChoice]) -> Result<Choices, String> {
     let mut stats = Vec::new();
     let mut properties = Vec::new();
+    let mut totals = Vec::new();
     for row in rows {
         let min = bound(&row.min, &row.label)?;
         let max = bound(&row.max, &row.label)?;
@@ -1499,6 +1557,16 @@ fn choices_of(rows: &[FilterRow]) -> Result<(Vec<StatChoice>, Vec<PropertyChoice
                 min,
                 max,
             }),
+            RowKind::Pseudo { index } => {
+                if let Some(choice) = pseudo.get(index) {
+                    totals.push(PseudoChoice {
+                        include: row.include,
+                        min,
+                        max,
+                        ..choice.clone()
+                    });
+                }
+            }
             RowKind::Property(kind) => properties.push(PropertyChoice {
                 kind,
                 include: row.include,
@@ -1507,7 +1575,7 @@ fn choices_of(rows: &[FilterRow]) -> Result<(Vec<StatChoice>, Vec<PropertyChoice
             }),
         }
     }
-    Ok((stats, properties))
+    Ok((stats, properties, totals))
 }
 
 /// An empty field means "no bound"; anything else has to be a number.
@@ -1644,7 +1712,7 @@ fn filter_row_height(row: &FilterRow) -> f32 {
 fn chip_text(row: &FilterRow) -> String {
     let label = match row.kind {
         RowKind::Property(kind) => kind.short_label().to_owned(),
-        RowKind::Stat { .. } => stat_name(&row.label),
+        RowKind::Stat { .. } | RowKind::Pseudo { .. } => stat_name(&row.label),
     };
     let label = shorten(&label, 26);
 
@@ -1899,11 +1967,12 @@ async fn price_check(
     item: Item,
     choices: Vec<StatChoice>,
     properties: Vec<PropertyChoice>,
+    pseudo: Vec<PseudoChoice>,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
         let league = search_league(&client)?;
-        let request = pt_trade::build_query_full(&item, &league, &choices, &properties)
+        let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo)
             .map_err(|error| error.to_string())?;
         client
             .price_check_notified(&league, &request, &mut notice)

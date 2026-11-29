@@ -23,7 +23,7 @@ fn data_root() -> PathBuf {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).to_owned()
 }
 
-fn parsed_fixture() -> Option<pt_item::Item> {
+fn parsed_fixture() -> Option<(Data, pt_item::Item)> {
     if !data_root().join("en/items.ndjson").exists() {
         return None;
     }
@@ -33,7 +33,8 @@ fn parsed_fixture() -> Option<pt_item::Item> {
         "/../pt-item/tests/items/en/rare_ring.txt"
     ));
     let text = std::fs::read_to_string(path).expect("the fixture is committed");
-    Some(pt_item::parse(&text, &data).expect("the fixture parses"))
+    let item = pt_item::parse(&text, &data).expect("the fixture parses");
+    Some((data, item))
 }
 
 #[test]
@@ -41,12 +42,12 @@ fn the_site_accepts_the_query_we_build() {
     if !live() {
         return;
     }
-    let Some(item) = parsed_fixture() else {
+    let Some((data, item)) = parsed_fixture() else {
         return;
     };
     let client = Client::new();
     let league = client.default_league().expect("a league is available");
-    let request = build_query(&item, &league).expect("the ring can be searched");
+    let request = build_query(&item, &league, &data).expect("the ring can be searched");
 
     let found = client
         .search(&league, &request)

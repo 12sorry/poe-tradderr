@@ -5,17 +5,21 @@
 //! - [`query`] turns a parsed [`pt_item::Item`] into the JSON body of a trade search: base type,
 //!   rarity/category filters, the stat filters derived from the matched modifiers, and the relaxed
 //!   roll bounds.
+//! - [`pseudo`] derives the filters the site computes from several lines at once, like the total
+//!   elemental resistance of a rare.
 //! - [`api`] performs the search and fetches the first page of listings.
 //!
 //! The trade site is the only network dependency; no account, no cookies and no in-app browser are
 //! involved, the overlay simply opens the search URL in the player's browser.
 
 pub mod api;
+pub mod pseudo;
 pub mod query;
 
 pub use api::{AccountStatus, Client, Error, Notice, Pricing, SearchOutcome, SearchResult};
+pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
     BuildError, Filters, PropertyChoice, PropertyKind, Query, SearchRequest, StatChoice,
-    StatFilter, StatGroup, build_query, build_query_full, build_query_with, default_range,
-    property_choices, stat_choices,
+    StatFilter, StatGroup, build_query, build_query_full, build_query_with, default_choices,
+    default_range, property_choices, stat_choices,
 };
