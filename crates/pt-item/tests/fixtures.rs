@@ -1,8 +1,12 @@
 //! Integration tests over the fixture corpus in `tests/items/<lang>/`.
 //!
-//! Each fixture is real item text in the shape the game copies. The expectations are written out
-//! per file instead of being derived from the parser, so a regression shows up as a diff rather than
-//! as silently agreeing with itself.
+//! Each fixture is item text in the shape the game copies. The expectations are written out per
+//! file instead of being derived from the parser, so a regression shows up as a diff rather than as
+//! silently agreeing with itself.
+//!
+//! `rare_ring.txt` is the one constructed example: an implicit plus four explicit mods, kept
+//! together to cover implicit matching. Its exact roll combination does not exist on the trade
+//! site, so a live price check of that file legitimately finds nothing.
 
 use std::path::{Path, PathBuf};
 

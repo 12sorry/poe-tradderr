@@ -8,8 +8,8 @@ Level: 40
 --------
 Item Level: 80
 --------
-+40 to maximum Life
---------
-Cannot be Knocked Back
---------
-Has 1 Abyssal Socket
++52 to Strength
++52 to Dexterity
++51 to maximum Life
+23% increased Damage with Hits against Rare monsters
+When you Kill a Rare monster, you gain its Modifiers for 60 seconds
