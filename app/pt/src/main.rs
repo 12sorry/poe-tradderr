@@ -475,6 +475,8 @@ enum Message {
     BoundSettled(u64),
     /// Enter in a bound field: apply at once instead of waiting for the debounce.
     ApplyFilters,
+    /// Nothing matched: lower every switched-on minimum by 20 % and search again.
+    LoosenFilters,
     /// A global hotkey fired while the game had the focus.
     Hotkey(Combo),
     /// Sent by the tray icon's left click.
@@ -665,6 +667,19 @@ impl App {
             }
             Message::ApplyFilters => {
                 // Applying by hand makes any pending debounce redundant.
+                self.filter_revision += 1;
+                self.start_search()
+            }
+            Message::LoosenFilters => {
+                for row in &mut self.filters {
+                    if !(row.searchable && row.include) {
+                        continue;
+                    }
+                    if let Ok(Some(min)) = bound(&row.min, &row.label) {
+                        row.min = bound_text(Some(loosened(min)));
+                    }
+                }
+                // A widen is a search, not a debounced edit: run it now.
                 self.filter_revision += 1;
                 self.start_search()
             }
@@ -927,7 +942,11 @@ impl App {
         let TradeState::Ready(outcome) = &self.trade else {
             return 0;
         };
-        let rows = outcome.listings.len().clamp(1, LISTINGS_SHOWN) as i32;
+        if outcome.listings.is_empty() {
+            // The header, two lines of explanation and the widen button.
+            return 15 + 6 + 67;
+        }
+        let rows = outcome.listings.len().min(LISTINGS_SHOWN) as i32;
         15 + 6 + rows * 24
     }
 
@@ -1130,8 +1149,12 @@ impl App {
                     text("Switch a filter off or widen a bound")
                         .size(10)
                         .color(DIM),
+                    button("Widen bounds 20%")
+                        .padding([5, 10])
+                        .style(button_secondary)
+                        .on_press(Message::LoosenFilters),
                 ]
-                .spacing(2),
+                .spacing(6),
             );
         } else {
             for listing in outcome.listings.iter().take(LISTINGS_SHOWN) {
@@ -1430,6 +1453,13 @@ fn bound_text(value: Option<f64>) -> String {
     value.map(|value| format!("{value}")).unwrap_or_default()
 }
 
+/// 20 % further from zero: a lower minimum admits weaker copies, and a negative one has to move
+/// towards minus infinity to do the same. Rounded to two decimals so 100 becomes 80, not
+/// 79.99999999999999.
+fn loosened(min: f64) -> f64 {
+    ((min - 0.2 * min.abs()) * 100.0).round() / 100.0
+}
+
 /// One filter line. A long stat name gets its own line so the bounds never squeeze the text or fall
 /// outside the panel; a short one keeps the bounds next to it to save vertical space.
 fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
@@ -1459,7 +1489,22 @@ fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
             .width(Length::Fill)
     };
 
-    if !(row.searchable && row.ranged) {
+    if !row.searchable {
+        // The line is shown so the item is complete, but the site has no id for it; saying so is
+        // better than an empty row that looks broken.
+        return row![
+            marker,
+            label(),
+            space().width(Length::Fill),
+            text("not searchable on the trade site").size(9).color(DIM),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center)
+        .into();
+    }
+
+    if !row.ranged {
+        // No roll to widen: the checkbox is the only control the line needs.
         return row![marker, label()]
             .spacing(6)
             .align_y(iced::Alignment::Center)
@@ -1576,13 +1621,14 @@ fn shorten(text: &str, limit: usize) -> String {
     short
 }
 
-/// `1` instead of `1.00`, but keep two decimals when the price has them.
+/// `1` instead of `1.00`, and `42.5` instead of `42.50`: prices are read at a glance, so only
+/// meaningful decimals are shown.
 fn amount_text(amount: f64) -> String {
     if (amount - amount.round()).abs() < 0.005 {
-        format!("{amount:.0}")
-    } else {
-        format!("{amount:.2}")
+        return format!("{amount:.0}");
     }
+    let text = format!("{amount:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Fresh listings are bright, a day-old one is muted, an old one is dim: the panel answers "can I
@@ -1818,6 +1864,24 @@ mod tests {
     /// thread pool iced uses ("there is no reactor running") — a bound edit then killed a worker
     /// and never started the search. Running the real debounce on a runtime-less executor proves
     /// the replacement timer resolves there.
+    #[test]
+    fn amounts_drop_the_decimal_noise() {
+        assert_eq!(amount_text(204.0), "204");
+        assert_eq!(amount_text(42.5), "42.5");
+        assert_eq!(amount_text(1.25), "1.25");
+        assert_eq!(amount_text(1.2), "1.2");
+    }
+
+    #[test]
+    fn loosening_moves_a_minimum_towards_the_weaker_rolls() {
+        assert_eq!(loosened(100.0), 80.0);
+        assert_eq!(loosened(45.0), 36.0);
+        assert_eq!(loosened(1.5), 1.2);
+        // A negative minimum gets more negative, not closer to zero.
+        assert_eq!(loosened(-10.0), -12.0);
+        assert_eq!(loosened(0.0), 0.0);
+    }
+
     #[test]
     fn the_debounce_timer_runs_without_a_runtime() {
         let started = std::time::Instant::now();
