@@ -103,6 +103,11 @@ the roll (with the `min(1-10)` range notation and legacy-roll detection). Multi-
 spans of increasing length. Stat groups (one printed line, several trade stats) are resolved by item category, by
 value, or by merging the trade ids, depending on the group's `resolve.strat`.
 
+An advanced copy (`Ctrl+Alt+C`) is read header-first: each `{ ... }` line names the modifier type (`crafted`,
+`fractured`, `implicit`, the eldritch implicits, …), the stat lines under it are matched with that type, and the header
+is dropped. Plain text has no such marker, so a crafted or fractured line there is searched as an explicit one. Tier,
+mod name and tags are parsed by upstream to pick filters and are not used here yet.
+
 Measured on the real snapshots (release build): 28 ms to load `en`, 12 µs per item parse. Data is loaded once per
 client language and cached.
 
@@ -111,8 +116,8 @@ Known gaps, in the order they matter:
 | Gap | Effect |
 |---|---|
 | The implicit marker `(implicit)` is hardcoded in English, exactly like upstream. Whether the `ru` client writes it in English is unverified. | A localized marker would leave implicit mods as unknown lines. |
-| Crafted and fractured mods carry no marker in plain copied text (upstream gets them from advanced mod descriptions). | Those mods are searched as explicit ones. |
-| Advanced mod descriptions (`{ ... }` blocks with tier and tags) are not parsed yet. | No tier/tag data, and veiled mods are only recognised by their `Veiled Prefix`/`Veiled Suffix` lines. |
+| A plain copy carries no crafted/fractured marker. | Only an advanced copy (`Ctrl+Alt+C`) searches those lines under their own ids; a plain copy searches them as explicit. |
+| Advanced headers give the type but not the tier or mod name. | Veiled mods are still recognised by their `Veiled Prefix`/`Veiled Suffix` lines, and no filter depends on a tier. |
 | Pseudo stats are limited to the resistance and maximum-life totals. | Attribute, mana, energy-shield and speed totals are not computed, so those queries are broader than upstream's. |
 
 ## Trade search
@@ -193,13 +198,13 @@ Known gaps:
   `hotkey_probe`).
 - **M1 — data and parser (done)**: `cargo data-sync`, `pt-data` (items, stats, client strings), `pt-item` (sections,
   name plate, base type, properties, flags, modifier/stat matching), fixture corpus in `en` and `ru`,
-  `--parse <file> [lang]` entry point. Still missing: advanced mod descriptions, the remaining item-specific section
-  parsers, and the oracle diff against the TypeScript parser.
+  `--parse <file> [lang]` entry point. Still missing: the remaining item-specific section parsers, and the oracle diff
+  against the TypeScript parser.
 - **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel shows the price,
   the five cheapest listings and the editable filter list, `--price <file> [lang]` runs the same path headless, `Open
   in browser` hands the search URL to `xdg-open`.
-- **M3 — price-check parity**: filters (3274 lines), advanced mod descriptions, the remaining pseudo totals, bulk
-  exchange. The resistance and maximum-life totals are already in.
+- **M3 — price-check parity**: filters (3274 lines), the remaining pseudo totals, bulk exchange. The resistance and
+  maximum-life totals are already in, as are advanced mod descriptions.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.
