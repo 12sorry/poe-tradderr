@@ -61,7 +61,8 @@ States are explicit and never leave stale data on screen looking fresh:
 | failed | the error plus `Retry` | none |
 
 Filter edits have no `Apply` button. A checkbox rebuilds the query and starts a search at once; a typed bound waits
-for Enter or 400 ms of silence. The debounce is a `tokio::time::sleep` task, and `App::filter_revision` is bumped by
+for Enter or 400 ms of silence. The debounce is an `async_io::Timer` task — iced 0.14 runs `Task::perform` on a plain
+futures thread pool with no tokio reactor, where `tokio::time::sleep` panics — and `App::filter_revision` is bumped by
 every edit and by every search start, so a timer that fires for an older revision does nothing.
 
 ## Measured behaviour of the stack (niri 26.04, iced 0.14, iced_exwlshell 0.21.4)
@@ -215,6 +216,30 @@ Details of the listener:
   game copies with; binding it would start a price check on every manual copy and re-inject its own `Ctrl+C`.
 - A hotkey pressed while the panel is hidden reveals the panel before capturing, otherwise the result would be
   rendered into a surface that draws nothing.
+- Keys are resolved by **physical position** first: the XKB key names `AB03` (`C`) and `AC03` (`D`) are looked up in
+  the keymap, and the US keysym (`c`, `d`) is only a fallback. A layout may have no Latin group at all — a pure
+  Russian layout has no `d` keysym anywhere — and the game, being a Windows build, wants the physical key; the symbol
+  lookup used to leave `Ctrl+D` dead there. `MappingNotify` re-resolves after a layout switch.
+- Modifiers already held when the listener starts are not in its state (it only sees presses that happen while it
+  runs); releasing and pressing `Ctrl` again fixes that one missed press.
+
+## Host layer
+
+`crates/pt-host` is the only place that talks to X11. Three things there are deliberate:
+
+- **Nothing blocks the UI thread.** `Host::connect` walks every window of every candidate display and a clipboard write
+  waits for the selection owner to answer, so both run on worker threads: the panel starts with a "not connected" state
+  and receives `Connected`/`Copied` messages. A capture asked for during the connection waits for it instead of failing.
+- **The clipboard is read with cached atoms.** Interning `CLIPBOARD`, `UTF8_STRING`, `TEXT` and the private property
+  costs a round trip each, and one capture polls the clipboard up to ten times, so `Host` interns them once.
+- **Restoring an empty clipboard releases the selection.** When the clipboard was empty before a capture, the panel
+  gives the selection up (`SetSelectionOwner(NONE)`) instead of owning it with an empty string; otherwise every paste
+  in the session would come back empty for as long as the app runs. A placeholder is still written before the capture,
+  because Proton 10 and KDE's "prevent empty clipboard" can otherwise hand back the previous content.
+
+The X11 probes (`clipboard_probe --set`, `xtest_probe`) run in CI under `Xvfb`, the second time after `setxkbmap
+-layout ru`, so the layout-independent path and the clipboard round trip are actually exercised rather than assumed.
+`hotkey_probe` needs a real session (raw events go through the compositor's X server) and stays manual.
 
 ## Risks
 

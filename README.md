@@ -99,6 +99,9 @@ If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered
 fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
 at all (a session where keys go elsewhere never sees them).
 
+The hotkey and the injected `Ctrl+C` follow the physical keys, not the letters: a Russian layout has no `d` symbol
+anywhere, but the key is still the key the game copies with, so `Ctrl+D` works there too.
+
 Hotkeys:
 
 | Key | Action |
@@ -114,12 +117,15 @@ Developer probes live in `crates/pt-host/examples`:
 
 ```shell
 cargo run -p pt-host --example clipboard_probe              # read CLIPBOARD
-cargo run -p pt-host --example clipboard_probe -- --set hi  # own CLIPBOARD, then read it back
+cargo run -p pt-host --example clipboard_probe -- --set hi  # own CLIPBOARD, read it back, then release it
 cargo run -p pt-host --example xtest_probe                  # check that Ctrl+C reaches the X focus
 cargo run -p pt-host --example grab_probe                   # why XGrabKey is not enough (game focus)
 cargo run -p pt-host --example rawkey_probe                 # XInput2 raw key events arrive
 cargo run -p pt-host --example hotkey_probe                 # the hotkey listener fires on Ctrl+D
 ```
+
+`clipboard_probe --set` and `xtest_probe` also run in CI under `Xvfb` (once on the default layout, once on `ru`); the
+hotkey probe needs a real session and stays manual.
 
 Game data (`items.ndjson`, `stats.ndjson`, translations) is not committed. Fetch it from the upstream data repository:
 
