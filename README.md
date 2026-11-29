@@ -124,8 +124,9 @@ cargo run -p pt-host --example rawkey_probe                 # XInput2 raw key ev
 cargo run -p pt-host --example hotkey_probe                 # the hotkey listener fires on Ctrl+D
 ```
 
-`clipboard_probe --set` and `xtest_probe` also run in CI under `Xvfb` (once on the default layout, once on `ru`); the
-hotkey probe needs a real session and stays manual.
+All three probes also run in CI under `Xvfb`. A Russian layout is not simulated there, because `Xvfb` accepts keymap
+writes and keeps the US map; to check it by hand, run `xmodmap -e "keycode 54 = Cyrillic_es Cyrillic_ES"` (same for
+keycode 40 with `Cyrillic_ve`) and then `hotkey_probe` and `xtest_probe` again — both still follow the physical keys.
 
 Game data (`items.ndjson`, `stats.ndjson`, translations) is not committed. Fetch it from the upstream data repository:
 

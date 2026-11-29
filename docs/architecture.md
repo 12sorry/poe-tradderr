@@ -237,9 +237,16 @@ Details of the listener:
   in the session would come back empty for as long as the app runs. A placeholder is still written before the capture,
   because Proton 10 and KDE's "prevent empty clipboard" can otherwise hand back the previous content.
 
-The X11 probes (`clipboard_probe --set`, `xtest_probe`) run in CI under `Xvfb`, the second time after `setxkbmap
--layout ru`, so the layout-independent path and the clipboard round trip are actually exercised rather than assumed.
-`hotkey_probe` needs a real session (raw events go through the compositor's X server) and stays manual.
+The three X11 probes (`clipboard_probe --set`, `xtest_probe`, `hotkey_probe`) run in CI under `Xvfb`, so the clipboard
+round trip, the injection and the raw-event listener are exercised rather than assumed. Each probe checks its own
+preconditions — the injection probe refuses to pass when the physical `C` key and the game path disagree — which is
+what keeps a differently behaving server from turning into a green run.
+
+A Russian layout is *not* simulated in CI: `Xvfb` returns success for `xmodmap -e`, `setxkbmap` and `xkbcomp` and
+keeps the US keymap, so such a step would pass without testing anything. The layout choice lives in
+`input::choose_keycode` with unit tests (the physical key wins, a missing symbol still finds the key, an unnamed key
+falls back to its symbol), and the real remap stays a manual check: set keycodes 54 and 40 to `Cyrillic_es` and
+`Cyrillic_ve`, then rerun `hotkey_probe` and `xtest_probe`.
 
 ## Risks
 
