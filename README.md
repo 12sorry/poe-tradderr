@@ -5,7 +5,7 @@ no Electron, no X11 windows for the overlay — the overlay is a real Wayland `w
 
 Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, editable search filters with
 the pseudo totals the site computes, trade search and a list of the cheapest listings. What is still missing is
-upstream's depth: anointments/oils, the currency exchange and the other widgets (see
+upstream's depth: anointments/oils and the other widgets (see
 [docs/architecture.md](docs/architecture.md)).
 
 ## How it works

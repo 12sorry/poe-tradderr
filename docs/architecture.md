@@ -122,15 +122,16 @@ Known gaps, in the order they matter:
 
 ## Trade search
 
-`pt-trade` has three modules and no async runtime:
+`pt-trade` has four modules and no async runtime:
 
 - `query` builds the JSON body of `POST /api/trade/search/<league>` from an [`Item`].
 - `pseudo` derives the totals the site computes from several printed lines, like the elemental resistance of a rare.
-- `api` is the client: `default_league`, `search`, `fetch` (ten ids at a time) and `price_check`, which does all three
-  and returns the first page of listings plus the URL a browser should open.
+- `bulk` builds `POST /api/trade/exchange/<league>` for stackables, where a listing has two amounts instead of a price.
+- `api` is the client: `default_league`, `search`, `fetch` (ten ids at a time), `price_check` and `exchange`, which
+  return the listings (or offers) plus the URL a browser should open.
 
 The request is a plain `Serialize` struct, so `--price` prints it and the tests diff its fields instead of parsing
-JSON strings. Two calls, both unauthenticated: no account, no cookies, no embedded browser.
+JSON strings. Three calls, all unauthenticated: no account, no cookies, no embedded browser.
 
 What the query contains, ported from `pathofexile-trade.ts` and `create-stat-filters.ts`:
 
@@ -162,6 +163,20 @@ path serves `en`, `ru`, `cmn-Hant` and `ko`; only the item names on the site dif
 The overlay never embeds the trade site. It shows the five cheapest listings (price and how long ago the listing went
 up) and a button that hands the search URL to `xdg-open`.
 
+## Bulk exchange
+
+Currency, fossils, essences and the other stackables are traded by the currency exchange, where a listing says what
+the seller pays and what they want in return. `pt_trade::build_exchange_request` returns `None` when the item is not a
+stackable and an `ExchangeRequest` when it is: `want` is the item's `trade_tag`, `have` is `divine` for chaos, `chaos`
+for divine and both for everything else (the same choice upstream's `pathofexile-bulk.ts` makes), sorted by `have`.
+The exchange's own rate-limit budget (5 per 15 s, learned from `X-Rate-Limit-Ip`) is a third `Kind` next to search and
+fetch. The answer is split into one `BulkOffer` per paid currency, each sorted by rate (paid ÷ received), and the panel
+quotes the best rate per unit of the item in both currencies instead of a listing price. No currency conversion is
+applied: a divine rate and a chaos rate are different numbers, not one number scaled.
+
+Divination cards are not on the exchange (they have no trade tag), so they are searched as ordinary items by name — the
+trade site's `type` is the card name — and an untagged stackable is searched the same way instead of being rejected.
+
 The panel does not send the item as captured. `pt_trade::default_choices` turns every printed modifier line into a
 `StatChoice` (which modifier, which stat, the relaxed bounds), the item's own numbers into `PropertyChoice`, and the
 lines that add up into a `PseudoChoice` (trade id, printed label, bounds, the lines it sums); the panel edits the three
@@ -172,7 +187,8 @@ the site rejects `6.0` as a link count or gem level.
 
 Searches are paced, because a price check is one keypress away and the site answers bursts with a `429`. The client
 keeps a sliding window per endpoint and takes the limits from the site instead of guessing: every response carries
-`X-Rate-Limit-Ip` (`5:10:60,…` for search, `12:4:10,…` for fetch, measured 2026-11-29), so a request that would break
+`X-Rate-Limit-Ip` (`5:10:60,…` for search, `12:4:10,…` for fetch, `5:15:60,…` for the exchange, measured
+2026-11-29), so a request that would break
 a rule sleeps until a slot frees up rather than spending the penalty. The budget lives behind an `Arc<Mutex<_>>`, so
 every clone of `Client` — and every worker thread a price check hands one to — queues against the same window.
 
@@ -185,8 +201,8 @@ Known gaps:
 
 | Gap | Effect |
 |---|---|
-| Currency, divination cards and other bulk items are rejected with a message. | The currency exchange is a different API and is not implemented. |
 | Anointments/oils and the attribute/mana/energy-shield totals are not searched. | The query uses fewer filters than upstream's, so results are broader. |
+| The exchange ignores the item's stack size as a minimum and has no seller/stock filter. | Offers smaller than the stack in hand can top the list. |
 | A unique stat without a printed range is sent as an exact filter, where upstream hides it. | Harmless for fixed stats; could narrow a variable one. |
 | No currency conversion (divine ↔ chaos). | The panel shows the price in the listed currency. |
 
@@ -204,8 +220,8 @@ Known gaps:
 - **M2 — price check MVP (done)**: `pt-trade` (query body, league picker, search + fetch), the panel shows the price,
   the five cheapest listings and the editable filter list, `--price <file> [lang]` runs the same path headless, `Open
   in browser` hands the search URL to `xdg-open`.
-- **M3 — price-check parity**: filters (3274 lines), the remaining pseudo totals, bulk exchange. The resistance and
-  maximum-life totals, the influence toggles and advanced mod descriptions are already in.
+- **M3 — price-check parity**: filters (3274 lines), the remaining pseudo totals, currency conversion. The resistance
+  and maximum-life totals, the influence toggles, advanced mod descriptions and the bulk exchange are already in.
 - **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.
