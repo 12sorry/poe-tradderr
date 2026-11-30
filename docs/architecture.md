@@ -66,6 +66,36 @@ for Enter or 400 ms of silence. The debounce is an `async_io::Timer` task — ic
 futures thread pool with no tokio reactor, where `tokio::time::sleep` panics — and `App::filter_revision` is bumped by
 every edit and by every search start, so a timer that fires for an older revision does nothing.
 
+## Language
+
+Item text is never translated. The game printed it in the client's language, it is what the trade site is asked
+about, and the panel shows it as printed. What is translated is the panel's own chrome: headings, price states, how
+old a listing is, the action bar, the notices, the tray menu.
+
+`pt.` keys in `app/pt/src/lang.rs` are the panel's own words with an English and a Russian table; the bare keys the
+panel shares with upstream (`Refresh`, `Retry`, `min`, `max`, `widget.edit`, `item_category.ring`, …) are read from
+`data/<lang>/app_i18n.json` and override the table wherever the file has the key. That split is deliberate: the
+shared words are already translated for every client language upstream supports, so `ko` gets `Refresh` and its
+category names without a single new table, and only the panel-specific sentences fall back to English. The table has
+English baked in because the snapshot is gitignored and a launch without it must still draw a readable panel.
+
+The panel's language is the client language of the last capture — the same language the item text just arrived in.
+`PT_LANG` pins it for a run (and `--preview <file> [lang]` uses that argument), which is how the Russian panel was
+checked against an English client. A capture in the other language switches the panel live; a pinned language
+ignores the switch. The language is also published process-wide for the tray menu, whose labels are built by a DBus
+callback with no panel in reach.
+
+Russian needs more than a dictionary: counts take the `one`/`few`/`many` form (`1 предложение`, `3 предложения`,
+`11 предложений`), so counts go through `Lang::count` rather than a `{}` format string. The item subtitle reorders
+into `Кольцо · редкий` rather than agreeing an adjective with every category — Russian gender would need a table of
+category genders, and a tag pair reads correctly for all of them. The trade category itself comes from upstream's
+`item_category.*` words, so a category the snapshot does not name stays English instead of turning into a key.
+
+Still English by design, because they are diagnostics rather than panel chrome: stat and modifier text (it comes
+from the client's own item data, which may not be English), the parser's error strings, and the `--parse` / `--price`
+terminal output. The remaining upstream languages (`cmn-Hant`, `ko`) have no panel table yet; they get the shared
+words and English chrome.
+
 ## Measured behaviour of the stack (niri 26.04, iced 0.14, iced_exwlshell 0.21.4)
 
 Verified while building the M0 spike:
@@ -235,7 +265,9 @@ Known gaps:
 - **M3 — price-check parity**: filters (3274 lines) and the remaining pseudo totals. The resistance and maximum-life
   totals, the influence toggles, advanced mod descriptions, the bulk exchange and the divine rate conversion are
   already in.
-- **M4 — locales**: `en`, `ru`, `cmn-Hant`, `ko`, matching upstream's fixed set.
+- **M4 — locales**: the panel chrome is localized (`en`, `ru`), following the client language or `PT_LANG`, with
+  upstream's `app_i18n.json` supplying the shared words; `cmn-Hant` and `ko` still read English chrome. Stat text and
+  CLI diagnostics stay as the client printed them.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
 - **M6 — packaging**: format not decided yet.
 

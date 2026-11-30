@@ -4,9 +4,9 @@ Native Linux price checker for Path of Exile. Rust rewrite of [Awakened PoE Trad
 no Electron, no X11 windows for the overlay — the overlay is a real Wayland `wlr-layer-shell` surface.
 
 Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, editable search filters with
-the pseudo totals the site computes, trade search and a list of the cheapest listings. What is still missing is
-upstream's depth: anointments/oils and the other widgets (see
-[docs/architecture.md](docs/architecture.md)).
+the pseudo totals the site computes, trade search and a list of the cheapest listings, and a panel that speaks the
+client's language (`en`, `ru`; `PT_LANG` overrides it). What is still missing is upstream's depth: anointments/oils
+and the other widgets (see [docs/architecture.md](docs/architecture.md)).
 
 ## How it works
 
