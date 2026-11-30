@@ -1,3 +1,4 @@
 [alias]
 data-sync = "run -p xtask -- data-sync"
 xt = "run -p xtask --"
+xtask = "run -p xtask --"

@@ -93,7 +93,15 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let log = logging::init();
+    // A preview is a workbench run: its output belongs in the terminal. Writing the log file too
+    // would rotate the log of the overlay that is already running, and the next report would be
+    // read from the wrong file.
+    let log = if preview.is_some() {
+        logging::init_terminal();
+        None
+    } else {
+        logging::init()
+    };
     if let Some(path) = &log {
         tracing::info!(log = %path.display(), "poe traderr started");
     }

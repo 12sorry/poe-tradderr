@@ -4,6 +4,8 @@
 #   packaging/install.sh              # ~/.local (binary in ~/.local/bin)
 #   PREFIX=/usr/local sudo packaging/install.sh
 #   packaging/install.sh --link       # symlink game data instead of copying it
+#   packaging/install.sh --dev        # symlink the binary to this checkout too: a launcher click
+#                                     # then always runs the newest `cargo build --release`
 #
 # The binary is not self-contained: it reads the game data from
 # `$XDG_DATA_HOME/poe-tradderr/data` (or `<prefix>/share/poe-tradderr/data` for a
@@ -13,9 +15,16 @@
 set -eu
 
 link_data=0
+link_binary=0
 for arg in "$@"; do
 	case "$arg" in
 	--link) link_data=1 ;;
+	--dev)
+		link_binary=1
+		# A dev install always reads the checkout's data, otherwise `cargo data-sync` would need a
+		# reinstall to take effect.
+		link_data=1
+		;;
 	-h | --help)
 		sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
@@ -44,7 +53,13 @@ fi
 echo "building the release binary"
 cargo build --release -p poetradderr --manifest-path "$root/Cargo.toml"
 
-install -Dm755 "$root/target/release/poetradderr" "$bindir/poetradderr"
+if [ "$link_binary" = 1 ]; then
+	mkdir -p "$bindir"
+	ln -sfn "$root/target/release/poetradderr" "$bindir/poetradderr"
+else
+	# A copy, not a link: the binary keeps working if the checkout is moved or cleaned.
+	install -Dm755 "$root/target/release/poetradderr" "$bindir/poetradderr"
+fi
 
 echo "installing game data into $datadir/data"
 rm -rf "$datadir/data"
@@ -77,4 +92,10 @@ command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$icondir" >/dev/null 2>&1 || true
 
 echo "installed $bindir/poetradderr"
-echo "look for \"Poe Traderr\" in your launcher, or run: poetradderr"
+if [ "$link_binary" = 1 ]; then
+	echo "dev install: it is a link to $root/target/release/poetradderr"
+	echo "  cargo xt dev        rebuild and restart the overlay"
+	echo "  cargo xt preview item.txt [lang]   draw the panel in this terminal"
+else
+	echo "look for \"Poe Traderr\" in your launcher, or run: poetradderr"
+fi

@@ -19,7 +19,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 /// Starts logging and returns the file that is being written, if any.
 pub fn init() -> Option<PathBuf> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = filter();
 
     let stderr = tracing_subscriber::fmt::layer()
         .with_ansi(io::stderr().is_terminal())
@@ -47,6 +47,25 @@ pub fn init() -> Option<PathBuf> {
         .init();
 
     file.map(|(path, _)| path)
+}
+
+/// Starts logging to stderr only.
+///
+/// The preview workbench uses this: its output belongs in the terminal, and opening the shared log
+/// file would rotate the log of the overlay that is already running.
+pub fn init_terminal() {
+    tracing_subscriber::registry()
+        .with(filter())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(io::stderr().is_terminal())
+                .with_writer(io::stderr),
+        )
+        .init();
+}
+
+fn filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
 /// The file to write: `PT_LOG` when it names one, `off`/`none` to skip logging to disk, otherwise
