@@ -63,17 +63,20 @@ impl ksni::Tray for Tray {
         self.send(Message::TogglePanel);
     }
 
+    /// The tray is a launcher fallback for the panel, so it speaks the panel's language. It is
+    /// built from a DBus callback with no panel in reach, hence the process-wide current language.
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let lang = crate::lang::current();
         vec![
             StandardItem {
-                label: String::from("Show panel"),
+                label: lang.text("pt.show_panel"),
                 icon_name: String::from("view-visible"),
                 activate: Box::new(|tray: &mut Self| tray.send(Message::ShowPanel)),
                 ..StandardItem::default()
             }
             .into(),
             StandardItem {
-                label: String::from("Hide panel"),
+                label: lang.text("pt.hide_panel"),
                 icon_name: String::from("view-hidden"),
                 activate: Box::new(|tray: &mut Self| tray.send(Message::HidePanel)),
                 ..StandardItem::default()
@@ -81,7 +84,7 @@ impl ksni::Tray for Tray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: String::from("Quit"),
+                label: lang.text("app.quit"),
                 icon_name: String::from("application-exit"),
                 activate: Box::new(|tray: &mut Self| tray.send(Message::Quit)),
                 ..StandardItem::default()

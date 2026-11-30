@@ -4,6 +4,7 @@
 //! reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
 mod instance;
+mod lang;
 mod logging;
 mod tray;
 
@@ -25,6 +26,7 @@ use iced_exwlshell::layershell::application;
 use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize};
 use iced_exwlshell::settings::LayerShellSettings;
 use iced_exwlshell::to_layer_message;
+use lang::Lang;
 use pt_data::Data;
 use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, Host};
@@ -62,6 +64,14 @@ const BULK_LISTINGS_SHOWN: usize = 4;
 const FILTER_SCROLL_HEIGHT: f32 = 240.0;
 /// How long a bound edit waits after the last keystroke before a search runs.
 const DEBOUNCE_MS: u64 = 400;
+
+/// `--preview` hands the panel an item from a file and the language it was written in.
+#[derive(Clone)]
+struct Preview {
+    data: Arc<Data>,
+    item: Item,
+    lang: String,
+}
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -112,7 +122,7 @@ fn main() -> anyhow::Result<()> {
 ///
 /// This is the layout workbench: it shows the filters, the wrapping and the trade listings for a
 /// real capture without needing the game focused, and it runs next to a normal copy.
-fn preview_item(args: &[String]) -> anyhow::Result<(Arc<Data>, Item)> {
+fn preview_item(args: &[String]) -> anyhow::Result<Preview> {
     let Some(path) = args.get(1) else {
         anyhow::bail!("usage: poetradderr --preview <item.txt> [lang]");
     };
@@ -120,7 +130,11 @@ fn preview_item(args: &[String]) -> anyhow::Result<(Arc<Data>, Item)> {
     let text = std::fs::read_to_string(path)?;
     let data = game_data(lang).map_err(anyhow::Error::msg)?;
     let item = pt_item::parse(&text, &data).map_err(anyhow::Error::msg)?;
-    Ok((data, item))
+    Ok(Preview {
+        data,
+        item,
+        lang: lang.to_owned(),
+    })
 }
 
 /// Command line entry points that exercise the host without starting the overlay.
@@ -236,11 +250,17 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
     match client.chaos_per_divine(&league) {
         Ok(rate) => {
             println!("rate       {} chaos per divine", amount_text(rate));
-            println!("median     {}", median_text(&outcome, Some(rate)));
+            println!(
+                "median     {}",
+                median_text(&Lang::english(), &outcome, Some(rate))
+            );
         }
         Err(error) => {
             println!("rate       unavailable: {error}");
-            println!("median     {}", median_text(&outcome, None));
+            println!(
+                "median     {}",
+                median_text(&Lang::english(), &outcome, None)
+            );
         }
     }
     println!("{}", outcome.url);
@@ -499,9 +519,6 @@ const SEMIBOLD: Font = Font {
 };
 const MONO: Font = Font::MONOSPACE;
 
-/// The hint line; the three keys the panel listens to.
-const HINT: &str = "Esc  hide     Ctrl+D  capture     Ctrl+Q  quit";
-
 struct App {
     host: Option<Arc<Mutex<Host>>>,
     /// X display the hotkey listener watches; `None` until the game is found.
@@ -524,6 +541,10 @@ struct App {
     trade: TradeState,
     /// A search is in flight. The last answer stays on screen while it runs.
     searching: bool,
+    /// The words the panel draws with; it follows the client language unless `PT_LANG` pins it.
+    lang: Lang,
+    /// `PT_LANG` was set, so a capture must not switch the panel's language.
+    lang_forced: bool,
     /// Counts captures so a search that finishes late cannot overwrite a newer one.
     search: u64,
     /// Why the last capture failed, if it did. Shown above the price until the next capture.
@@ -642,7 +663,18 @@ enum Message {
 }
 
 impl App {
-    fn boot(preview: Option<(Arc<Data>, Item)>) -> (Self, Task<Message>) {
+    fn boot(preview: Option<Preview>) -> (Self, Task<Message>) {
+        // The panel language: `PT_LANG` wins, then the language of a previewed item, then English
+        // until the first capture names the client language.
+        let forced = lang::forced();
+        let tag = match (&forced, &preview) {
+            (Some(tag), _) => tag,
+            (None, Some(preview)) => &preview.lang,
+            (None, None) => "en",
+        };
+        let lang = lang::cached(tag);
+        lang::set_current(lang.clone());
+        tracing::info!(language = %tag, "panel language");
         let mut app = Self {
             host: None,
             display: None,
@@ -666,16 +698,18 @@ impl App {
             capture_when_connected: false,
             visible: true,
             panel_height: PANEL_HEIGHT,
+            lang,
+            lang_forced: forced.is_some(),
         };
         let mut tasks = Vec::new();
-        if let Some((data, item)) = preview {
+        if let Some(preview) = preview {
             // A preview is a layout workbench for a file: it deliberately does not connect to
             // the game, so it neither listens for the global hotkey nor replaces the item with
             // whatever the player has under the cursor.
-            let (stats, pseudo) = pt_trade::default_choices(&item, &data);
-            app.filters = filter_rows(&item, stats, &pseudo);
+            let (stats, pseudo) = pt_trade::default_choices(&preview.item, &preview.data);
+            app.filters = filter_rows(&preview.item, stats, &pseudo, &app.lang);
             app.pseudo = pseudo;
-            app.parsed = Some(Ok(item));
+            app.parsed = Some(Ok(preview.item));
             // The layout workbench: `--preview` with this set opens the editor without a click, so
             // the expanded panel can be screenshotted.
             app.filters_open = std::env::var_os("PT_FILTERS_OPEN").is_some();
@@ -751,25 +785,27 @@ impl App {
             self.searching = true;
             let search = self.search;
             let client = self.client.clone();
+            let lang = self.lang.clone();
             return Task::stream(iced::stream::channel(4, async move |mut output| {
                 let mut reports = output.clone();
                 let notice = move |notice: pt_trade::Notice| {
                     let _ = reports.try_send(Message::TradeNotice(search, notice));
                 };
-                let result = bulk_check(client, exchange, notice).await;
+                let result = bulk_check(client, exchange, lang, notice).await;
                 let _ = output.send(Message::Exchanged(search, result)).await;
             }));
         }
 
-        let (choices, properties, pseudo) = match choices_of(&self.filters, &self.pseudo) {
-            Ok(choices) => choices,
-            Err(error) => {
-                // A typo in a bound is not a search; the field is marked and the footer says why.
-                self.notice = Some(error);
-                self.notice_is_error = true;
-                return Task::none();
-            }
-        };
+        let (choices, properties, pseudo) =
+            match choices_of(&self.filters, &self.pseudo, &self.lang) {
+                Ok(choices) => choices,
+                Err(error) => {
+                    // A typo in a bound is not a search; the field is marked and the footer says why.
+                    self.notice = Some(error);
+                    self.notice_is_error = true;
+                    return Task::none();
+                }
+            };
         self.filter_revision += 1;
         self.search += 1;
         self.searching = true;
@@ -777,6 +813,7 @@ impl App {
         let item = item.clone();
         let client = self.client.clone();
         let pseudo = pseudo.clone();
+        let lang = self.lang.clone();
         // A stream rather than a `Task::perform`, because a rate-limited search has something to
         // say before it finishes: the panel shows the wait while the worker sits it out.
         Task::stream(iced::stream::channel(4, async move |mut output| {
@@ -785,7 +822,7 @@ impl App {
                 let _ = reports.try_send(Message::TradeNotice(search, notice));
             };
             let rate_client = client.clone();
-            let result = price_check(client, item, choices, properties, pseudo, notice).await;
+            let result = price_check(client, item, choices, properties, pseudo, lang, notice).await;
             // The answer goes to the panel first: the rate only changes how the median line reads,
             // so a slow or refused exchange must not hold the price back.
             let league = result.as_ref().ok().map(|outcome| outcome.league.clone());
@@ -892,7 +929,7 @@ impl App {
                     if !(row.searchable && row.include) {
                         continue;
                     }
-                    if let Ok(Some(min)) = bound(&row.min, &row.label) {
+                    if let Ok(Some(min)) = bound(&row.min, &row.label, &self.lang) {
                         row.min = bound_text(Some(loosened(min)));
                     }
                 }
@@ -927,7 +964,7 @@ impl App {
                 Task::perform(copy_text(host, captured.text.clone()), |()| Message::Copied)
             }
             Message::Copied => {
-                self.notice = Some(String::from("Item text copied"));
+                self.notice = Some(self.lang.text("pt.copied"));
                 self.notice_is_error = false;
                 Task::none()
             }
@@ -960,6 +997,15 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok(captured) => {
+                        // The item text names the client language, so the panel's chrome can speak
+                        // it too — unless the player pinned a language with `PT_LANG`.
+                        if !self.lang_forced {
+                            let lang = lang::cached(captured.language);
+                            if lang.code() != self.lang.code() {
+                                self.lang = lang;
+                                lang::set_current(self.lang.clone());
+                            }
+                        }
                         let parsed = parse_item(&captured.text, captured.language);
                         self.capture_error = match &parsed {
                             Ok(_) => None,
@@ -969,7 +1015,7 @@ impl App {
                             && let Ok(data) = game_data(captured.language)
                         {
                             let (stats, pseudo) = pt_trade::default_choices(item, &data);
-                            self.filters = filter_rows(item, stats, &pseudo);
+                            self.filters = filter_rows(item, stats, &pseudo, &self.lang);
                             self.pseudo = pseudo;
                             // A new item starts with the filters as the site would search them.
                             self.filters_open = false;
@@ -1009,9 +1055,7 @@ impl App {
                     return Task::none();
                 }
                 let pt_trade::Notice::RateLimited { wait_seconds } = notice;
-                self.notice = Some(format!(
-                    "Rate limited by the trade site: waiting {wait_seconds} s, then one retry"
-                ));
+                self.notice = Some(self.lang.f1("pt.rate_limited_wait", wait_seconds));
                 self.notice_is_error = false;
                 self.notice_is_wait = true;
                 Task::none()
@@ -1025,8 +1069,8 @@ impl App {
                 if let Some(url) = url {
                     self.notice = Some(
                         match std::process::Command::new("xdg-open").arg(url).spawn() {
-                            Ok(_) => String::from("Opened the trade site in the browser"),
-                            Err(error) => format!("Cannot open a browser: {error}"),
+                            Ok(_) => self.lang.text("pt.opened"),
+                            Err(error) => self.lang.f1("pt.open_failed", error),
                         },
                     );
                     self.notice_is_error = false;
@@ -1110,7 +1154,7 @@ impl App {
             );
         }
 
-        content = content.push(text(HINT).size(10).color(DIM));
+        content = content.push(text(self.lang.text("pt.hint")).size(10).color(DIM));
 
         container(content.spacing(SPACING as f32))
             .width(Length::Fill)
@@ -1214,9 +1258,9 @@ impl App {
 
     fn title_height(&self) -> i32 {
         let name = match &self.parsed {
-            Some(Ok(item)) => item.name.as_str(),
-            Some(Err(_)) => "Unreadable item",
-            None => "No item captured",
+            Some(Ok(item)) => item.name.clone(),
+            Some(Err(_)) => self.lang.text("pt.unreadable"),
+            None => self.lang.text("pt.no_item"),
         };
         // Roughly 44 characters fit on one line of the 17px title inside the content column.
         let lines = name.chars().count().div_ceil(44).clamp(1, 3) as i32;
@@ -1293,7 +1337,7 @@ impl App {
         let mut lines = 1;
         let mut line_width = 0.0;
         for row in active {
-            let width = chip_text(row).chars().count() as f32 * 6.1 + 18.0;
+            let width = chip_text(row, &self.lang).chars().count() as f32 * 6.1 + 18.0;
             if line_width > 0.0 && line_width + width > CONTENT_WIDTH {
                 lines += 1;
                 line_width = 0.0;
@@ -1306,24 +1350,25 @@ impl App {
     fn title_view(&self) -> Element<'_, Message> {
         let (name, subtitle) = match &self.parsed {
             Some(Ok(item)) => {
+                let hint = self
+                    .lang
+                    .category_hint(item.rarity, item.category.as_deref());
                 let subtitle = match &item.base_type {
-                    Some(base) if base != &item.name => {
-                        format!("{} · {base}", item.category_hint())
-                    }
-                    _ => item.category_hint(),
+                    Some(base) if base != &item.name => format!("{hint} · {base}"),
+                    _ => hint,
                 };
                 (item.name.clone(), subtitle)
             }
             Some(Err(_)) => (
-                String::from("Unreadable item"),
-                String::from("the copied text is not an item the parser knows"),
+                self.lang.text("pt.unreadable"),
+                self.lang.text("pt.unreadable_hint"),
             ),
             None => (
-                String::from("No item captured"),
+                self.lang.text("pt.no_item"),
                 if self.connection_error.is_some() {
-                    String::from("Path of Exile window not found")
+                    self.lang.text("pt.no_window")
                 } else {
-                    String::from("hover an item in game and press Ctrl+D")
+                    self.lang.text("pt.hover_hint")
                 },
             ),
         };
@@ -1356,17 +1401,23 @@ impl App {
         let inner: Element<'_, Message> = match &self.trade {
             TradeState::Idle if self.searching => row![
                 text("●").size(8).color(ACCENT),
-                text("Searching the trade site…").size(12).color(MUTED),
+                text(self.lang.text("pt.searching")).size(12).color(MUTED),
             ]
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .into(),
-            TradeState::Idle => text("Not searched yet").size(12).color(DIM).into(),
+            TradeState::Idle => text(self.lang.text("pt.not_searched"))
+                .size(12)
+                .color(DIM)
+                .into(),
             TradeState::Failed(error) => column![
                 row![
-                    text("Search failed").size(12).font(SEMIBOLD).color(DANGER),
+                    text(self.lang.text("pt.search_failed"))
+                        .size(12)
+                        .font(SEMIBOLD)
+                        .color(DANGER),
                     space().width(Length::Fill),
-                    button(text("Retry").size(11).color(TEXT))
+                    button(text(self.lang.text("Retry")).size(11).color(TEXT))
                         .padding([4, 10])
                         .style(button_secondary)
                         .on_press(Message::Refresh),
@@ -1396,7 +1447,7 @@ impl App {
                         text(match (cheapest, preferred) {
                             (Some(listing), Some(offer)) =>
                                 format!("{} {}", rate_text(listing.rate()), offer.have),
-                            _ => String::from("No offers"),
+                            _ => self.lang.text("pt.no_offers"),
                         })
                         .size(30)
                         .font(MONO)
@@ -1406,23 +1457,30 @@ impl App {
                     ]
                     .align_y(iced::Alignment::Center),
                     text(match (cheapest, preferred) {
-                        (Some(_), Some(offer)) => {
-                            format!("per {} · {} offers", item, offer.listings.len())
-                        }
-                        _ => String::from("nothing matched on the exchange"),
+                        (Some(_), Some(offer)) => format!(
+                            "{} · {}",
+                            self.lang.f1("pt.per", item),
+                            self.lang.count("pt.offers", offer.listings.len() as u64)
+                        ),
+                        _ => self.lang.text("pt.nothing_matched"),
                     })
                     .size(11)
                     .color(MUTED),
                     text(match other {
                         Some((listing, offer)) => format!(
-                            "or {} {} per {} · {} offers · {}",
+                            "{} {} {} {} · {} · {}",
+                            self.lang.text("pt.or"),
                             rate_text(listing.rate()),
                             offer.have,
-                            item,
-                            outcome.total,
+                            self.lang.f1("pt.per", item),
+                            self.lang.count("pt.offers", outcome.total as u64),
                             outcome.league
                         ),
-                        None => format!("{} offers · {}", outcome.total, outcome.league),
+                        None => format!(
+                            "{} · {}",
+                            self.lang.count("pt.offers", outcome.total as u64),
+                            outcome.league
+                        ),
                     })
                     .size(10)
                     .color(DIM)
@@ -1433,11 +1491,11 @@ impl App {
             }
             TradeState::Ready(outcome) => {
                 let cheapest = outcome.listings.iter().find_map(|listing| listing.price());
-                let median = median_text(outcome, cached_divine_rate(&outcome.league));
+                let median = median_text(&self.lang, outcome, cached_divine_rate(&outcome.league));
 
                 column![
                     row![
-                        text(cheapest.unwrap_or_else(|| String::from("No price")))
+                        text(cheapest.unwrap_or_else(|| self.lang.text("pt.no_price")))
                             .size(30)
                             .font(MONO)
                             .color(TEXT),
@@ -1446,10 +1504,14 @@ impl App {
                     ]
                     .align_y(iced::Alignment::Center),
                     text(median).size(11).color(MUTED),
-                    text(format!("{} listings · {}", outcome.total, outcome.league))
-                        .size(10)
-                        .color(DIM)
-                        .wrapping(Wrapping::Word),
+                    text(self.lang.count_with(
+                        "pt.listings",
+                        outcome.total as u64,
+                        &outcome.league,
+                    ))
+                    .size(10)
+                    .color(DIM)
+                    .wrapping(Wrapping::Word),
                 ]
                 .spacing(2)
                 .into()
@@ -1468,7 +1530,7 @@ impl App {
         if self.searching {
             row![
                 text("●").size(7).color(ACCENT),
-                text("updating").size(9).color(DIM),
+                text(self.lang.text("pt.updating")).size(9).color(DIM),
             ]
             .spacing(4)
             .align_y(iced::Alignment::Center)
@@ -1488,15 +1550,15 @@ impl App {
             return None;
         };
 
-        let mut block = column![text("Cheapest listings").size(10).color(DIM)].spacing(6);
+        let mut block = column![text(self.lang.text("pt.cheapest")).size(10).color(DIM)].spacing(6);
         if outcome.listings.is_empty() {
             block = block.push(
                 column![
-                    text("Nothing matches these filters").size(12).color(MUTED),
-                    text("Switch a filter off or widen a bound")
-                        .size(10)
-                        .color(DIM),
-                    button("Widen bounds 20%")
+                    text(self.lang.text("pt.nothing_matches"))
+                        .size(12)
+                        .color(MUTED),
+                    text(self.lang.text("pt.widen_hint")).size(10).color(DIM),
+                    button(text(self.lang.text("pt.widen")))
                         .padding([5, 10])
                         .style(button_secondary)
                         .on_press(Message::LoosenFilters),
@@ -1512,7 +1574,7 @@ impl App {
                             .font(MONO)
                             .color(TEXT)
                             .width(Length::Fixed(150.0)),
-                        text(listing.listed().unwrap_or_default())
+                        text(self.lang.age(listing.age_seconds()))
                             .size(10)
                             .color(age_color(listing.age_seconds())),
                         space().width(Length::Fill),
@@ -1528,18 +1590,23 @@ impl App {
     /// The exchange offers, grouped by the currency they pay. Both buckets are shown so the
     /// player can compare the same stackable in chaos and in divine without another search.
     fn bulk_listings_view(&self, outcome: &BulkOutcome) -> Element<'_, Message> {
-        let mut block = column![text("Best offers").size(10).color(DIM)].spacing(6);
+        let mut block =
+            column![text(self.lang.text("pt.best_offers")).size(10).color(DIM)].spacing(6);
         if outcome.offers.is_empty() {
             block = block.push(
                 column![
-                    text("No exchange offers").size(12).color(MUTED),
-                    text("Try Refresh in a moment").size(10).color(DIM),
+                    text(self.lang.text("pt.no_exchange")).size(12).color(MUTED),
+                    text(self.lang.text("pt.try_refresh")).size(10).color(DIM),
                 ]
                 .spacing(6),
             );
         } else {
             for offer in &outcome.offers {
-                block = block.push(text(format!("paying {}", offer.have)).size(10).color(DIM));
+                block = block.push(
+                    text(self.lang.f1("pt.paying", &offer.have))
+                        .size(10)
+                        .color(DIM),
+                );
                 for listing in offer.listings.iter().take(BULK_LISTINGS_SHOWN) {
                     block = block.push(
                         row![
@@ -1549,15 +1616,15 @@ impl App {
                                 .color(TEXT)
                                 .width(Length::Fixed(150.0)),
                             text(format!(
-                                "{} / {} · stock {}",
+                                "{} / {} · {}",
                                 amount_text(listing.pay),
                                 amount_text(listing.receive),
-                                listing.stock
+                                self.lang.f1("pt.stock", listing.stock)
                             ))
                             .size(10)
                             .color(MUTED),
                             space().width(Length::Fill),
-                            text(listing.listed().unwrap_or_default())
+                            text(self.lang.age(listing.age_seconds()))
                                 .size(10)
                                 .color(age_color(listing.age_seconds())),
                         ]
@@ -1589,12 +1656,19 @@ impl App {
         let header = button(
             row![
                 text(if open { "▾" } else { "▸" }).size(10).color(DIM),
-                text("Filters")
+                text(self.lang.text("pt.filters"))
                     .size(11)
                     .color(if open { TEXT } else { MUTED }),
-                text(format!("{active} active")).size(10).color(ACCENT),
+                text(self.lang.f1("pt.active", active))
+                    .size(10)
+                    .color(ACCENT),
                 space().width(Length::Fill),
-                text(if open { "hide" } else { "edit" }).size(10).color(DIM),
+                text(
+                    self.lang
+                        .text(if open { "widget.hide" } else { "widget.edit" })
+                )
+                .size(10)
+                .color(DIM),
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center)
@@ -1608,7 +1682,7 @@ impl App {
         let body: Element<'_, Message> = if open {
             let mut rows = column![].spacing(4);
             for (index, row) in self.filters.iter().enumerate() {
-                rows = rows.push(filter_row(index, row));
+                rows = rows.push(filter_row(index, row, &self.lang));
             }
             scrollable(rows)
                 .height(Length::Fixed(self.filters_scroll_height()))
@@ -1619,16 +1693,21 @@ impl App {
                 .iter()
                 .filter(|row| row.searchable && row.include)
                 .map(|row| {
-                    button(text(chip_text(row)).size(10).font(MONO).color(ACCENT))
-                        .padding([3, 8])
-                        .style(button_chip)
-                        .on_press(Message::ToggleFilters)
-                        .into()
+                    button(
+                        text(chip_text(row, &self.lang))
+                            .size(10)
+                            .font(MONO)
+                            .color(ACCENT),
+                    )
+                    .padding([3, 8])
+                    .style(button_chip)
+                    .on_press(Message::ToggleFilters)
+                    .into()
                 })
                 .collect();
 
             if chips.is_empty() {
-                text("No filters are switched on")
+                text(self.lang.text("pt.no_filters"))
                     .size(10)
                     .color(DIM)
                     .into()
@@ -1649,25 +1728,25 @@ impl App {
         row![
             button(
                 text(if self.busy {
-                    "Capturing…"
+                    self.lang.text("pt.capturing")
                 } else {
-                    "Capture  Ctrl+D"
+                    self.lang.text("pt.capture")
                 })
                 .size(12)
             )
             .padding([8, 16])
             .style(button_primary)
             .on_press_maybe(can_capture.then_some(Message::Capture)),
-            button("Refresh")
+            button(text(self.lang.text("Refresh")))
                 .padding([7, 12])
                 .style(button_secondary)
                 .on_press_maybe(can_search.then_some(Message::Refresh)),
-            button("Open in browser")
+            button(text(self.lang.text("pt.open_browser")))
                 .padding([7, 12])
                 .style(button_secondary)
                 .on_press_maybe(can_open.then_some(Message::OpenSearch)),
             space().width(Length::Fill),
-            button("Copy text")
+            button(text(self.lang.text("pt.copy_text")))
                 .padding([7, 12])
                 .style(button_secondary)
                 .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured)),
@@ -1704,7 +1783,7 @@ impl App {
                     );
                 }
                 card = card.push(
-                    button("Try again")
+                    button(text(self.lang.text("pt.try_again")))
                         .padding([5, 10])
                         .style(button_secondary)
                         .on_press(Message::Reconnect),
@@ -1712,7 +1791,7 @@ impl App {
             }
             _ if self.capture_error.is_some() => {
                 card = card.push(
-                    text("nothing was copied: hover an item in the game, then try again")
+                    text(self.lang.text("pt.nothing_copied"))
                         .size(10)
                         .color(DIM)
                         .wrapping(Wrapping::Word),
@@ -1720,7 +1799,7 @@ impl App {
             }
             _ => {
                 card = card.push(
-                    text("the game has to run borderless for the overlay to sit on top")
+                    text(self.lang.text("pt.borderless"))
                         .size(10)
                         .color(DIM)
                         .wrapping(Wrapping::Word),
@@ -1778,12 +1857,17 @@ fn lock(host: &Arc<Mutex<Host>>) -> MutexGuard<'_, Host> {
 
 /// The rows a fresh capture starts with: every printed line and every pseudo total, with the bounds
 /// the site's preset would search.
-fn filter_rows(item: &Item, stats: Vec<StatChoice>, pseudo: &[PseudoChoice]) -> Vec<FilterRow> {
+fn filter_rows(
+    item: &Item,
+    stats: Vec<StatChoice>,
+    pseudo: &[PseudoChoice],
+    lang: &Lang,
+) -> Vec<FilterRow> {
     let properties = pt_trade::property_choices(item)
         .into_iter()
         .map(|choice| FilterRow {
             kind: RowKind::Property(choice.kind),
-            label: sentence_case(choice.kind.label()),
+            label: sentence_case(&lang.property(choice.kind)),
             searchable: true,
             include: choice.include,
             ranged: true,
@@ -1824,13 +1908,13 @@ fn filter_rows(item: &Item, stats: Vec<StatChoice>, pseudo: &[PseudoChoice]) -> 
 type Choices = (Vec<StatChoice>, Vec<PropertyChoice>, Vec<PseudoChoice>);
 
 /// The panel's rows as the choices the query builder takes.
-fn choices_of(rows: &[FilterRow], pseudo: &[PseudoChoice]) -> Result<Choices, String> {
+fn choices_of(rows: &[FilterRow], pseudo: &[PseudoChoice], lang: &Lang) -> Result<Choices, String> {
     let mut stats = Vec::new();
     let mut properties = Vec::new();
     let mut totals = Vec::new();
     for row in rows {
-        let min = bound(&row.min, &row.label)?;
-        let max = bound(&row.max, &row.label)?;
+        let min = bound(&row.min, &row.label, lang)?;
+        let max = bound(&row.max, &row.label, lang)?;
         match row.kind {
             RowKind::Stat { modifier, stat } => stats.push(StatChoice {
                 modifier,
@@ -1862,14 +1946,14 @@ fn choices_of(rows: &[FilterRow], pseudo: &[PseudoChoice]) -> Result<Choices, St
 }
 
 /// An empty field means "no bound"; anything else has to be a number.
-fn bound(text: &str, label: &str) -> Result<Option<f64>, String> {
+fn bound(text: &str, label: &str, lang: &Lang) -> Result<Option<f64>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
     }
     text.parse::<f64>()
         .map(Some)
-        .map_err(|_| format!("{text:?} is not a number: {label}"))
+        .map_err(|_| lang.f2("pt.not_a_number", format!("{text:?}"), label))
 }
 
 fn bound_text(value: Option<f64>) -> String {
@@ -1885,7 +1969,7 @@ fn loosened(min: f64) -> f64 {
 
 /// One filter line. A long stat name gets its own line so the bounds never squeeze the text or fall
 /// outside the panel; a short one keeps the bounds next to it to save vertical space.
-fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
+fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'a, Message> {
     let marker: Element<'_, Message> = if row.searchable {
         checkbox(row.include)
             .size(15)
@@ -1919,7 +2003,7 @@ fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
             marker,
             label(),
             space().width(Length::Fill),
-            text("not searchable on the trade site").size(9).color(DIM),
+            text(lang.text("pt.not_searchable")).size(9).color(DIM),
         ]
         .spacing(6)
         .align_y(iced::Alignment::Center)
@@ -1934,11 +2018,11 @@ fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
             .into();
     }
 
-    let valid_min = bound(&row.min, &row.label).is_ok();
-    let valid_max = bound(&row.max, &row.label).is_ok();
+    let valid_min = bound(&row.min, &row.label, lang).is_ok();
+    let valid_max = bound(&row.max, &row.label, lang).is_ok();
     let bounds = || {
         row![
-            text("min").size(9).color(DIM),
+            text(lang.text("min")).size(9).color(DIM),
             text_input("", &row.min)
                 .size(11)
                 .padding([4, 6])
@@ -1946,7 +2030,7 @@ fn filter_row(index: usize, row: &FilterRow) -> Element<'_, Message> {
                 .style(input_style(valid_min))
                 .on_input(move |text| Message::BoundChanged(index, false, text))
                 .on_submit(Message::ApplyFilters),
-            text("max").size(9).color(DIM),
+            text(lang.text("max")).size(9).color(DIM),
             text_input("", &row.max)
                 .size(11)
                 .padding([4, 6])
@@ -1992,9 +2076,9 @@ fn filter_row_height(row: &FilterRow) -> f32 {
 }
 
 /// The chip text for an active filter: the stat's name and the bound it is searched with.
-fn chip_text(row: &FilterRow) -> String {
+fn chip_text(row: &FilterRow, lang: &Lang) -> String {
     let label = match row.kind {
-        RowKind::Property(kind) => kind.short_label().to_owned(),
+        RowKind::Property(kind) => lang.property_short(kind),
         RowKind::Stat { .. } | RowKind::Pseudo { .. } => stat_name(&row.label),
     };
     let label = shorten(&label, 26);
@@ -2052,25 +2136,25 @@ fn shorten(text: &str, limit: usize) -> String {
 /// market readable. The number is quoted in chaos so items priced in different currencies can be
 /// compared, and a divine equivalent is added once it reaches one divine, because "2 divine" reads
 /// better than "360 chaos".
-fn median_text(outcome: &SearchOutcome, rate: Option<f64>) -> String {
+fn median_text(lang: &Lang, outcome: &SearchOutcome, rate: Option<f64>) -> String {
     if let Some(rate) = rate
         && rate.is_finite()
         && rate > 0.0
         && let Some(chaos) = outcome.median_chaos(rate)
     {
         return if chaos >= rate {
-            format!(
-                "~{} chaos median ({} divine)",
+            lang.f2(
+                "pt.median_chaos_divine",
                 amount_text(chaos),
-                amount_text(chaos / rate)
+                amount_text(chaos / rate),
             )
         } else {
-            format!("~{} chaos median", amount_text(chaos))
+            lang.f1("pt.median_chaos", amount_text(chaos))
         };
     }
 
     match outcome.median_price() {
-        Some((amount, currency)) => format!("~{} {} median", amount_text(amount), currency),
+        Some((amount, currency)) => lang.f2("pt.median", amount_text(amount), currency),
         // Too few listings of one currency to say anything useful; the count line already tells the
         // player how thin the market is.
         None => String::new(),
@@ -2290,6 +2374,7 @@ async fn price_check(
     choices: Vec<StatChoice>,
     properties: Vec<PropertyChoice>,
     pseudo: Vec<PseudoChoice>,
+    lang: Lang,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
@@ -2297,7 +2382,7 @@ async fn price_check(
         let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo);
         client
             .price_check_notified(&league, &request, &mut notice)
-            .map_err(|error| error_text(&error))
+            .map_err(|error| error_text(&error, &lang))
     })
     .await
     .and_then(|result| result)
@@ -2307,13 +2392,14 @@ async fn price_check(
 async fn bulk_check(
     client: pt_trade::Client,
     request: pt_trade::ExchangeRequest,
+    lang: Lang,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<BulkOutcome, String> {
     run_blocking(move || {
         let league = search_league(&client)?;
         client
             .exchange_notified(&league, &request, &mut notice)
-            .map_err(|error| error_text(&error))
+            .map_err(|error| error_text(&error, &lang))
     })
     .await
     .and_then(|result| result)
@@ -2331,18 +2417,14 @@ async fn rate_check(client: pt_trade::Client, league: String) -> Option<f64> {
 
 /// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
 /// answer whose wait time matters, so it is spelled out instead of being retried silently.
-fn error_text(error: &pt_trade::Error) -> String {
+fn error_text(error: &pt_trade::Error, lang: &Lang) -> String {
     match error {
         pt_trade::Error::RateLimited {
             retry_after: Some(seconds),
-        } => format!("Rate limited: try again in {seconds} s"),
-        pt_trade::Error::RateLimited { retry_after: None } => {
-            String::from("Rate limited: wait a minute before trying again")
-        }
+        } => lang.f1("pt.rate_limited_in", seconds),
+        pt_trade::Error::RateLimited { retry_after: None } => lang.text("pt.rate_limited"),
         pt_trade::Error::Network(_) => error.to_string(),
-        pt_trade::Error::Api { code, message } => {
-            format!("The trade site answered {code}: {message}")
-        }
+        pt_trade::Error::Api { code, message } => lang.f2("pt.api_error", code, message),
         _ => error.to_string(),
     }
 }
@@ -2416,12 +2498,12 @@ mod tests {
             priced(1.0, "divine"),
         ]);
         assert_eq!(
-            median_text(&mixed, Some(180.0)),
+            median_text(&Lang::english(), &mixed, Some(180.0)),
             "~180 chaos median (1 divine)"
         );
 
         // Without the rate there are not three comparable prices, so there is no median line.
-        assert_eq!(median_text(&mixed, None), "");
+        assert_eq!(median_text(&Lang::english(), &mixed, None), "");
 
         // The fallback percent-style median still works in one currency.
         let divines = market(vec![
@@ -2429,9 +2511,12 @@ mod tests {
             priced(2.0, "divine"),
             priced(4.0, "divine"),
         ]);
-        assert_eq!(median_text(&divines, None), "~2 divine median");
         assert_eq!(
-            median_text(&divines, Some(180.0)),
+            median_text(&Lang::english(), &divines, None),
+            "~2 divine median"
+        );
+        assert_eq!(
+            median_text(&Lang::english(), &divines, Some(180.0)),
             "~360 chaos median (2 divine)"
         );
     }
@@ -2444,7 +2529,7 @@ mod tests {
             priced(12.0, "chaos"),
         ]);
         // Only two listings are in a currency the rate converts, which is not a market.
-        assert_eq!(median_text(&thin, Some(180.0)), "");
+        assert_eq!(median_text(&Lang::english(), &thin, Some(180.0)), "");
 
         let alchemy = market(vec![
             priced(10.0, "chaos"),
@@ -2453,8 +2538,14 @@ mod tests {
             priced(3.0, "alchemy"),
         ]);
         // A zero or nonsensical rate must not produce a division by zero or a fake median.
-        assert_eq!(median_text(&alchemy, Some(0.0)), "~12 chaos median");
-        assert_eq!(median_text(&alchemy, Some(f64::NAN)), "~12 chaos median");
+        assert_eq!(
+            median_text(&Lang::english(), &alchemy, Some(0.0)),
+            "~12 chaos median"
+        );
+        assert_eq!(
+            median_text(&Lang::english(), &alchemy, Some(f64::NAN)),
+            "~12 chaos median"
+        );
     }
 
     #[test]

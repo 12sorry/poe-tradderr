@@ -426,6 +426,33 @@ fn a_total_takes_the_place_of_the_lines_it_sums() {
     assert!(pseudo.is_empty(), "{pseudo:#?}");
 }
 
+/// The label comes from the snapshot's printed matcher, not from the English trade reference: a
+/// Russian client reads its own words on the total and on the influence rows.
+#[test]
+fn pseudo_labels_speak_the_client_language() {
+    let Some((data, ring)) = item("ru", "rare_ring.txt") else {
+        return;
+    };
+    let (_, pseudo) = pt_trade::default_choices(&ring, &data);
+    let label = |id: &str| {
+        pseudo
+            .iter()
+            .find(|choice| choice.id == id)
+            .map(|choice| choice.label.as_str())
+            .unwrap_or_default()
+    };
+
+    let elemental = label("pseudo.pseudo_total_elemental_resistance");
+    assert_eq!(elemental, "Всего +137% сопротивления стихиям");
+    assert_eq!(
+        label("pseudo.pseudo_total_life"),
+        "Всего +72 к максимуму здоровья"
+    );
+    // Influences use the same printed matcher, but the Russian fixture keeps the English
+    // "Shaper Item" line and therefore parses no influence at all; the total above covers the
+    // code path both kinds of row share.
+}
+
 /// A bound of `None` means "do not filter on this end", not "the printed value".
 /// A crafted or fractured line prints the same text as an explicit one; only the advanced header
 /// says which id family it belongs to, and the query has to follow it.

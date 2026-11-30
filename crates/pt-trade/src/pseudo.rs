@@ -10,7 +10,7 @@
 //! the total and every line at once would only find the rare that rolled all of them, and no two
 //! rares roll alike. The lines stay in the panel, switched off, so they can be turned back on.
 
-use pt_data::Data;
+use pt_data::{Data, Stat};
 use pt_item::{Influence, Item, Rarity, Roll};
 
 use crate::query::default_range;
@@ -162,7 +162,7 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
         };
         choices.push(PseudoChoice {
             id: id.clone(),
-            label: reference.to_owned(),
+            label: printed(pseudo).to_owned(),
             sources: Vec::new(),
             include: false,
             min: None,
@@ -254,7 +254,7 @@ fn total(
     let (min, max) = default_range(roll, pseudo.better, item.rarity);
     choices.push(PseudoChoice {
         id: id.clone(),
-        label: print(&pseudo.ref_name, value, pseudo.dp),
+        label: print(printed(pseudo), value, pseudo.dp),
         sources,
         include,
         min,
@@ -271,6 +271,17 @@ fn elements_of(reference: &str) -> Option<&'static [Element]> {
 
 /// Puts the sum into the stat's printed shape: `+#% total Elemental Resistance` becomes
 /// `+137% total Elemental Resistance`.
+/// The stat as the game writes it, in the client's language: the first matcher is the printed form
+/// with `#` where the roll goes, and the snapshot is per-language. The trade reference name is only
+/// a fallback for a stat whose matcher list is empty.
+fn printed(stat: &Stat) -> &str {
+    stat.matchers
+        .first()
+        .map(|matcher| matcher.string.trim())
+        .filter(|text| !text.is_empty())
+        .unwrap_or(&stat.ref_name)
+}
+
 fn print(reference: &str, value: f64, dp: bool) -> String {
     let number = if dp {
         format!("{value:.1}")

@@ -2602,6 +2602,7 @@ dependencies = [
  "pt-host",
  "pt-item",
  "pt-trade",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]
