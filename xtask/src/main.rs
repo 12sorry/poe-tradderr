@@ -192,17 +192,29 @@ fn dev(args: Vec<String>) -> anyhow::Result<()> {
 
     stop_running();
 
-    let mut child = spawn_detached(&binary, &app_args)?;
+    let (mut child, stderr) = spawn_detached(&binary, &app_args)?;
     // A bad `--preview` file or a missing display kills the app before its log is open, and a
     // detached process that dies silently looks like a successful launch. Give startup a moment and
-    // report the exit instead.
+    // report what it printed instead.
     let deadline = Instant::now() + Duration::from_millis(2_000);
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
-            bail!("{} exited during startup ({status})", binary.display());
+            let text = fs::read_to_string(&stderr).unwrap_or_default();
+            let _ = fs::remove_file(&stderr);
+            if text.trim().is_empty() {
+                bail!("{} exited during startup ({status})", binary.display());
+            }
+            bail!(
+                "{} exited during startup ({status}):\n{}",
+                binary.display(),
+                text.trim_end()
+            );
         }
         sleep(Duration::from_millis(50));
     }
+    // The app logs to its own file; this one only existed to explain a failed startup. Removing
+    // the path now (the child keeps its descriptor) means no leftover file per run.
+    let _ = fs::remove_file(&stderr);
     println!("started {} (pid {})", binary.display(), child.id());
     launcher(&binary);
     println!(
@@ -294,29 +306,42 @@ fn build(debug: bool) -> anyhow::Result<PathBuf> {
 
 /// Starts the overlay in its own session, so it outlives the shell that ran `xtask dev` — the
 /// overlay is a tray app, not a foreground command.
-fn spawn_detached(binary: &Path, args: &[String]) -> anyhow::Result<Child> {
+///
+/// Its stderr goes to a temporary file rather than to this terminal: the overlay outlives the
+/// command, and an inherited terminal would keep printing price-check lines into the shell (and
+/// keep a shell pipeline open forever). The file is read back only when the app dies during
+/// startup, which is the case its early errors are about.
+fn spawn_detached(binary: &Path, args: &[String]) -> anyhow::Result<(Child, PathBuf)> {
+    let stderr_path =
+        std::env::temp_dir().join(format!("poetradderr-dev-{}.log", std::process::id()));
+    let stderr = fs::File::create(&stderr_path)
+        .with_context(|| format!("create {}", stderr_path.display()))?;
+
     let mut command = Command::new("setsid");
     command
         .arg(binary)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        // Startup errors before the log file is open are the ones that need a terminal.
-        .stderr(Stdio::inherit());
-    match command.spawn() {
-        Ok(child) => Ok(child),
+        .stderr(Stdio::from(stderr));
+    let child = match command.spawn() {
+        Ok(child) => child,
         // `setsid` is util-linux, present on every desktop Linux; without it the overlay still
         // starts, it just shares the terminal's session.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Command::new(binary)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::from(
+                fs::File::create(&stderr_path)
+                    .with_context(|| format!("create {}", stderr_path.display()))?,
+            ))
             .process_group(0)
             .spawn()
-            .with_context(|| format!("start {}", binary.display())),
-        Err(error) => Err(error).with_context(|| format!("start {}", binary.display())),
-    }
+            .with_context(|| format!("start {}", binary.display()))?,
+        Err(error) => return Err(error).with_context(|| format!("start {}", binary.display())),
+    };
+    Ok((child, stderr_path))
 }
 
 /// Stops the copy that owns the overlay, so the new build can claim it.
