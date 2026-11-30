@@ -165,9 +165,10 @@ cargo xt check                 # fmt --check, clippy --all-targets, tests
 
 `cargo xt dev` is not the same as `cargo run -p poetradderr`. It stops the running copy first, because a second
 launch only toggles the panel of the first one and would keep showing the old code; and it starts the app in its own
-session, so closing the terminal leaves the overlay running. It ends by naming the binary a launcher click starts
-(`launcher: /home/boss/.local/bin/poetradderr`), which is the quickest way to notice that the launcher is still on a
-copied build.
+session, so closing the terminal leaves the overlay running. The overlay writes to its log file, not to the shell
+that started it, and if it dies during startup the command prints what it said. It ends by naming the binary a
+launcher click starts (`launcher: /home/boss/.local/bin/poetradderr`), which is the quickest way to notice that the
+launcher is still on a copied build.
 
 `cargo xt preview` is the layout workbench: it follows a saved item through parse and view without the game, and it
 writes to the terminal instead of the shared log file, so it cannot rotate the log of the overlay that is running.
