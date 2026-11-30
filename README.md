@@ -33,6 +33,7 @@ The overlay therefore needs no XWayland, no `--ozone-platform` hacks and no full
 
 ```shell
 cargo build
+cargo xt dev                      # rebuild and restart the overlay (see "While developing")
 cargo run -p poetradderr          # overlay + tray icon
 cargo run -p poetradderr -- --status        # print the game window it found
 cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
@@ -87,12 +88,14 @@ overrides the location; otherwise `./data`, `data/` next to the executable, `<pr
 ```shell
 packaging/install.sh                    # binary + icon + desktop entry in ~/.local, data copied
 packaging/install.sh --link             # the same, but data is a symlink to this checkout
+packaging/install.sh --dev              # the same, but the binary links to target/release
 PREFIX=/usr/local sudo packaging/install.sh
 ```
 
 After that "Poe Traderr" shows up in the launcher with a tray-worthy icon, and `poetradderr` runs from anywhere.
 Re-running the script is the update path; `--link` avoids copying 17 MB of game data every time `cargo data-sync`
-pulls a new league.
+pulls a new league. `--dev` goes one step further and links the binary itself: from then on a launcher click runs
+whatever `cargo build --release` last produced, so a fixed panel cannot hide behind an old copy in `~/.local/bin`.
 
 A launcher click starts the app without a terminal, so its output goes to a log instead:
 `~/.local/state/poe-tradderr/poetradderr.log` (the previous run is kept as `.log.1`). `PT_LOG=<path>` writes
@@ -149,6 +152,27 @@ crates/pt-trade   trade site: search query body, league picker, search + fetch
 xtask             build/data tasks (cargo xtask ...)
 data              game data, gitignored, fetched by `cargo data-sync`
 ```
+
+## While developing
+
+```shell
+packaging/install.sh --dev     # once: the launcher entry points at target/release
+cargo xt dev                   # rebuild, replace the running overlay with the new build
+cargo xt dev --debug           # the same, with the faster debug build
+cargo xt preview item.txt ru   # draw the panel for a saved item, in this terminal
+cargo xt check                 # fmt --check, clippy --all-targets, tests
+```
+
+`cargo xt dev` is not the same as `cargo run -p poetradderr`. It stops the running copy first, because a second
+launch only toggles the panel of the first one and would keep showing the old code; and it starts the app in its own
+session, so closing the terminal leaves the overlay running. It ends by naming the binary a launcher click starts
+(`launcher: /home/boss/.local/bin/poetradderr`), which is the quickest way to notice that the launcher is still on a
+copied build.
+
+`cargo xt preview` is the layout workbench: it follows a saved item through parse and view without the game, and it
+writes to the terminal instead of the shared log file, so it cannot rotate the log of the overlay that is running.
+Close the panel (or `Ctrl+C`) to end it. `cargo xt dev -- --preview item.txt ru` does the same but detached, which is
+handy when the panel should stay up while the log is tailed.
 
 ## Tests
 
