@@ -232,10 +232,17 @@ pub struct StatChoice {
 pub fn default_choices(item: &Item, data: &Data) -> (Vec<StatChoice>, Vec<PseudoChoice>) {
     let pseudo = pseudo_choices(item, data);
     let mut stats = stat_choices(item);
-    // A line that feeds a switched-on total is switched off, because the total asks for the sum
-    // across every line: the search would otherwise demand that this exact rare sold again. A
-    // total that is off by default (the single-element totals) leaves its lines alone.
     for choice in &mut stats {
+        // Upstream's default preset, mirrored: a plain `Ctrl+C` never says which tier a roll is,
+        // and asking for every explicit line at the item's own roll only finds listings that
+        // rolled all of them — usually none, which is the "No price" dead end. Implicits, crafts
+        // and fractures stay on: they are the part that makes a base worth something.
+        if item.mods[choice.modifier].kind == ModifierType::Explicit {
+            choice.include = false;
+        }
+        // A line that feeds a switched-on total is switched off, because the total asks for the sum
+        // across every line: the search would otherwise demand that this exact rare sold again. A
+        // total that is off by default (the single-element totals) leaves its lines alone.
         let source = PseudoSource {
             modifier: choice.modifier,
             stat: choice.stat,

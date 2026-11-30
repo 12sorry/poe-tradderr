@@ -8,7 +8,8 @@
 //! mods, kept together to cover implicit matching, and `rare_ring_advanced.txt` is the same item in
 //! the `Ctrl+Alt+C` shape, which is the only place crafted and fractured mods say what they are.
 //! Their exact roll combinations do not exist on the trade site, so a live price check of those
-//! files legitimately finds nothing.
+//! files legitimately finds nothing. `rare_ring_kinds.txt` is a third constructed ring, one
+//! implicit plus one explicit, for the query tests that need each modifier kind on its own.
 
 use std::path::{Path, PathBuf};
 

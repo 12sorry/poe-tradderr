@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use pt_data::Data;
-use pt_item::Item;
+use pt_item::{Item, ModifierType};
 use pt_trade::SearchRequest;
 use pt_trade::query::{build_query, build_query_full, build_query_with, category_trade_id};
 
@@ -424,6 +424,54 @@ fn a_total_takes_the_place_of_the_lines_it_sums() {
     };
     let (_, pseudo) = pt_trade::default_choices(&gem, &data);
     assert!(pseudo.is_empty(), "{pseudo:#?}");
+}
+
+/// A price check of a rare starts as a question about the base, not about the exact rolls: `Ctrl+C`
+/// says nothing about tiers, so asking for every explicit line at the item's own roll finds only
+/// the listing that rolled all of them — usually none. Explicit lines are listed with their bounds
+/// filled in, switched off; implicits and crafts stay on.
+#[test]
+fn explicit_rolls_start_switched_off_but_keep_their_bounds() {
+    let Some((data, ring)) = item("en", "rare_ring_kinds.txt") else {
+        return;
+    };
+
+    let (stats, _) = pt_trade::default_choices(&ring, &data);
+    let kinds: Vec<(ModifierType, bool)> = stats
+        .iter()
+        .map(|choice| (ring.mods[choice.modifier].kind, choice.include))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (ModifierType::Implicit, true),
+            (ModifierType::Explicit, false)
+        ],
+        "the implicit is part of the base; the explicit roll is not a default"
+    );
+    let explicit = stats
+        .iter()
+        .find(|choice| ring.mods[choice.modifier].kind == ModifierType::Explicit)
+        .expect("the ring prints a dexterity roll");
+    assert_eq!(
+        explicit.min,
+        Some(20.0),
+        "switching it on is one click away"
+    );
+
+    let request = build_query(&ring, "Covens", &data);
+    let ids: Vec<&str> = stat_filters(&request)
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect();
+    assert!(
+        ids.contains(&"implicit.stat_1379411836"),
+        "the implicit all-attributes roll is searched: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"explicit.stat_3261801346"),
+        "the explicit dexterity roll is not: {ids:?}"
+    );
 }
 
 /// The label comes from the snapshot's printed matcher, not from the English trade reference: a

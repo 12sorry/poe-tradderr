@@ -1002,6 +1002,10 @@ impl App {
                         if !self.lang_forced {
                             let lang = lang::cached(captured.language);
                             if lang.code() != self.lang.code() {
+                                tracing::info!(
+                                    language = captured.language,
+                                    "panel follows the client language"
+                                );
                                 self.lang = lang;
                                 lang::set_current(self.lang.clone());
                             }
@@ -1039,14 +1043,45 @@ impl App {
                 }
                 Task::none()
             }
-            Message::Searched(search, result) => self.answer(
-                search,
-                result.map(|outcome| TradeState::Ready(Box::new(outcome))),
-            ),
-            Message::Exchanged(search, result) => self.answer(
-                search,
-                result.map(|outcome| TradeState::Bulk(Box::new(outcome))),
-            ),
+            Message::Searched(search, result) => {
+                if let Ok(outcome) = &result {
+                    // A price check that finds nothing is the report that is hardest to act on
+                    // from a screenshot, so the log names the search that came back empty.
+                    if outcome.total == 0 {
+                        tracing::info!(
+                            url = %outcome.url,
+                            "search returned no listings; a filter is too narrow"
+                        );
+                    } else if outcome
+                        .listings
+                        .iter()
+                        .all(|listing| listing.price().is_none())
+                    {
+                        tracing::info!(
+                            total = outcome.total,
+                            "listings arrived without a price; the sellers left them unpriced"
+                        );
+                    }
+                }
+                self.answer(
+                    search,
+                    result.map(|outcome| TradeState::Ready(Box::new(outcome))),
+                )
+            }
+            Message::Exchanged(search, result) => {
+                if let Ok(outcome) = &result
+                    && outcome.offers.is_empty()
+                {
+                    tracing::info!(
+                        url = %outcome.url,
+                        "exchange returned no offers; a filter is too narrow"
+                    );
+                }
+                self.answer(
+                    search,
+                    result.map(|outcome| TradeState::Bulk(Box::new(outcome))),
+                )
+            }
             // No state of its own: the view reads the rate out of its cache, so landing it is
             // enough to redraw the median line.
             Message::Rate => Task::none(),

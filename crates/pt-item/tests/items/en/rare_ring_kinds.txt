@@ -1,0 +1,10 @@
+Item Class: Rings
+Rarity: Rare
+Rune Grip
+Iron Ring
+--------
+Item Level: 80
+--------
++15 to all Attributes (implicit)
+--------
++20 to Dexterity
