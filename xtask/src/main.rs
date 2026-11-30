@@ -252,6 +252,15 @@ fn launcher(binary: &Path) {
         .is_some_and(|(installed, binary)| installed == binary);
     if points_here {
         println!("launcher: {}", installed.display());
+    } else if let Ok(target) = fs::read_link(&installed) {
+        // A dev install, but this run is another profile (usually `--debug`): the launcher is
+        // fine, the build under test is just not the one it starts.
+        println!(
+            "launcher: {} -> {} (this run is {})",
+            installed.display(),
+            target.display(),
+            binary.display()
+        );
     } else {
         println!(
             "note: {} is a copied binary, so the launcher still starts the old build",
