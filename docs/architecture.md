@@ -147,7 +147,7 @@ Known gaps, in the order they matter:
 |---|---|
 | The implicit marker `(implicit)` is hardcoded in English, exactly like upstream. Whether the `ru` client writes it in English is unverified. | A localized marker would leave implicit mods as unknown lines. |
 | A plain copy carries no crafted/fractured marker. | Only an advanced copy (`Ctrl+Alt+C`) searches those lines under their own ids; a plain copy searches them as explicit. |
-| Advanced headers give the type but not the tier or mod name. | Veiled mods are still recognised by their `Veiled Prefix`/`Veiled Suffix` lines, and no filter depends on a tier. |
+| Advanced headers give the type but not the tier or mod name. | Veiled mods are still recognised by their `Veiled Prefix`/`Veiled Suffix` lines, and no filter depends on a tier: a plain copy cannot say "this is a tier-1 roll", which is why explicit rolls start switched off instead of being guessed at. |
 | Pseudo stats are limited to the resistance and maximum-life totals. | Attribute, mana, energy-shield and speed totals are not computed, so those queries are broader than upstream's. |
 
 ## Trade search
@@ -178,6 +178,7 @@ What the query contains, ported from `pathofexile-trade.ts` and `create-stat-fil
 | stats | one `and` group; a printed line that resolves to several trade ids becomes a `count(min 1)` group |
 | pseudo totals | resistances and maximum life are summed from the lines that feed them; a switched-on total replaces those lines, so the query asks for the sum instead of repeating the roll |
 | influences | `Has Shaper Influence` and its five siblings, switched off by default like upstream's default preset |
+| which stats are on | explicit rolls start switched off: a plain copy says nothing about tiers, and requiring every explicit line at the item's own roll finds only the one listing that rolled all of them — the "No price" that looks like a broken search. Implicits, crafts and fractures stay on. The rows keep their bounds, so switching one on is a single click |
 
 Rolls are relaxed the way the site's default preset does it: ±10 % around the printed value, clamped to the roll's
 range. A plain `+72 to maximum Life` has no printed range, so `min == max == 72` and it is searched exactly; a

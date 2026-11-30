@@ -59,7 +59,9 @@ evasion, energy shield, ward, block, weapon dps, attack speed, crit chance, item
 the game printed as the starting point. Every modifier line follows as another row with a checkbox and, when it has a
 roll, a `min`/`max` pair: clear a box to search the item without that line, or widen a range to ask for cheaper
 copies. Defence and weapon values start switched on (that is what makes one copy of a base worth more than another),
-attack speed, crit, item level and quality start off. There is no `Apply` button: a checkbox searches at once, and a
+attack speed, crit, item level and quality start off, and so do explicit rolls: a plain copy cannot say which tier a
+roll is, and asking for all of them at once only finds the listing that rolled all of them. Implicits, crafts and
+fractures stay on. There is no `Apply` button: a checkbox searches at once, and a
 typed bound searches on Enter or shortly after the last keystroke. Lines the trade site has no id for, such as
 anointment options, are listed without a checkbox. Game text no price check uses (requirements, gem help, flavour) is
 left out. The editor scrolls inside the panel so it never grows past the screen.
