@@ -6,9 +6,10 @@ no Electron, no X11 windows for the overlay — the overlay is a real Wayland `w
 The host auto-detects whether the active game window is Path of Exile 1 (`steam_app_238960`) or Path of Exile 2 (`steam_app_2694490`).
 
 Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, editable search filters with
-the pseudo totals the site computes, trade search and a list of the cheapest listings, and a panel that speaks the
-client's language (`en`, `ru`; `PT_LANG` overrides it). What is still missing is upstream's depth: anointments/oils
-and the other widgets (see [docs/architecture.md](docs/architecture.md)).
+the pseudo totals the site computes (resistances, life, mana, energy shield, attributes, and PoE 1 attack/cast speed),
+anointment/instilled `Allocates` options, PoE 2 `Instant buyout` toggle, trade search and a list of the cheapest listings,
+and a panel that speaks the client's language (`en`, `ru`, plus shared upstream words for `ko` and `cmn-Hant`; `PT_LANG`
+or `config.toml` overrides it). What is still missing is the remaining widgets (see [docs/architecture.md](docs/architecture.md)).
 
 ## How it works
 
@@ -78,9 +79,33 @@ the request body it sends and then the listings, which is the fastest way to see
 it neither listens for the hotkey nor connects to the game, and `PT_FILTERS_OPEN=1` starts it with the filter editor
 open.
 
-The league is picked automatically (the current challenge league for each game); set `PT_LEAGUE` to search
+The league is picked automatically (the current challenge league for each game); set `PT_LEAGUE` or `config.toml` to search
 another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`. In PoE 2, currency/stackables and the
 Exalted/Chaos/Divine conversion rates used for pooled medians are fetched from `poe.ninja`'s public exchange API.
+
+## Configuration
+
+Optional config file at `~/.config/poe-tradderr/config.toml` (override path with `PT_CONFIG`):
+
+```toml
+hotkey = "Ctrl+F"            # any Ctrl/Alt/Shift + key (Ctrl+C is reserved)
+league = "auto"              # or a specific league name
+poe1_league = "auto"         # overrides `league` for PoE 1
+poe2_league = "auto"         # overrides `league` for PoE 2
+language = "auto"            # "auto", "en", "ru", "ko", "cmn-Hant"
+poe2_status = "available"    # "available" or "securable" (instant buyout)
+
+[panel]
+anchor = "auto"              # "auto" (opposite cursor), "left", or "right"
+output = "active"            # "active" or a Wayland output name like "DP-1"
+
+[clipboard]
+restore = true               # restore previous text (images/non-text are never overwritten)
+```
+
+Use **Reload config** in the tray menu to re-read `config.toml` without restarting. Environment variables (`PT_LEAGUE`, `PT_LANG`, `PT_CONFIG`) still take precedence over the file.
+
+Supported client item-data languages are `en`, `ru`, `ko`, and `cmn-Hant`. Items copied from other client languages display an explicit unsupported-language message instead of a generic load failure.
 
 Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` for both PoE 1 (`data/poe1/`) and PoE 2 (`data/poe2/`).
 Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides the location; otherwise `./data`, `data/` next to the executable,
@@ -133,8 +158,18 @@ Hotkeys:
 | `Esc` (panel focused) | hide the panel |
 | `Ctrl+Q` (panel focused) | quit |
 
-The app puts an icon in the tray (StatusNotifierItem): left click toggles the panel, the menu can show it, hide it or
-quit. Hiding keeps the process running with the surface transparent and click-through, so the game gets every click.
+The app puts an icon in the tray (StatusNotifierItem): the menu shows the current connection or hotkey status,
+**Show/Hide panel**, **Reload config**, and **Quit**; left click toggles the panel. Hiding destroys the Wayland layer
+surface (no invisible window stays above the game, so direct scanout/VRR and game clicks are untouched), and showing it
+again opens a fresh surface on the active output. In `auto` anchor mode the panel positions itself on the side opposite
+the cursor at capture time.
+
+If global hotkeys fail to register, the tray status switches to **Hotkey error — open panel** and the panel shows a red
+error banner naming the configured hotkey and reason.
+
+Non-text clipboard contents (such as screenshots/images) are preserved during capture: no placeholder is written and the
+selection is never cleared on timeout. Transient capture placeholders and restores carry `x-kde-passwordManagerHint = secret`
+so clipboard managers that honour the hint skip them.
 
 Developer probes live in `crates/pt-host/examples`:
 

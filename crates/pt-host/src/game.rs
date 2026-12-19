@@ -308,6 +308,39 @@ fn window_class(conn: &RustConnection, window: Window) -> Result<Option<String>>
     Ok(class)
 }
 
+/// Which horizontal half of the game window currently holds the mouse cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenSide {
+    Left,
+    Right,
+}
+
+pub(crate) fn side_for_pointer(pointer_x: i32, geometry: WindowGeometry) -> Option<ScreenSide> {
+    if geometry.width == 0 {
+        return None;
+    }
+    let width = i64::from(geometry.width);
+    let rel = i64::from(pointer_x) - i64::from(geometry.x);
+    if rel < 0 || rel > width {
+        return None;
+    }
+    if rel * 2 < width {
+        Some(ScreenSide::Left)
+    } else {
+        Some(ScreenSide::Right)
+    }
+}
+
+/// Queries the pointer on `root` and reports which half of `game` it sits in.
+pub fn pointer_side(
+    conn: &RustConnection,
+    root: Window,
+    game: &GameWindow,
+) -> Result<Option<ScreenSide>> {
+    let reply = conn.query_pointer(root)?.reply()?;
+    Ok(side_for_pointer(i32::from(reply.root_x), game.geometry))
+}
+
 /// Reads the current keyboard focus window. Exposed for diagnostics in the UI.
 pub fn input_focus(conn: &RustConnection) -> Result<Window> {
     Ok(conn.get_input_focus()?.reply()?.focus)
@@ -352,5 +385,44 @@ mod tests {
             detect_game("Path of Exile Trade — Chromium", Some("chromium")),
             None
         );
+    }
+
+    #[test]
+    fn side_for_pointer_splits_game_window_halves_and_handles_offsets() {
+        let primary = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(side_for_pointer(100, primary), Some(ScreenSide::Left));
+        assert_eq!(side_for_pointer(959, primary), Some(ScreenSide::Left));
+        assert_eq!(side_for_pointer(960, primary), Some(ScreenSide::Right));
+        assert_eq!(side_for_pointer(1920, primary), Some(ScreenSide::Right));
+        assert_eq!(side_for_pointer(-1, primary), None);
+        assert_eq!(side_for_pointer(1921, primary), None);
+
+        let left_monitor = WindowGeometry {
+            x: -2560,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            side_for_pointer(-2000, left_monitor),
+            Some(ScreenSide::Left)
+        );
+        assert_eq!(
+            side_for_pointer(-1000, left_monitor),
+            Some(ScreenSide::Right)
+        );
+
+        let zero = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1080,
+        };
+        assert_eq!(side_for_pointer(0, zero), None);
     }
 }

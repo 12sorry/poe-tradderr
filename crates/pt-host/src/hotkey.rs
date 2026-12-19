@@ -27,7 +27,7 @@ use x11rb::rust_connection::RustConnection;
 use crate::{Error, Result, input};
 
 /// A key combination to watch for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Combo {
     /// Bit set of the modifiers that have to be held.
     pub modifiers: u16,
@@ -52,6 +52,82 @@ impl Combo {
     pub const CTRL_F: Self = Self::new(Self::CONTROL, 0x0066);
     /// `Ctrl+C`, the key the game itself uses to copy an item.
     pub const CTRL_C: Self = Self::new(Self::CONTROL, 0x0063);
+
+    /// Parses a human-readable hotkey specification such as `"Ctrl+F"`, `"Ctrl+Shift+D"`, or
+    /// `"F5"`. Rejects `Ctrl+C`, which is reserved for the game's own item copy.
+    pub fn parse(spec: &str) -> std::result::Result<Self, String> {
+        let parts: Vec<&str> = spec
+            .split('+')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let Some((key_part, mod_parts)) = parts.split_last() else {
+            return Err(format!("invalid hotkey {spec:?}: missing key"));
+        };
+
+        let mut modifiers = 0u16;
+        for part in mod_parts {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => modifiers |= Self::CONTROL,
+                "alt" => modifiers |= Self::ALT,
+                "shift" => modifiers |= Self::SHIFT,
+                _ => {
+                    return Err(format!(
+                        "invalid hotkey {spec:?}: unknown modifier {part:?}"
+                    ));
+                }
+            }
+        }
+
+        let key_lower = key_part.to_ascii_lowercase();
+        let keysym = if key_lower.len() == 1 {
+            let byte = key_lower.as_bytes()[0];
+            if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+                u32::from(byte)
+            } else {
+                return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}"));
+            }
+        } else if let Some(rest) = key_lower.strip_prefix('f') {
+            match rest.parse::<u32>() {
+                Ok(num @ 1..=12) => 0xffbe + (num - 1),
+                _ => return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}")),
+            }
+        } else {
+            return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}"));
+        };
+
+        let combo = Self::new(modifiers, keysym);
+        if combo == Self::CTRL_C {
+            return Err(String::from(
+                "Ctrl+C is reserved for copying items from the game",
+            ));
+        }
+        Ok(combo)
+    }
+}
+
+impl std::fmt::Display for Combo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.modifiers & Self::CONTROL != 0 {
+            f.write_str("Ctrl+")?;
+        }
+        if self.modifiers & Self::ALT != 0 {
+            f.write_str("Alt+")?;
+        }
+        if self.modifiers & Self::SHIFT != 0 {
+            f.write_str("Shift+")?;
+        }
+        match self.keysym {
+            0x0061..=0x007a => write!(
+                f,
+                "{}",
+                char::from((self.keysym as u8).to_ascii_uppercase())
+            ),
+            0x0030..=0x0039 => write!(f, "{}", char::from(self.keysym as u8)),
+            0xffbe..=0xffc9 => write!(f, "F{}", self.keysym - 0xffbe + 1),
+            other => write!(f, "{other:#x}"),
+        }
+    }
 }
 
 /// Keysyms of the modifier keys we track.
@@ -341,5 +417,33 @@ mod tests {
 
         state.release(37);
         assert_eq!(state.mask(), 0);
+    }
+
+    #[test]
+    fn combo_parses_and_displays_valid_specs_and_rejects_ctrl_c() {
+        assert_eq!(Combo::parse("Ctrl+F").unwrap(), Combo::CTRL_F);
+        assert_eq!(Combo::parse("control + d").unwrap(), Combo::CTRL_D);
+        assert_eq!(Combo::CTRL_F.to_string(), "Ctrl+F");
+        assert_eq!(Combo::CTRL_D.to_string(), "Ctrl+D");
+
+        let combo = Combo::parse("ctrl+alt+shift+x").unwrap();
+        assert_eq!(combo.modifiers, Combo::CONTROL | Combo::ALT | Combo::SHIFT);
+        assert_eq!(combo.to_string(), "Ctrl+Alt+Shift+X");
+
+        let f5 = Combo::parse("f5").unwrap();
+        assert_eq!(f5.modifiers, 0);
+        assert_eq!(f5.keysym, 0xffc2);
+        assert_eq!(f5.to_string(), "F5");
+
+        let digit = Combo::parse("Ctrl+0").unwrap();
+        assert_eq!(digit.to_string(), "Ctrl+0");
+
+        let err = Combo::parse("Ctrl+C").unwrap_err();
+        assert!(err.contains("reserved"));
+        assert!(Combo::parse("").is_err());
+        assert!(Combo::parse("Ctrl+").is_err());
+        assert!(Combo::parse("Super+F").is_err());
+        assert!(Combo::parse("Ctrl+F13").is_err());
+        assert!(Combo::parse("Ctrl+Space").is_err());
     }
 }

@@ -1,0 +1,462 @@
+//! User configuration loaded from `~/.config/poe-tradderr/config.toml` (or `PT_CONFIG`).
+//!
+//! Uses a small, zero-dependency TOML-subset parser supporting `[section]`, `key = value`,
+//! `#` comments outside quotes, quoted strings with basic escapes, bare words, and booleans.
+//! Invalid keys or values never prevent startup: defaults stay in place and readable warnings are
+//! returned so the overlay can surface them in the log and footer.
+
+use std::path::PathBuf;
+
+use iced_exwlshell::reexport::{Anchor, OutputOption};
+use pt_data::Game;
+use pt_host::ScreenSide;
+use pt_host::hotkey::Combo;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub hotkey: Combo,
+    pub league: Option<String>,
+    pub poe1_league: Option<String>,
+    pub poe2_league: Option<String>,
+    pub language: Option<String>,
+    pub poe2_instant_buyout: bool,
+    pub panel: PanelConfig,
+    pub clipboard: ClipboardConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: Combo::CTRL_F,
+            league: None,
+            poe1_league: None,
+            poe2_league: None,
+            language: None,
+            poe2_instant_buyout: false,
+            panel: PanelConfig::default(),
+            clipboard: ClipboardConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    /// Loads configuration from [`config_path`], returning defaults when the file does not exist.
+    pub fn load() -> (Self, Vec<String>) {
+        let Some(path) = config_path() else {
+            return (Self::default(), Vec::new());
+        };
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::default(), Vec::new());
+            }
+            Err(error) => {
+                return (
+                    Self::default(),
+                    vec![format!("cannot read {}: {error}", path.display())],
+                );
+            }
+        };
+        Self::parse(&contents)
+    }
+
+    /// Parses TOML-subset config text into a [`Config`] plus non-fatal warnings.
+    pub fn parse(src: &str) -> (Self, Vec<String>) {
+        let mut config = Self::default();
+        let mut warnings = Vec::new();
+        let mut section = String::new();
+
+        for (index, raw_line) in src.lines().enumerate() {
+            let line_no = index + 1;
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix('[') {
+                if let Some(name) = rest.strip_suffix(']') {
+                    section = name.trim().to_ascii_lowercase();
+                } else {
+                    warnings.push(format!("config line {line_no}: unclosed section header"));
+                }
+                continue;
+            }
+
+            let Some((raw_key, raw_value)) = line.split_once('=') else {
+                warnings.push(format!("config line {line_no}: expected key = value"));
+                continue;
+            };
+            let key = raw_key.trim().to_ascii_lowercase();
+            let raw_value = raw_value.trim();
+
+            match (section.as_str(), key.as_str()) {
+                ("", "hotkey") => match parse_string(raw_value) {
+                    Ok(spec) => match Combo::parse(&spec) {
+                        Ok(combo) => config.hotkey = combo,
+                        Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: hotkey {error}"))
+                    }
+                },
+                ("", "league") => match parse_string(raw_value) {
+                    Ok(value) => config.league = non_auto(value),
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: league {error}"))
+                    }
+                },
+                ("", "poe1_league") => match parse_string(raw_value) {
+                    Ok(value) => config.poe1_league = non_auto(value),
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: poe1_league {error}"))
+                    }
+                },
+                ("", "poe2_league") => match parse_string(raw_value) {
+                    Ok(value) => config.poe2_league = non_auto(value),
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: poe2_league {error}"))
+                    }
+                },
+                ("", "language") => match parse_string(raw_value) {
+                    Ok(value) => config.language = non_auto(value),
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: language {error}"))
+                    }
+                },
+                ("", "poe2_status") => match parse_string(raw_value) {
+                    Ok(value) => match value.to_ascii_lowercase().as_str() {
+                        "available" | "online" => config.poe2_instant_buyout = false,
+                        "securable" | "instant" => config.poe2_instant_buyout = true,
+                        other => warnings.push(format!(
+                            "config line {line_no}: unknown poe2_status {other:?}; expected available or securable"
+                        )),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: poe2_status {error}"))
+                    }
+                },
+                ("panel", "anchor") => match parse_string(raw_value) {
+                    Ok(value) => match value.to_ascii_lowercase().as_str() {
+                        "auto" => config.panel.anchor = PanelAnchor::Auto,
+                        "left" => config.panel.anchor = PanelAnchor::Left,
+                        "right" => config.panel.anchor = PanelAnchor::Right,
+                        other => warnings.push(format!(
+                            "config line {line_no}: unknown panel.anchor {other:?}; expected auto, left, or right"
+                        )),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: panel.anchor {error}"))
+                    }
+                },
+                ("panel", "output") => match parse_string(raw_value) {
+                    Ok(value) => match value.to_ascii_lowercase().as_str() {
+                        "active" | "auto" | "focused" | "" => {
+                            config.panel.output = PanelOutput::Active
+                        }
+                        _ => config.panel.output = PanelOutput::Named(value),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: panel.output {error}"))
+                    }
+                },
+                ("clipboard", "restore") => match parse_bool(raw_value) {
+                    Ok(value) => config.clipboard.restore = value,
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: clipboard.restore {error}"))
+                    }
+                },
+                _ => {
+                    let full_key = if section.is_empty() {
+                        key
+                    } else {
+                        format!("{section}.{key}")
+                    };
+                    tracing::warn!(line = line_no, key = %full_key, "ignoring unknown config key");
+                    warnings.push(format!(
+                        "config line {line_no}: unknown key {full_key:?}"
+                    ));
+                }
+            }
+        }
+
+        (config, warnings)
+    }
+
+    /// Returns the configured league override for `game`, preferring per-game keys over `league`.
+    pub fn league_override(&self, game: Game) -> Option<&str> {
+        let per_game = match game {
+            Game::Poe1 => self.poe1_league.as_deref(),
+            Game::Poe2 => self.poe2_league.as_deref(),
+        };
+        per_game.or(self.league.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PanelConfig {
+    pub anchor: PanelAnchor,
+    pub output: PanelOutput,
+}
+
+impl PanelConfig {
+    pub fn output_option(&self) -> OutputOption {
+        match &self.output {
+            PanelOutput::Active => OutputOption::Active,
+            PanelOutput::Named(name) => OutputOption::OutputName(name.clone()),
+        }
+    }
+
+    /// Picks the panel edge anchor. In `Auto` mode the panel sits on the side opposite the mouse
+    /// cursor so it does not cover the hovered item or nearby stash tabs.
+    pub fn anchor_for(&self, pointer: Option<ScreenSide>, fallback: Anchor) -> Anchor {
+        match self.anchor {
+            PanelAnchor::Left => Anchor::Top | Anchor::Left,
+            PanelAnchor::Right => Anchor::Top | Anchor::Right,
+            PanelAnchor::Auto => match pointer {
+                Some(ScreenSide::Left) => Anchor::Top | Anchor::Right,
+                Some(ScreenSide::Right) => Anchor::Top | Anchor::Left,
+                None => fallback,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelAnchor {
+    #[default]
+    Auto,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PanelOutput {
+    #[default]
+    Active,
+    Named(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipboardConfig {
+    pub restore: bool,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self { restore: true }
+    }
+}
+
+/// Resolves the config file path: `PT_CONFIG`, then `$XDG_CONFIG_HOME/poe-tradderr/config.toml`,
+/// then `$HOME/.config/poe-tradderr/config.toml`.
+pub fn config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PT_CONFIG")
+        && !path.is_empty()
+    {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("poe-tradderr/config.toml"));
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".config/poe-tradderr/config.toml"))
+}
+
+fn non_auto(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if q == '"' && ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' => return &line[..idx],
+                _ => {}
+            },
+        }
+    }
+    line
+}
+
+fn parse_string(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        return Err(format!("contains unsupported escape \\{other}"));
+                    }
+                    None => return Err(String::from("ends with a trailing backslash")),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(out)
+    } else if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        Ok(inner.to_owned())
+    } else if raw.starts_with('"') || raw.starts_with('\'') {
+        Err(String::from("has an unclosed quote"))
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+fn parse_bool(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(format!("expected true or false, got {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_existing_behavior() {
+        let (cfg, warnings) = Config::parse("");
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.hotkey, Combo::CTRL_F);
+        assert_eq!(cfg.league, None);
+        assert_eq!(cfg.poe1_league, None);
+        assert_eq!(cfg.poe2_league, None);
+        assert_eq!(cfg.language, None);
+        assert!(!cfg.poe2_instant_buyout);
+        assert_eq!(cfg.panel.anchor, PanelAnchor::Auto);
+        assert_eq!(cfg.panel.output, PanelOutput::Active);
+        assert!(cfg.clipboard.restore);
+    }
+
+    #[test]
+    fn parses_full_config_with_comments_and_sections() {
+        let src = r#"
+            # User overrides
+            hotkey = "Ctrl+Shift+D" # keep Ctrl+C for the game
+            league = "Standard"
+            poe2_league = "Dawn of the Hunt"
+            language = 'ru'
+            poe2_status = "securable"
+
+            [panel]
+            anchor = "right"
+            output = "DP-1"
+
+            [clipboard]
+            restore = false
+        "#;
+        let (cfg, warnings) = Config::parse(src);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.hotkey, Combo::parse("Ctrl+Shift+D").unwrap());
+        assert_eq!(cfg.league_override(Game::Poe1), Some("Standard"));
+        assert_eq!(cfg.league_override(Game::Poe2), Some("Dawn of the Hunt"));
+        assert_eq!(cfg.language.as_deref(), Some("ru"));
+        assert!(cfg.poe2_instant_buyout);
+        assert_eq!(cfg.panel.anchor, PanelAnchor::Right);
+        assert_eq!(cfg.panel.output, PanelOutput::Named(String::from("DP-1")));
+        assert!(!cfg.clipboard.restore);
+    }
+
+    #[test]
+    fn auto_values_and_status_aliases_are_supported() {
+        let src = r#"
+            league = "auto"
+            poe1_league = "AUTO"
+            language = "auto"
+            poe2_status = "instant"
+            [panel]
+            output = "focused"
+        "#;
+        let (cfg, warnings) = Config::parse(src);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.league, None);
+        assert_eq!(cfg.poe1_league, None);
+        assert_eq!(cfg.language, None);
+        assert!(cfg.poe2_instant_buyout);
+        assert_eq!(cfg.panel.output, PanelOutput::Active);
+    }
+
+    #[test]
+    fn invalid_values_warn_and_keep_defaults() {
+        let src = r#"
+            hotkey = "Ctrl+C"
+            unknown_key = true
+            [panel]
+            anchor = "middle"
+            [clipboard]
+            restore = "maybe"
+        "#;
+        let (cfg, warnings) = Config::parse(src);
+        assert_eq!(cfg.hotkey, Combo::CTRL_F);
+        assert_eq!(cfg.panel.anchor, PanelAnchor::Auto);
+        assert!(cfg.clipboard.restore);
+        assert_eq!(warnings.len(), 4);
+        assert!(warnings[0].contains("reserved"));
+        assert!(warnings[1].contains("unknown_key"));
+        assert!(warnings[2].contains("middle"));
+        assert!(warnings[3].contains("expected true or false"));
+    }
+
+    #[test]
+    fn anchor_for_places_panel_opposite_pointer_in_auto_mode() {
+        let auto = PanelConfig {
+            anchor: PanelAnchor::Auto,
+            output: PanelOutput::Active,
+        };
+        let fallback = Anchor::Top | Anchor::Left;
+        assert_eq!(
+            auto.anchor_for(Some(ScreenSide::Left), fallback),
+            Anchor::Top | Anchor::Right
+        );
+        assert_eq!(
+            auto.anchor_for(Some(ScreenSide::Right), fallback),
+            Anchor::Top | Anchor::Left
+        );
+        assert_eq!(auto.anchor_for(None, fallback), fallback);
+
+        let left = PanelConfig {
+            anchor: PanelAnchor::Left,
+            output: PanelOutput::Active,
+        };
+        assert_eq!(
+            left.anchor_for(Some(ScreenSide::Right), Anchor::Top | Anchor::Right),
+            Anchor::Top | Anchor::Left
+        );
+        let right = PanelConfig {
+            anchor: PanelAnchor::Right,
+            output: PanelOutput::Active,
+        };
+        assert_eq!(
+            right.anchor_for(Some(ScreenSide::Left), Anchor::Top | Anchor::Left),
+            Anchor::Top | Anchor::Right
+        );
+    }
+}

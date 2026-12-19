@@ -22,6 +22,14 @@ use serde::de::DeserializeOwned;
 
 pub use client_strings::{ClientStrings, Value};
 
+/// Client languages shipped by the upstream data snapshots.
+pub const SUPPORTED_LANGUAGES: [&str; 4] = ["en", "ru", "ko", "cmn-Hant"];
+
+/// Returns whether `lang` has a data snapshot in the upstream repositories.
+pub fn is_supported_language(lang: &str) -> bool {
+    SUPPORTED_LANGUAGES.contains(&lang)
+}
+
 /// Which Path of Exile game a snapshot, item, or trade request belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Game {
@@ -1030,6 +1038,19 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn supported_language_list_matches_snapshots() {
+        for lang in ["en", "ru", "ko", "cmn-Hant"] {
+            assert!(is_supported_language(lang), "{lang} should be supported");
+        }
+        for lang in ["de", "fr", "ja", "es", "pt", "th", "cmn-Hans"] {
+            assert!(
+                !is_supported_language(lang),
+                "{lang} should not be supported"
+            );
         }
     }
 }

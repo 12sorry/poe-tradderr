@@ -28,14 +28,18 @@ per-pixel hit testing. Here each widget is a separate content-sized layer surfac
 fullscreen surface, no click-through hacks, no transparent-window resize bugs. Sized widgets also means the compositor
 only re-composites the region that actually changed.
 
-Input regions are still available (`Message::SetInputRegion` / `RegionActionCB`) for the cases that need them — the
-panel uses an empty region while hidden so clicks fall through to the game.
+The panel now runs as an `iced_exwlshell` daemon (`StartMode::Background`): `App::show` creates a fresh layer surface
+with `Message::layershell_open`, and `App::hide` destroys it with `Message::RemoveWindow`. No invisible surface stays
+mapped above the game while hidden, which avoids interfering with direct scanout/VRR or swallowing clicks (P0-2, P1-6).
 
 ## The panel
 
-One surface, anchored top-left, laid out top to bottom in the order a price check is read: item title, price block,
-listings, filters, actions, a dim hotkey line. The height follows the content instead of a fixed window, because a
-resizable surface of a fixed size either clips the expanded filter editor or leaves a hole when there is nothing to
+One surface while visible, laid out top to bottom in the order a price check is read: item title, optional hotkey/capture
+error banners, price block, listings, filters, actions, a dim hotkey line. In `[panel] anchor = "auto"` mode, each
+capture reads the pointer side on the game window via `query_pointer` and anchors the panel opposite the cursor (with
+edge margins). User settings live in `~/.config/poe-tradderr/config.toml` (loaded by `app/pt/src/config.rs` with zero
+extra dependencies and reloadable from the tray menu). The height follows the content instead of a fixed window, because
+a resizable surface of a fixed size either clips the expanded filter editor or leaves a hole when there is nothing to
 show.
 
 `iced` has no layout-pass callback, so `App::content_height` adds up what each block is about to need (title rows,
@@ -104,9 +108,9 @@ Verified while building the M0 spike:
 |---|---|
 | Does a `Layer::Overlay` surface draw above the game? | Yes, above a borderless Proton window. |
 | Does `iced_exwlshell` support `window::set_mode(Mode::Hidden)`? | No — `SetMode` is not implemented for layer windows. |
-| How do you hide a layer surface then? | Draw nothing and set an empty input region: the surface stays mapped, is fully transparent and takes no input. `LayerSize::px` panics on `0`, so shrinking to zero is not an option. |
-| Do clicks reach the game while the panel is hidden? | Yes, with an empty input region. |
-| Does the X11 selection work between the game and this process? | Yes, both are X11 clients; no compositor involvement. |
+| How do you hide a layer surface then? | Run as `iced_exwlshell::daemon::daemon` (`StartMode::Background`): open on `show()` with `layershell_open`, destroy on `hide()` with `RemoveWindow`. Nothing stays mapped above the game. |
+| Do clicks reach the game while the panel is hidden? | Yes — there is no surface at all while hidden. |
+| Does the X11 selection work between the game and this process? | Yes, both are X11 clients; no compositor involvement. `pt-host::clipboard` drains events before handling commands (avoiding the `SelectionClear` race), uses ICCCM `PropertyNotify` timestamps, skips placeholders/clears for non-text clipboards, and advertises `x-kde-passwordManagerHint = secret` for transient capture writes. |
 | Does `XTest` reach the game? | Yes, it goes to the X input focus, which stays on the game while a layer surface has the Wayland keyboard focus. |
 | Tray integration | `ksni` (StatusNotifierItem) works with quickshell and KDE trays; `Activate` toggles the panel. |
 | Can a global hotkey be grabbed while the game has focus? | Not with `XGrabKey` — Wine holds an active keyboard grab. XInput2 raw key events do arrive, and they leave the key to the game. |
@@ -157,7 +161,6 @@ Known gaps, in the order they matter:
 | The implicit marker `(implicit)` is hardcoded in English, exactly like upstream. Whether the `ru` client writes it in English is unverified. | A localized marker would leave implicit mods as unknown lines. |
 | A plain copy carries no crafted/fractured marker. | Only an advanced copy (`Ctrl+Alt+C`) searches those lines under their own ids; a plain copy searches them as explicit. |
 | Advanced headers give the type but not the tier or mod name. | Veiled mods are still recognised by their `Veiled Prefix`/`Veiled Suffix` lines, and no filter depends on a tier: a plain copy cannot say "this is a tier-1 roll", which is why explicit rolls start switched off instead of being guessed at. |
-| Pseudo stats are limited to the resistance and maximum-life totals. | Attribute, mana, energy-shield and speed totals are not computed, so those queries are broader than upstream's. |
 
 ## Trade search
 

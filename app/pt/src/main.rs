@@ -3,6 +3,7 @@
 //! A layer-shell panel on top of the game: `Ctrl+F` (or the button) sends `Ctrl+C` to the game,
 //! reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
+mod config;
 mod instance;
 mod lang;
 mod logging;
@@ -21,11 +22,12 @@ use iced::widget::{
     Row, button, checkbox, column, container, row, scrollable, space, text, text_input,
 };
 use iced::{Border, Color, Element, Font, Length, Subscription, Task};
-use iced_exwlshell::actions::RegionActionCB;
-use iced_exwlshell::layershell::application;
-use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize};
-use iced_exwlshell::settings::LayerShellSettings;
-use iced_exwlshell::to_layer_message;
+use iced_exwlshell::daemon;
+use iced_exwlshell::reexport::{
+    Anchor, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings, OutputOption,
+};
+use iced_exwlshell::settings::{LayerShellSettings, StartMode};
+use iced_exwlshell::to_exwlshell_message;
 use lang::Lang;
 use pt_data::{Data, Game};
 use pt_host::hotkey::{Combo, Hotkeys};
@@ -37,16 +39,13 @@ use pt_trade::{
 };
 
 const GAME_TITLE: &str = "Path of Exile";
-/// The global price-check hotkey.
-///
-/// `Ctrl+C` is deliberately not bound: it is the key the game itself copies an item with, and
-/// binding it would make every manual copy start a price check (and re-inject its own `Ctrl+C`).
-const HOTKEYS: [Combo; 1] = [Combo::CTRL_F];
 /// Panel width in logical pixels. The height follows the content: every state change asks the
 /// compositor for exactly the height the blocks below need (see `App::relayout`).
 const PANEL_WIDTH: i32 = 560;
 /// Height at startup, and the height the panel keeps while it has nothing to show.
 const PANEL_HEIGHT: i32 = 640;
+/// Distance between the panel and the screen edges in logical pixels.
+const PANEL_MARGIN: i32 = 24;
 /// Outer padding of the panel, in logical pixels.
 const PADDING: i32 = 16;
 /// The gap between the panel's blocks. All spacing is a multiple of four.
@@ -68,23 +67,30 @@ const DEBOUNCE_MS: u64 = 400;
 /// How often the overlay looks for the game / checks that it is still there.
 const WATCHDOG_SECS: u64 = 3;
 
-/// What a panel state asks the compositor for: the surface size and, while the panel is visible,
-/// the rectangle that should receive input.
+/// Layer-shell creation settings for a visible panel surface.
 ///
-/// Pure, so the hide/resize interaction (P0-2) is testable without a Wayland session.
-struct PanelExtent {
-    size: LayerSize,
-    input: Option<(i32, i32, i32, i32)>,
-}
-
-/// The size and input region for a panel of `height` logical pixels.
-///
-/// A hidden panel paints nothing, so it must not own an input region: otherwise it silently eats
-/// clicks on the game, which is invisible and baffling (P0-2).
-fn panel_extent(visible: bool, height: i32) -> PanelExtent {
-    PanelExtent {
+/// Opening a surface on show and destroying it on hide (P1-6) prevents an invisible overlay from
+/// interfering with direct scanout/VRR or swallowing clicks on the game (P0-2).
+fn panel_shell_settings(
+    height: i32,
+    anchor: Anchor,
+    output_option: OutputOption,
+) -> NewLayerShellSettings {
+    NewLayerShellSettings {
         size: LayerSize::px(PANEL_WIDTH as u32, height as u32),
-        input: visible.then_some((0, 0, PANEL_WIDTH, height)),
+        layer: Layer::Overlay,
+        anchor,
+        exclusive_zone: Some(-1),
+        margin: Some(Margin {
+            top: PANEL_MARGIN,
+            right: PANEL_MARGIN,
+            bottom: PANEL_MARGIN,
+            left: PANEL_MARGIN,
+        }),
+        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        output_option,
+        namespace: Some(App::namespace()),
+        ..NewLayerShellSettings::default()
     }
 }
 
@@ -142,11 +148,12 @@ struct CaptureResult {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let (config, config_warnings) = config::Config::load();
     let mut preview = None;
     match args.first().map(String::as_str) {
         Some("--status" | "--capture-once") => return run_headless(&args),
         Some("--parse") => return run_parse(&args),
-        Some("--price") => return run_price(&args),
+        Some("--price") => return run_price(&args, &config),
         Some("--preview") => preview = Some(preview_item(&args)?),
         Some(other) => anyhow::bail!("unknown argument {other:?}"),
         None => {}
@@ -172,9 +179,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(path) = &log {
         tracing::info!(log = %path.display(), "poe traderr started");
     }
+    for warning in &config_warnings {
+        tracing::warn!("{warning}");
+    }
 
-    application(
-        move || App::boot(preview.clone()),
+    daemon(
+        move || App::boot(preview.clone(), config.clone(), config_warnings.clone()),
         App::namespace,
         App::update,
         App::view,
@@ -183,10 +193,7 @@ fn main() -> anyhow::Result<()> {
     .style(App::style)
     .subscription(App::subscription)
     .layer_settings(LayerShellSettings {
-        size: LayerSize::px(PANEL_WIDTH as u32, PANEL_HEIGHT as u32),
-        anchor: Anchor::Top | Anchor::Left,
-        layer: Layer::Overlay,
-        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        start_mode: StartMode::Background,
         ..LayerShellSettings::default()
     })
     .run()
@@ -274,7 +281,7 @@ fn run_parse(args: &[String]) -> anyhow::Result<()> {
 ///
 /// This is the whole price check without the overlay, which makes it the fastest way to see the
 /// query the panel would send and what the trade site answers.
-fn run_price(args: &[String]) -> anyhow::Result<()> {
+fn run_price(args: &[String], config: &config::Config) -> anyhow::Result<()> {
     let (game, rest) = parse_game_flag(&args[1..])?;
     let Some(path) = rest.first() else {
         anyhow::bail!("usage: poetradderr --price <item.txt> [lang] [--game poe1|poe2]");
@@ -285,7 +292,8 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
     print_item(&item);
 
     let client = pt_trade::Client::new();
-    let league = search_league(&client, game).map_err(anyhow::Error::msg)?;
+    let league =
+        search_league(&client, game, config.league_override(game)).map_err(anyhow::Error::msg)?;
 
     // A stackable is answered by the exchange, where a listing has two sides instead of a price.
     if let Some(exchange) = pt_trade::build_exchange_request(&item) {
@@ -436,7 +444,20 @@ fn parse_item(game: Game, text: &str, lang: &str) -> Result<Item, String> {
     pt_item::parse(text, &data).map_err(|error| error.to_string())
 }
 
+fn unsupported_language_error(lang_tag: &str, ui_lang: Option<&Lang>) -> String {
+    let supported = pt_data::SUPPORTED_LANGUAGES.join(", ");
+    match ui_lang {
+        Some(lang) => lang.f2("pt.unsupported_language", lang_tag, supported),
+        None => {
+            format!("client language {lang_tag:?} is not supported yet (supported: {supported})")
+        }
+    }
+}
+
 fn game_data(game: Game, lang: &str) -> Result<Arc<Data>, String> {
+    if !pt_data::is_supported_language(lang) {
+        return Err(unsupported_language_error(lang, None));
+    }
     let cache = GAME_DATA.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (game, lang.to_owned());
@@ -542,12 +563,21 @@ impl CachedLeague {
 /// for that game stays in use.
 static TRADE_LEAGUE: OnceLock<Mutex<HashMap<Game, CachedLeague>>> = OnceLock::new();
 
-fn search_league(client: &pt_trade::Client, game: Game) -> Result<String, String> {
+fn search_league(
+    client: &pt_trade::Client,
+    game: Game,
+    configured: Option<&str>,
+) -> Result<String, String> {
     if let Some(league) = std::env::var_os("PT_LEAGUE") {
         let league = league.to_string_lossy().trim().to_owned();
         if !league.is_empty() {
             return Ok(league);
         }
+    }
+    if let Some(league) = configured
+        && !league.trim().is_empty()
+    {
+        return Ok(league.trim().to_owned());
     }
 
     let cache = TRADE_LEAGUE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -786,12 +816,15 @@ const MONO: Font = Font::MONOSPACE;
 
 struct App {
     game: Game,
+    config: config::Config,
     host: Option<Arc<Mutex<Host>>>,
     /// X display the hotkey listener watches. It is primed from `$DISPLAY`/the X sockets at start,
     /// before the game is found, because raw XInput2 events do not need the game window: waiting
-    /// for it would silence `Ctrl+F` until the player pressed "Reconnect".
+    /// for it would silence the hotkey until the player pressed "Reconnect".
     display: Option<String>,
     connection_error: Option<String>,
+    /// Failure returned when spawning or running the global hotkey listener (P2-3).
+    hotkey_error: Option<String>,
     captured: Option<CapturedItem>,
     /// The captured text after `pt-item` read it. The error is kept rather than dropped so the
     /// panel can say what went wrong with the text it just got.
@@ -832,12 +865,14 @@ struct App {
     connecting: bool,
     /// A capture was asked for before the host was ready; it runs once the connection lands.
     capture_when_connected: bool,
-    /// Whether the panel is mapped and clickable. Hiding keeps the surface alive but makes it
-    /// fully transparent and lets every click through to the game.
-    visible: bool,
-    /// Logical height the surface is currently sized to. The compositor keeps the last size while
-    /// the panel is hidden, so this is also the height the input region has to cover.
+    /// The active layer surface id while the panel is open, or `None` when hidden/destroyed (P1-6).
+    window_id: Option<iced::window::Id>,
+    /// Logical height the surface is currently sized to.
     panel_height: i32,
+    /// Anchor requested for the panel (computed from `config.panel.anchor` and pointer side).
+    active_anchor: Anchor,
+    /// Anchor currently applied to the open layer surface.
+    applied_anchor: Anchor,
     /// Whether this is the overlay (`true`) and not a `--preview` workbench. A preview runs next to
     /// the real overlay and must not fight it over the game or the hotkey.
     live: bool,
@@ -897,15 +932,21 @@ enum TradeState {
     Failed(String),
 }
 
-#[to_layer_message]
+#[to_exwlshell_message]
 #[derive(Debug, Clone)]
 enum Message {
     Reconnect,
+    ReloadConfig,
     /// Re-runs the current search, for the Retry button and the Refresh action.
     Refresh,
     Capture,
     CopyCaptured,
     Captured(Result<CaptureResult, String>),
+    /// The compositor or app closed the panel layer surface.
+    WindowClosed(iced::window::Id),
+    /// The global hotkey listener registered successfully or reported an error.
+    HotkeyReady,
+    HotkeyError(String),
     /// The periodic check of the connection: it reconnects while the game is not there and watches
     /// the window once it is (the game may be restarted, or XWayland may come back).
     Watchdog,
@@ -952,31 +993,44 @@ enum Message {
 }
 
 impl App {
-    fn boot(preview: Option<Preview>) -> (Self, Task<Message>) {
-        // The panel language: `PT_LANG` wins, then the language of a previewed item, then English
-        // until the first capture names the client language.
+    fn boot(
+        preview: Option<Preview>,
+        config: config::Config,
+        config_warnings: Vec<String>,
+    ) -> (Self, Task<Message>) {
+        // The panel language: `PT_LANG` wins, then `config.language`, then the language of a
+        // previewed item, then English until the first capture names the client language.
         let forced = lang::forced();
-        let tag = match (&forced, &preview) {
-            (Some(tag), _) => tag,
-            (None, Some(preview)) => &preview.lang,
-            (None, None) => "en",
+        let tag = match (&forced, &config.language, &preview) {
+            (Some(tag), _, _) => tag.as_str(),
+            (None, Some(tag), _) => tag.as_str(),
+            (None, None, Some(preview)) => preview.lang.as_str(),
+            (None, None, None) => "en",
         };
         let initial_game = preview.as_ref().map(|p| p.game).unwrap_or(Game::Poe1);
         let lang = lang::cached_for(initial_game, tag);
         lang::set_current(lang.clone());
         tracing::info!(game = %initial_game.label(), language = %tag, "panel language");
+        tray::set_status(tray::TrayStatus::Waiting);
         // The hotkey listener is started before the game is found: it only needs an X display, and
-        // starting it late is what left `Ctrl+F` dead when the overlay came up first (P0-3).
+        // starting it late is what left the hotkey dead when the overlay came up first (P0-3).
         let display = if preview.is_none() {
             pt_host::display::candidates().into_iter().next()
         } else {
             None
+        };
+        let initial_anchor = config.panel.anchor_for(None, Anchor::Top | Anchor::Left);
+        let (notice, notice_is_error) = if config_warnings.is_empty() {
+            (None, false)
+        } else {
+            (Some(config_warnings.join("; ")), true)
         };
         let mut app = Self {
             game: initial_game,
             host: None,
             display,
             connection_error: None,
+            hotkey_error: None,
             captured: None,
             parsed: None,
             client: pt_trade::Client::new(),
@@ -988,20 +1042,23 @@ impl App {
             searching: false,
             search: 0,
             active_cancel: None,
-            instant_buyout: false,
+            instant_buyout: config.poe2_instant_buyout,
             capture_error: None,
-            notice: None,
-            notice_is_error: false,
+            notice,
+            notice_is_error,
             notice_is_wait: false,
             busy: false,
             connecting: false,
             capture_when_connected: false,
-            visible: true,
+            window_id: None,
             panel_height: PANEL_HEIGHT,
+            active_anchor: initial_anchor,
+            applied_anchor: initial_anchor,
             live: preview.is_none(),
             probing: false,
             lang,
-            lang_forced: forced.is_some(),
+            lang_forced: forced.is_some() || config.language.is_some(),
+            config,
         };
         let mut tasks = Vec::new();
         if let Some(preview) = preview {
@@ -1019,8 +1076,23 @@ impl App {
         } else {
             tasks.push(app.connect());
         }
-        tasks.push(app.relayout());
+        tasks.push(app.show());
         (app, Task::batch(tasks))
+    }
+
+    fn is_visible(&self) -> bool {
+        self.window_id.is_some()
+    }
+
+    fn refresh_tray_status(&self) {
+        let status = if self.hotkey_error.is_some() {
+            tray::TrayStatus::HotkeyError
+        } else if self.host.is_some() {
+            tray::TrayStatus::Connected(self.game)
+        } else {
+            tray::TrayStatus::Waiting
+        };
+        tray::set_status(status);
     }
 
     fn namespace() -> String {
@@ -1044,13 +1116,15 @@ impl App {
         });
 
         let hotkeys = match &self.display {
-            Some(display) => Subscription::run_with(display.clone(), hotkey_stream),
+            Some(display) => {
+                Subscription::run_with((display.clone(), self.config.hotkey), hotkey_stream)
+            }
             None => Subscription::none(),
         };
 
         // Without the game there is nothing to watch, but there is something to wait for: a
         // periodic reconnect is what makes "start the overlay, then the game" work, instead of
-        // leaving `Ctrl+F` dead until the player finds the Reconnect button.
+        // leaving the hotkey dead until the player finds the Reconnect button.
         let watchdog = if self.live {
             Subscription::run(watchdog_stream)
         } else {
@@ -1063,6 +1137,7 @@ impl App {
             hotkeys,
             watchdog,
             instance::subscription(),
+            iced::window::close_events().map(Message::WindowClosed),
         ])
     }
 
@@ -1127,20 +1202,22 @@ impl App {
             self.trade = TradeState::Idle;
             return Task::none();
         };
-        // In PoE 2, currency/stackables live on `poe.ninja` instead of `/api/trade2/exchange`.
-        if item.game == Game::Poe2
-            && let Some(overview_type) = pt_trade::ninja::overview_type_for(item)
+        if let Some(overview_type) = pt_trade::ninja::overview_type_for(item)
+            && item.game == Game::Poe2
         {
             let item = item.clone();
+            let league_override = self.config.league_override(Game::Poe2).map(str::to_owned);
             let (search, _cancel) = self.next_search();
             let client = self.client.clone();
-            return Task::perform(ninja_check(client, item, overview_type), move |result| {
-                Message::NinjaQuoted(search, result)
-            });
+            return Task::perform(
+                ninja_check(client, item, overview_type, league_override),
+                move |result| Message::NinjaQuoted(search, result),
+            );
         }
         // A stackable is priced where it is actually traded: every exchange offer names what the
         // seller pays and what they want, so there is no query body to edit.
         if let Some(exchange) = pt_trade::build_exchange_request(item) {
+            let league_override = self.config.league_override(Game::Poe1).map(str::to_owned);
             let (search, cancel) = self.next_search();
             let client = self.client.clone();
             let lang = self.lang.clone();
@@ -1149,7 +1226,8 @@ impl App {
                 let notice = move |notice: pt_trade::Notice| {
                     let _ = reports.try_send(Message::TradeNotice(search, notice));
                 };
-                let result = bulk_check(client, exchange, cancel, lang, notice).await;
+                let result =
+                    bulk_check(client, exchange, league_override, cancel, lang, notice).await;
                 let _ = output.send(Message::Exchanged(search, result)).await;
             }));
         }
@@ -1179,6 +1257,7 @@ impl App {
         } else {
             ListingStatus::Available
         };
+        let league_override = self.config.league_override(item.game).map(str::to_owned);
         let (search, cancel) = self.next_search();
         let client = self.client.clone();
         let pseudo = pseudo.clone();
@@ -1193,7 +1272,16 @@ impl App {
             let rate_client = client.clone();
             let item_game = item.game;
             let result = price_check(
-                client, item, choices, properties, pseudo, status, cancel, lang, notice,
+                client,
+                item,
+                choices,
+                properties,
+                pseudo,
+                status,
+                league_override,
+                cancel,
+                lang,
+                notice,
             )
             .await;
             // The answer goes to the panel first: the rate only changes how the median line reads,
@@ -1230,7 +1318,11 @@ impl App {
         self.notice = None;
         self.notice_is_error = false;
         self.notice_is_wait = false;
-        Task::perform(capture(host), Message::Captured)
+        let options = CaptureOptions {
+            restore_clipboard: self.config.clipboard.restore,
+        };
+        let ui_lang = self.lang.clone();
+        Task::perform(capture(host, options, ui_lang), Message::Captured)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1243,6 +1335,47 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Reconnect => self.connect(),
+            Message::ReloadConfig => {
+                let (config, warnings) = config::Config::load();
+                for warning in &warnings {
+                    tracing::warn!("{warning}");
+                }
+                self.instant_buyout = config.poe2_instant_buyout;
+                self.active_anchor = config.panel.anchor_for(None, self.active_anchor);
+                let env_lang = lang::forced();
+                self.lang_forced = env_lang.is_some() || config.language.is_some();
+                if let Some(tag) = env_lang.or_else(|| config.language.clone()) {
+                    let lang = lang::cached_for(self.game, &tag);
+                    lang::set_current(lang.clone());
+                    self.lang = lang;
+                }
+                self.config = config;
+                self.notice_is_wait = false;
+                if warnings.is_empty() {
+                    self.notice = Some(self.lang.text("pt.config_reloaded"));
+                    self.notice_is_error = false;
+                } else {
+                    self.notice = Some(warnings.join("; "));
+                    self.notice_is_error = true;
+                }
+                Task::none()
+            }
+            Message::WindowClosed(id) => {
+                if self.window_id == Some(id) {
+                    self.window_id = None;
+                }
+                Task::none()
+            }
+            Message::HotkeyReady => {
+                self.hotkey_error = None;
+                self.refresh_tray_status();
+                Task::none()
+            }
+            Message::HotkeyError(error) => {
+                self.hotkey_error = Some(error);
+                self.refresh_tray_status();
+                Task::none()
+            }
             Message::Refresh => self.start_search(),
             Message::Capture => self.start_capture(),
             Message::FilterToggled(index, include) => {
@@ -1326,7 +1459,7 @@ impl App {
                 tracing::info!(?combo, "hotkey triggered a capture");
                 // A price check from the game has to reveal the panel, otherwise the result lands in
                 // a surface that draws nothing.
-                let reveal = if self.visible {
+                let reveal = if self.is_visible() {
                     Task::none()
                 } else {
                     self.show()
@@ -1362,6 +1495,7 @@ impl App {
                         let host =
                             Arc::into_inner(host).expect("a fresh connection has no other owner");
                         self.host = Some(Arc::new(Mutex::new(host)));
+                        self.refresh_tray_status();
                     }
                     Err(error) => {
                         // The watchdog retries every few seconds and the log lives for weeks in the
@@ -1373,6 +1507,7 @@ impl App {
                         }
                         self.connection_error = Some(error);
                         self.host = None;
+                        self.refresh_tray_status();
                     }
                 }
                 if self.capture_when_connected {
@@ -1390,6 +1525,11 @@ impl App {
                         let game = host_game_to_data(captured.item.game);
                         let game_changed = self.game != game;
                         self.game = game;
+                        self.active_anchor = self
+                            .config
+                            .panel
+                            .anchor_for(captured.item.pointer_side, self.active_anchor);
+                        self.refresh_tray_status();
                         let language = captured.item.language;
                         // The item text names the client language, so the panel's chrome can speak
                         // it too — unless the player pinned a language with `PT_LANG`.
@@ -1445,6 +1585,7 @@ impl App {
                 self.host = None;
                 self.capture_when_connected = false;
                 self.connection_error = Some(String::from("the game window is gone"));
+                self.refresh_tray_status();
                 Task::none()
             }
             Message::Searched(search, result) => {
@@ -1536,7 +1677,7 @@ impl App {
                 Task::none()
             }
             Message::TogglePanel => {
-                if self.visible {
+                if self.is_visible() {
                     self.hide()
                 } else {
                     self.show()
@@ -1572,13 +1713,21 @@ impl App {
         Task::none()
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        // A hidden panel still owns its layer surface; drawing nothing lets the game show through.
-        if !self.visible {
+    fn view(&self, _window: iced::window::Id) -> Element<'_, Message> {
+        if !self.is_visible() {
             return container(column![]).into();
         }
 
         let mut content = column![self.title_view()];
+
+        if let Some(error) = &self.hotkey_error {
+            content = content.push(
+                text(self.lang.f2("pt.hotkey_error", self.config.hotkey, error))
+                    .size(10)
+                    .color(DANGER)
+                    .wrapping(Wrapping::Word),
+            );
+        }
 
         if let Some(error) = &self.capture_error {
             content = content.push(
@@ -1612,7 +1761,11 @@ impl App {
             );
         }
 
-        content = content.push(text(self.lang.text("pt.hint")).size(10).color(DIM));
+        content = content.push(
+            text(self.lang.f1("pt.hint", self.config.hotkey))
+                .size(10)
+                .color(DIM),
+        );
 
         container(content.spacing(SPACING as f32))
             .width(Length::Fill)
@@ -1631,71 +1784,58 @@ impl App {
         }
     }
 
-    /// Reveals the panel and lets it receive input again.
+    /// Opens a fresh layer surface for the panel on the configured output and anchor (P1-6).
     fn show(&mut self) -> Task<Message> {
-        self.visible = true;
-        let Some((x, y, width, height)) = panel_extent(true, self.panel_height).input else {
+        if self.window_id.is_some() {
+            return Task::none();
+        }
+        let height = self.content_height().clamp(220, 1000);
+        self.panel_height = height;
+        self.applied_anchor = self.active_anchor;
+        let settings = panel_shell_settings(
+            height,
+            self.active_anchor,
+            self.config.panel.output_option(),
+        );
+        let (id, task) = Message::layershell_open(settings);
+        self.window_id = Some(id);
+        task
+    }
+
+    /// Destroys the layer surface while hidden so direct scanout/VRR and game clicks are untouched.
+    fn hide(&mut self) -> Task<Message> {
+        let Some(id) = self.window_id.take() else {
             return Task::none();
         };
-        Task::batch([
-            Task::done(Message::KeyboardInteractivityChange(
-                KeyboardInteractivity::OnDemand,
-            )),
-            Task::done(Message::SetInputRegion(RegionActionCB::new(
-                move |region| {
-                    let _ = region.add(x, y, width, height);
-                },
-            ))),
-        ])
+        Task::done(Message::RemoveWindow(id))
     }
 
-    /// Draws nothing and lets clicks reach the game, while the tray keeps running.
-    fn hide(&mut self) -> Task<Message> {
-        self.visible = false;
-        Task::batch([
-            Task::done(Message::KeyboardInteractivityChange(
-                KeyboardInteractivity::None,
-            )),
-            Task::done(Message::SetInputRegion(RegionActionCB::new(|_| {}))),
-        ])
-    }
-
-    /// Sizes the layer surface to what the panel is showing.
-    ///
-    /// A layer surface has one fixed size, so instead of a fixed tall window the panel asks the
-    /// compositor for exactly the height its blocks need. The estimate below mirrors the view:
-    /// blocks are fixed height except the title, the listings (capped at five) and the filter rows
-    /// (capped by their own scroll), which keeps it accurate without a layout pass.
-    ///
-    /// The input region is only touched while the panel is visible: a resize of a hidden panel used
-    /// to make its whole rectangle clickable again, and it swallowed clicks on the game until the
-    /// player hid it a second time (P0-2).
+    /// Sizes and anchors the open layer surface to what the panel is showing.
     fn relayout(&mut self) -> Task<Message> {
         let height = self.content_height().clamp(220, 1000);
-        if height == self.panel_height {
+        let Some(id) = self.window_id else {
+            self.panel_height = height;
+            return Task::none();
+        };
+        if height == self.panel_height && self.active_anchor == self.applied_anchor {
             return Task::none();
         }
         self.panel_height = height;
-
-        let extent = panel_extent(self.visible, height);
-        let mut tasks = vec![Task::done(Message::LayoutChange {
-            anchor: Anchor::Top | Anchor::Left,
-            size: extent.size,
-        })];
-        if let Some((x, y, width, height)) = extent.input {
-            tasks.push(Task::done(Message::SetInputRegion(RegionActionCB::new(
-                move |region| {
-                    let _ = region.add(x, y, width, height);
-                },
-            ))));
-        }
-        Task::batch(tasks)
+        self.applied_anchor = self.active_anchor;
+        Task::done(Message::LayoutChange {
+            id,
+            anchor: self.active_anchor,
+            size: LayerSize::px(PANEL_WIDTH as u32, height as u32),
+        })
     }
 
     fn content_height(&self) -> i32 {
         let mut height = PADDING * 2;
         height += self.title_height();
 
+        if self.hotkey_error.is_some() {
+            height += SPACING + 16;
+        }
         if self.capture_error.is_some() {
             height += SPACING + 16;
         }
@@ -1833,7 +1973,7 @@ impl App {
                 if self.connection_error.is_some() {
                     self.lang.text("pt.no_window")
                 } else {
-                    self.lang.text("pt.hover_hint")
+                    self.lang.f1("pt.hover_hint", self.config.hotkey)
                 },
             ),
         };
@@ -2269,7 +2409,7 @@ impl App {
                 text(if self.busy {
                     self.lang.text("pt.capturing")
                 } else {
-                    self.lang.text("pt.capture")
+                    self.lang.f1("pt.capture", self.config.hotkey)
                 })
                 .size(12)
             )
@@ -2376,22 +2516,29 @@ fn watchdog_stream() -> impl iced::futures::Stream<Item = Message> {
 ///
 /// The signature is dictated by `Subscription::run_with`, which hands the stream builder a reference to
 /// the key it was registered with.
-#[allow(clippy::ptr_arg, reason = "run_with keys the stream on &T")]
-fn hotkey_stream(x_display: &String) -> impl iced::futures::Stream<Item = Message> + use<> {
-    let x_display = x_display.clone();
-    tracing::info!(%x_display, "starting the hotkey listener");
+fn hotkey_stream(key: &(String, Combo)) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let (x_display, combo) = key.clone();
+    tracing::info!(%x_display, %combo, "starting the hotkey listener");
     iced::stream::channel(
         16,
         move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-            std::thread::spawn(move || match Hotkeys::spawn(&x_display, &HOTKEYS) {
+            let combos = [combo];
+            std::thread::spawn(move || match Hotkeys::spawn(&x_display, &combos) {
                 Ok(hotkeys) => {
+                    let _ = output.try_send(Message::HotkeyReady);
                     for combo in hotkeys.into_receiver() {
                         if output.try_send(Message::Hotkey(combo)).is_err() {
-                            break;
+                            return;
                         }
                     }
+                    let _ = output.try_send(Message::HotkeyError(String::from(
+                        "hotkey listener stopped",
+                    )));
                 }
-                Err(error) => tracing::error!(%error, "global hotkeys are unavailable"),
+                Err(error) => {
+                    tracing::error!(%error, %combo, "global hotkeys are unavailable");
+                    let _ = output.try_send(Message::HotkeyError(error.to_string()));
+                }
             });
             // The listener lives in its own thread; this stream only forwards its events.
             std::future::pending::<()>().await;
@@ -2933,13 +3080,21 @@ async fn copy_text(host: Arc<Mutex<Host>>, text: String) {
 ///
 /// The parse needs the game data, which may have to be read from disk the first time the client
 /// speaks a new language; that is I/O the UI thread must not do.
-async fn capture(host: Arc<Mutex<Host>>) -> Result<CaptureResult, String> {
+async fn capture(
+    host: Arc<Mutex<Host>>,
+    options: CaptureOptions,
+    ui_lang: Lang,
+) -> Result<CaptureResult, String> {
     run_blocking(move || {
         let item = lock(&host)
-            .capture_item_text(&CaptureOptions::default())
+            .capture_item_text(&options)
             .map_err(|error| error.to_string())?;
         let game = host_game_to_data(item.game);
-        let parsed = parse_item_caught(game, &item.text, item.language);
+        let parsed = if pt_data::is_supported_language(item.language) {
+            parse_item_caught(game, &item.text, item.language)
+        } else {
+            Err(unsupported_language_error(item.language, Some(&ui_lang)))
+        };
         Ok(CaptureResult { item, parsed })
     })
     .await
@@ -2974,13 +3129,14 @@ async fn price_check(
     properties: Vec<PropertyChoice>,
     pseudo: Vec<PseudoChoice>,
     status: ListingStatus,
+    league_override: Option<String>,
     cancel: CancelToken,
     lang: Lang,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
         let game = item.game;
-        let league = search_league(&client, game)?;
+        let league = search_league(&client, game, league_override.as_deref())?;
         let request = pt_trade::build_query_with_status(
             &item,
             &league,
@@ -3001,12 +3157,13 @@ async fn price_check(
 async fn bulk_check(
     client: pt_trade::Client,
     request: pt_trade::ExchangeRequest,
+    league_override: Option<String>,
     cancel: CancelToken,
     lang: Lang,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<BulkOutcome, String> {
     run_blocking(move || {
-        let league = search_league(&client, Game::Poe1)?;
+        let league = search_league(&client, Game::Poe1, league_override.as_deref())?;
         client
             .exchange_cancellable(&league, &request, &cancel, &mut notice)
             .map_err(|error| error_text(&error, &lang))
@@ -3041,9 +3198,10 @@ async fn ninja_check(
     client: pt_trade::Client,
     item: Item,
     overview_type: &'static str,
+    league_override: Option<String>,
 ) -> Result<NinjaQuote, String> {
     run_blocking(move || {
-        let league = search_league(&client, Game::Poe2)?;
+        let league = search_league(&client, Game::Poe2, league_override.as_deref())?;
         ninja_quote_for(&client, &league, overview_type, &item)
     })
     .await
@@ -3239,15 +3397,40 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(DEBOUNCE_MS - 10));
     }
 
-    /// Regression (P0-2): a hidden panel keeps its surface but must not own an input region. A
-    /// resize used to set one from `relayout` regardless of visibility, so a search that finished
-    /// after Esc left an invisible rectangle swallowing clicks on the game.
     #[test]
-    fn a_hidden_panel_asks_for_no_input_region() {
-        assert_eq!(panel_extent(false, 400).input, None);
+    fn panel_shell_settings_use_overlay_layer_margins_and_output() {
+        let settings = panel_shell_settings(
+            420,
+            Anchor::Top | Anchor::Right,
+            OutputOption::OutputName(String::from("DP-1")),
+        );
+        assert_eq!(settings.layer, Layer::Overlay);
+        assert_eq!(settings.anchor, Anchor::Top | Anchor::Right);
+        assert_eq!(settings.size, LayerSize::px(PANEL_WIDTH as u32, 420));
         assert_eq!(
-            panel_extent(true, 400).input,
-            Some((0, 0, PANEL_WIDTH, 400))
+            settings.margin,
+            Some(Margin {
+                top: PANEL_MARGIN,
+                right: PANEL_MARGIN,
+                bottom: PANEL_MARGIN,
+                left: PANEL_MARGIN,
+            })
+        );
+        assert_eq!(
+            settings.output_option,
+            OutputOption::OutputName(String::from("DP-1"))
+        );
+    }
+
+    #[test]
+    fn unsupported_client_language_returns_explicit_error() {
+        let Err(err) = game_data(Game::Poe2, "de") else {
+            panic!("expected unsupported language error");
+        };
+        assert!(err.contains("de"), "unexpected error: {err}");
+        assert!(
+            err.contains("en, ru, ko, cmn-Hant"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -13,10 +13,10 @@ pub mod input;
 use std::time::Duration;
 
 use x11rb::connection::Connection as _;
-use x11rb::protocol::xproto::Window;
+use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
-pub use game::{GameKind, GameWindow, WindowGeometry};
+pub use game::{GameKind, GameWindow, ScreenSide, WindowGeometry};
 
 /// How long to wait for the game to put the item text into the clipboard.
 const POLL_DELAY: Duration = Duration::from_millis(48);
@@ -61,6 +61,8 @@ pub struct CapturedItem {
     pub language: &'static str,
     /// Which game window supplied the item.
     pub game: GameKind,
+    /// Horizontal half of the game window holding the cursor at capture time.
+    pub pointer_side: Option<ScreenSide>,
 }
 
 /// First lines of the item text, per client language.
@@ -220,6 +222,11 @@ impl Host {
         self.clipboard_owner.set(text.into());
     }
 
+    /// Replaces the clipboard content with a hint asking clipboard managers not to record it.
+    pub fn write_clipboard_secret(&self, text: impl Into<String>) {
+        self.clipboard_owner.set_secret(text.into());
+    }
+
     /// Empties the clipboard by releasing the selection, so it is empty without this process
     /// holding it (and every later paste is not served by us).
     pub fn clear_clipboard(&self) {
@@ -259,10 +266,16 @@ impl Host {
             }
         })?;
         let game_kind = active.game;
+        let pointer_side = game::pointer_side(&self.conn, self.root, &active)
+            .ok()
+            .flatten();
 
-        let previous = self.read_clipboard().unwrap_or(None);
-        let placeholder = format!("__PT_FORCE_EMPTY_{}", now_millis());
-        self.write_clipboard(placeholder.clone());
+        let previous = clipboard::inspect(&self.conn, self.clipboard_window, &self.clipboard_atoms)
+            .unwrap_or(clipboard::ClipboardState::Empty);
+        if !matches!(previous, clipboard::ClipboardState::NonText { .. }) {
+            let placeholder = format!("__PT_FORCE_EMPTY_{}", now_millis());
+            self.write_clipboard_secret(placeholder);
+        }
 
         input::send_ctrl_c(&self.conn, self.root)?;
 
@@ -270,12 +283,31 @@ impl Host {
         let captured = loop {
             std::thread::sleep(POLL_DELAY);
 
+            // When the previous clipboard held non-text data (e.g. a screenshot), we skipped the
+            // placeholder to keep it intact. Wait until the selection owner changes before reading
+            // so we neither spam conversion requests on the image nor lose it if nothing hovered.
+            if let clipboard::ClipboardState::NonText { owner } = &previous {
+                let current_owner = self
+                    .conn
+                    .get_selection_owner(self.clipboard_atoms.clipboard)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .map(|reply| reply.owner);
+                if current_owner == Some(*owner) {
+                    if std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    continue;
+                }
+            }
+
             let text = self.read_clipboard().unwrap_or(None).unwrap_or_default();
             if let Some(language) = detect_language(&text) {
                 break Some(CapturedItem {
                     text,
                     language,
                     game: game_kind,
+                    pointer_side,
                 });
             }
 
@@ -286,10 +318,13 @@ impl Host {
 
         if options.restore_clipboard {
             match previous {
-                Some(text) => self.write_clipboard(text),
+                clipboard::ClipboardState::Text(text) => self.write_clipboard_secret(text),
                 // Do not grab the selection to serve nothing: the clipboard was empty before the
                 // check, and owning it with an empty string would keep it that way until exit.
-                None => self.clear_clipboard(),
+                clipboard::ClipboardState::Empty => self.clear_clipboard(),
+                // Preserve non-text selections (images, rich text) rather than overwriting or
+                // clearing them when we could not capture their original representation.
+                clipboard::ClipboardState::NonText { .. } => {}
             }
         }
 

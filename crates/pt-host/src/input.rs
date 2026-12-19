@@ -33,9 +33,54 @@ pub const KEY_F: &str = "AC04";
 /// game is a Windows build with its own keyboard handling, so what it needs is the physical key.
 fn key_name_of(keysym: u32) -> Option<&'static str> {
     match keysym {
-        0x0063 => Some(KEY_C),
-        0x0064 => Some(KEY_D),
-        0x0066 => Some(KEY_F),
+        0x0061 => Some("AC01"), // a
+        0x0062 => Some("AB05"), // b
+        0x0063 => Some(KEY_C),  // c
+        0x0064 => Some(KEY_D),  // d
+        0x0065 => Some("AD03"), // e
+        0x0066 => Some(KEY_F),  // f
+        0x0067 => Some("AC05"), // g
+        0x0068 => Some("AC06"), // h
+        0x0069 => Some("AD08"), // i
+        0x006a => Some("AC07"), // j
+        0x006b => Some("AC08"), // k
+        0x006c => Some("AC09"), // l
+        0x006d => Some("AB07"), // m
+        0x006e => Some("AB06"), // n
+        0x006f => Some("AD09"), // o
+        0x0070 => Some("AD10"), // p
+        0x0071 => Some("AD01"), // q
+        0x0072 => Some("AD04"), // r
+        0x0073 => Some("AC02"), // s
+        0x0074 => Some("AD05"), // t
+        0x0075 => Some("AD07"), // u
+        0x0076 => Some("AB04"), // v
+        0x0077 => Some("AD02"), // w
+        0x0078 => Some("AB02"), // x
+        0x0079 => Some("AD06"), // y
+        0x007a => Some("AB01"), // z
+        0x0031 => Some("AE01"), // 1
+        0x0032 => Some("AE02"), // 2
+        0x0033 => Some("AE03"), // 3
+        0x0034 => Some("AE04"), // 4
+        0x0035 => Some("AE05"), // 5
+        0x0036 => Some("AE06"), // 6
+        0x0037 => Some("AE07"), // 7
+        0x0038 => Some("AE08"), // 8
+        0x0039 => Some("AE09"), // 9
+        0x0030 => Some("AE10"), // 0
+        0xffbe => Some("FK01"), // F1
+        0xffbf => Some("FK02"), // F2
+        0xffc0 => Some("FK03"), // F3
+        0xffc1 => Some("FK04"), // F4
+        0xffc2 => Some("FK05"), // F5
+        0xffc3 => Some("FK06"), // F6
+        0xffc4 => Some("FK07"), // F7
+        0xffc5 => Some("FK08"), // F8
+        0xffc6 => Some("FK09"), // F9
+        0xffc7 => Some("FK10"), // F10
+        0xffc8 => Some("FK11"), // F11
+        0xffc9 => Some("FK12"), // F12
         _ => None,
     }
 }
@@ -207,6 +252,10 @@ mod tests {
         assert_eq!(key_name_of(KEYSYM_C), Some(KEY_C));
         assert_eq!(key_name_of(0x0064), Some(KEY_D));
         assert_eq!(key_name_of(0x0066), Some(KEY_F));
+        assert_eq!(key_name_of(0x0031), Some("AE01"));
+        assert_eq!(key_name_of(0x0030), Some("AE10"));
+        assert_eq!(key_name_of(0xffbe), Some("FK01"));
+        assert_eq!(key_name_of(0xffc9), Some("FK12"));
         // Control is looked up by symbol: every layout carries it, and it is not a letter.
         assert_eq!(key_name_of(KEYSYM_CONTROL_L), None);
     }

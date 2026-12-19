@@ -30,9 +30,20 @@ const ATOM_CLIPBOARD: &str = "CLIPBOARD";
 const ATOM_UTF8_STRING: &str = "UTF8_STRING";
 const ATOM_TARGETS: &str = "TARGETS";
 const ATOM_TEXT: &str = "TEXT";
+const ATOM_KDE_PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
+const KDE_PASSWORD_HINT_VALUE: &[u8] = b"secret";
+const TIMESTAMP_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Creates a 1x1 override-redirect window used as the requestor of clipboard conversions.
 pub fn create_helper_window(conn: &RustConnection, root: Window) -> Result<Window> {
+    create_helper_window_with_mask(conn, root, EventMask::NO_EVENT)
+}
+
+fn create_helper_window_with_mask(
+    conn: &RustConnection,
+    root: Window,
+    event_mask: EventMask,
+) -> Result<Window> {
     let window = conn.generate_id()?;
     conn.create_window(
         x11rb::COPY_DEPTH_FROM_PARENT,
@@ -45,7 +56,9 @@ pub fn create_helper_window(conn: &RustConnection, root: Window) -> Result<Windo
         0,
         WindowClass::INPUT_OUTPUT,
         x11rb::COPY_FROM_PARENT,
-        &CreateWindowAux::new().override_redirect(1),
+        &CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(event_mask),
     )?
     .check()?;
     Ok(window)
@@ -61,12 +74,13 @@ fn atom(conn: &RustConnection, name: &str) -> Result<Atom> {
 /// connection keeps one set instead of looking them up again per read.
 #[derive(Debug, Clone, Copy)]
 pub struct Atoms {
-    clipboard: Atom,
+    pub(crate) clipboard: Atom,
     targets: Atom,
     utf8: Atom,
     text: Atom,
     string: Atom,
     property: Atom,
+    kde_password_hint: Atom,
 }
 
 impl Atoms {
@@ -79,7 +93,33 @@ impl Atoms {
             text: atom(conn, ATOM_TEXT)?,
             string: Atom::from(AtomEnum::STRING),
             property: atom(conn, PROPERTY_NAME)?,
+            kde_password_hint: atom(conn, ATOM_KDE_PASSWORD_HINT)?,
         })
+    }
+}
+
+/// Snapshot of what the `CLIPBOARD` selection currently holds before a capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardState {
+    Empty,
+    Text(String),
+    NonText { owner: Window },
+}
+
+/// Inspects `CLIPBOARD` so a capture never overwrites or clears an image/rich selection.
+pub fn inspect(conn: &RustConnection, window: Window, atoms: &Atoms) -> Result<ClipboardState> {
+    let owner = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
+    if owner == x11rb::NONE {
+        return Ok(ClipboardState::Empty);
+    }
+    if let Some(text) = read(conn, window, atoms)? {
+        return Ok(ClipboardState::Text(text));
+    }
+    let owner_after = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
+    if owner_after != x11rb::NONE {
+        Ok(ClipboardState::NonText { owner: owner_after })
+    } else {
+        Ok(ClipboardState::Empty)
     }
 }
 
@@ -144,10 +184,13 @@ pub fn read(conn: &RustConnection, window: Window, atoms: &Atoms) -> Result<Opti
 
 enum Command {
     /// Take the selection and serve `text`; `None` releases the selection instead, which is how an
-    /// empty clipboard stays empty without this process holding it.
+    /// empty clipboard stays empty without this process holding it. When `secret` is true, the
+    /// bridge advertises `x-kde-passwordManagerHint = secret` so clipboard managers skip transient
+    /// capture placeholders and restores.
     Set {
         text: Option<String>,
-        done: mpsc::SyncSender<()>,
+        secret: bool,
+        done: mpsc::SyncSender<bool>,
     },
     Stop,
 }
@@ -181,17 +224,27 @@ impl Owner {
 
     /// Makes `text` the clipboard content and waits until the selection is actually ours.
     pub fn set(&self, text: String) {
-        self.send(Some(text));
+        self.send(Some(text), false);
+    }
+
+    /// Makes transient `text` the clipboard content while hinting clipboard managers not to record
+    /// it in history (`x-kde-passwordManagerHint = secret`).
+    pub fn set_secret(&self, text: String) {
+        self.send(Some(text), true);
     }
 
     /// Empties the clipboard by giving up the selection.
     pub fn clear(&self) {
-        self.send(None);
+        self.send(None, false);
     }
 
-    fn send(&self, text: Option<String>) {
+    fn send(&self, text: Option<String>, secret: bool) {
         let (done, wait) = mpsc::sync_channel(1);
-        if self.commands.send(Command::Set { text, done }).is_ok() {
+        if self
+            .commands
+            .send(Command::Set { text, secret, done })
+            .is_ok()
+        {
             let _ = wait.recv_timeout(Duration::from_millis(200));
         }
     }
@@ -219,35 +272,64 @@ fn serve(
     let _ = ready.send(Ok(()));
 
     let mut current = String::new();
+    let mut secret = false;
     let mut owns_selection = false;
 
     loop {
         match incoming.recv_timeout(Duration::from_millis(20)) {
-            Ok(Command::Set { text, done }) => {
+            Ok(Command::Set {
+                text,
+                secret: next_secret,
+                done,
+            }) => {
+                // Drain pending SelectionClear/SelectionRequest events first so ownership state is
+                // up to date before deciding how to answer this command (P1-5).
+                if !drain_events(&conn, &atoms, &current, secret, &mut owns_selection) {
+                    return;
+                }
                 match text {
                     Some(text) => {
                         current = text;
-                        if !owns_selection {
-                            owns_selection = conn
-                                .set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)
-                                .and_then(|_| conn.flush())
-                                .is_ok();
-                        }
+                        secret = next_secret;
+                        let time = server_timestamp(
+                            &conn,
+                            window,
+                            &atoms,
+                            &current,
+                            secret,
+                            &mut owns_selection,
+                        );
+                        let set_ok = conn
+                            .set_selection_owner(window, atoms.clipboard, time)
+                            .and_then(|_| conn.flush())
+                            .is_ok();
+                        owns_selection = set_ok
+                            && conn
+                                .get_selection_owner(atoms.clipboard)
+                                .ok()
+                                .and_then(|cookie| cookie.reply().ok())
+                                .is_some_and(|reply| reply.owner == window);
+                        let _ = done.send(owns_selection);
                     }
                     None => {
                         current.clear();
+                        secret = false;
                         if owns_selection {
-                            let _ = conn.set_selection_owner(
-                                x11rb::NONE,
-                                atoms.clipboard,
-                                x11rb::CURRENT_TIME,
+                            let time = server_timestamp(
+                                &conn,
+                                window,
+                                &atoms,
+                                &current,
+                                secret,
+                                &mut owns_selection,
                             );
+                            let _ = conn.set_selection_owner(x11rb::NONE, atoms.clipboard, time);
                             let _ = conn.flush();
                             owns_selection = false;
                         }
+                        let _ = done.send(false);
                     }
                 }
-                let _ = done.send(());
             }
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::debug!("clipboard server stopping");
@@ -256,26 +338,96 @@ fn serve(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
 
-        loop {
-            match conn.poll_for_event() {
-                Ok(Some(event)) => match event {
-                    Event::SelectionRequest(request) => {
-                        answer(&conn, &atoms, &current, &request);
-                    }
-                    Event::SelectionClear(_) => {
-                        tracing::debug!("selection lost");
-                        owns_selection = false;
-                    }
-                    Event::Error(error) => {
-                        tracing::warn!(?error, "X11 error in the clipboard server")
-                    }
-                    other => tracing::debug!(?other, "clipboard server event"),
-                },
-                Ok(None) => break,
-                Err(error) => {
-                    tracing::warn!(%error, "clipboard server connection failed");
-                    return;
+        if !drain_events(&conn, &atoms, &current, secret, &mut owns_selection) {
+            return;
+        }
+    }
+}
+
+fn drain_events(
+    conn: &RustConnection,
+    atoms: &Atoms,
+    current: &str,
+    secret: bool,
+    owns_selection: &mut bool,
+) -> bool {
+    loop {
+        match conn.poll_for_event() {
+            Ok(Some(event)) => match event {
+                Event::SelectionRequest(request) => {
+                    answer(conn, atoms, current, secret, &request);
                 }
+                Event::SelectionClear(_) => {
+                    tracing::debug!("selection lost");
+                    *owns_selection = false;
+                }
+                Event::PropertyNotify(_) => {}
+                Event::Error(error) => {
+                    tracing::warn!(?error, "X11 error in the clipboard server")
+                }
+                other => tracing::debug!(?other, "clipboard server event"),
+            },
+            Ok(None) => return true,
+            Err(error) => {
+                tracing::warn!(%error, "clipboard server connection failed");
+                return false;
+            }
+        }
+    }
+}
+
+/// Obtains a fresh X server timestamp for ICCCM-compliant `SetSelectionOwner` calls by issuing a
+/// zero-length property append on our owner window and waiting for `PropertyNotify`.
+fn server_timestamp(
+    conn: &RustConnection,
+    window: Window,
+    atoms: &Atoms,
+    current: &str,
+    secret: bool,
+    owns_selection: &mut bool,
+) -> u32 {
+    let ok = conn
+        .change_property8(
+            PropMode::APPEND,
+            window,
+            atoms.property,
+            AtomEnum::STRING,
+            &[],
+        )
+        .and_then(|_| conn.flush())
+        .is_ok();
+    if !ok {
+        return x11rb::CURRENT_TIME;
+    }
+
+    let deadline = Instant::now() + TIMESTAMP_TIMEOUT;
+    loop {
+        match conn.poll_for_event() {
+            Ok(Some(Event::PropertyNotify(event)))
+                if event.window == window && event.atom == atoms.property =>
+            {
+                return event.time;
+            }
+            Ok(Some(Event::SelectionRequest(request))) => {
+                answer(conn, atoms, current, secret, &request);
+            }
+            Ok(Some(Event::SelectionClear(_))) => {
+                tracing::debug!("selection lost");
+                *owns_selection = false;
+            }
+            Ok(Some(Event::Error(error))) => {
+                tracing::warn!(?error, "X11 error while fetching clipboard timestamp");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return x11rb::CURRENT_TIME;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed waiting for clipboard timestamp");
+                return x11rb::CURRENT_TIME;
             }
         }
     }
@@ -290,17 +442,27 @@ fn init(display: &str) -> std::result::Result<(RustConnection, Window, Atoms), S
         .get(screen_num)
         .ok_or_else(|| "the X display has no screen".to_owned())?
         .root;
-    let window = create_helper_window(&conn, root).map_err(|error| error.to_string())?;
+    let window = create_helper_window_with_mask(&conn, root, EventMask::PROPERTY_CHANGE)
+        .map_err(|error| error.to_string())?;
 
     let atoms = Atoms::load(&conn).map_err(|error| error.to_string())?;
 
     Ok((conn, window, atoms))
 }
 
+fn targets_for(atoms: &Atoms, secret: bool) -> Vec<Atom> {
+    let mut targets = vec![atoms.targets, atoms.utf8, atoms.string, atoms.text];
+    if secret {
+        targets.push(atoms.kde_password_hint);
+    }
+    targets
+}
+
 fn answer(
     conn: &RustConnection,
     atoms: &Atoms,
     current: &str,
+    secret: bool,
     request: &x11rb::protocol::xproto::SelectionRequestEvent,
 ) {
     let mut property = x11rb::NONE;
@@ -312,13 +474,22 @@ fn answer(
     );
 
     let written = if request.target == atoms.targets {
-        let targets = [atoms.targets, atoms.utf8, atoms.string, atoms.text];
+        let targets = targets_for(atoms, secret);
         conn.change_property32(
             PropMode::REPLACE,
             request.requestor,
             request.property,
             AtomEnum::ATOM,
             &targets,
+        )
+        .is_ok()
+    } else if secret && request.target == atoms.kde_password_hint {
+        conn.change_property8(
+            PropMode::REPLACE,
+            request.requestor,
+            request.property,
+            atoms.utf8,
+            KDE_PASSWORD_HINT_VALUE,
         )
         .is_ok()
     } else if request.target == atoms.utf8
@@ -360,4 +531,28 @@ fn answer(
     };
     let _ = conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify);
     let _ = conn.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_atoms() -> Atoms {
+        Atoms {
+            clipboard: 1,
+            targets: 2,
+            utf8: 3,
+            text: 4,
+            string: 5,
+            property: 6,
+            kde_password_hint: 7,
+        }
+    }
+
+    #[test]
+    fn targets_include_password_hint_only_for_secret_writes() {
+        let atoms = fake_atoms();
+        assert_eq!(targets_for(&atoms, false), vec![2, 3, 5, 4]);
+        assert_eq!(targets_for(&atoms, true), vec![2, 3, 5, 4, 7]);
+    }
 }
