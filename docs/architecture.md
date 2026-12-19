@@ -146,10 +146,15 @@ the roll (with the `min(1-10)` range notation and legacy-roll detection). Multi-
 spans of increasing length. Stat groups (one printed line, several trade stats) are resolved by item category, by
 value, or by merging the trade ids, depending on the group's `resolve.strat`.
 
-An advanced copy (`Ctrl+Alt+C`) is read header-first: each `{ ... }` line names the modifier type (`crafted`,
-`fractured`, `implicit`, the eldritch implicits, …), the stat lines under it are matched with that type, and the header
-is dropped. Plain text has no such marker, so a crafted or fractured line there is searched as an explicit one. Tier,
-mod name and tags are parsed by upstream to pick filters and are not used here yet.
+An advanced copy (`Ctrl+Alt+C`, default `copy_mode = "advanced"` in `config.toml`) is read header-first: each `{ ... }`
+line names the modifier type (`crafted`, `fractured`, `desecrated`, `implicit`, the eldritch implicits, …) and modifier
+tier (`(Tier: N)` / `(Уровень: N)`), the stat lines under it are matched with that type, and the header is dropped.
+Before injecting `Ctrl+Alt+C` / `Ctrl+C`, `pt-host` waits briefly for the hotkey trigger key (e.g. `F`) to be released
+so the game never sees `Ctrl+F+C` and drops the first copy. `pt_trade::default_choices` automatically turns on T1–T2
+explicit rolls on non-uniques (while still deduplicating any line absorbed into an enabled pseudo total) and shows `[T1]`
+badges in the filter editor. Currency conversion rates are persisted to `$XDG_CACHE_HOME/poe-tradderr/rates.json` (6 h
+TTL) so the first search after restart pools currencies immediately; the price block shows the unique seller count next
+to the median and the filter header exposes a quick listing-age chip (`Any -> 1d -> 3d -> 1w`).
 
 Measured on the real snapshots (release build): 28 ms to load `en`, 12 µs per item parse. Data is loaded once per
 client language and cached.

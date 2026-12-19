@@ -17,6 +17,9 @@ use crate::{Error, Result};
 /// The game is a Windows build, so it reacts to the `C` keysym regardless of the host layout.
 const KEYSYM_C: u32 = 0x0063;
 const KEYSYM_CONTROL_L: u32 = 0xffe3;
+const KEYSYM_CONTROL_R: u32 = 0xffe4;
+const KEYSYM_ALT_L: u32 = 0xffe9;
+const KEYSYM_ALT_R: u32 = 0xffea;
 
 /// The physical keys, named the way the XKB keymap names positions rather than characters.
 ///
@@ -85,9 +88,12 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
     }
 }
 
-/// Delay between the injected key events; Proton drops them when they arrive in one batch or
-/// inside a single frame (16.7 ms at 60 FPS).
-const KEY_DELAY: Duration = Duration::from_millis(12);
+/// Step between pressing/releasing separate modifier keys.
+const MODIFIER_STEP_DELAY: Duration = Duration::from_millis(6);
+/// Settle time after pressing modifier(s) before pressing `C` (crosses a 60 FPS frame).
+const MODIFIER_SETTLE_DELAY: Duration = Duration::from_millis(18);
+/// Hold time between pressing `C` and releasing `C` (crosses a 60 FPS frame).
+const KEY_HOLD_DELAY: Duration = Duration::from_millis(18);
 
 /// Tracks active XTest injections so the raw-event hotkey listener can ignore synthetic modifier
 /// transitions we generated ourselves.
@@ -118,14 +124,60 @@ pub(crate) fn is_key_down(keymap: &[u8; 32], keycode: u8) -> bool {
     keymap[byte] & bit != 0
 }
 
+/// Waits briefly until `keysym` (the hotkey trigger, e.g. `F` for `Ctrl+F`) is physically released
+/// so the game does not see `Ctrl+F+C` and drop the injected copy.
+pub fn wait_key_released(conn: &RustConnection, keysym: u32, max_wait: Duration) {
+    let Ok(keycode) = game_keycode(conn, keysym) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        let Ok(cookie) = conn.query_keymap() else {
+            return;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return;
+        };
+        if !is_key_down(&reply.keys, keycode) || std::time::Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Sends `Ctrl+C`, which is how the game copies the hovered item.
-///
-/// When the user is physically holding `Ctrl` (e.g. pressing `Ctrl+F` repeatedly), injecting a
-/// `Control` release would desync the modifier state and turn the next `Ctrl+F` into a plain `F`.
-/// Querying the X keymap lets us send only `C` while `Ctrl` is already down.
 pub fn send_ctrl_c(conn: &RustConnection, root: Window) -> Result<()> {
+    send_copy(conn, root, false)
+}
+
+fn ctrl_is_held(conn: &RustConnection, ctrl_l: u8, ctrl_r: Option<u8>) -> bool {
+    let keymap = conn
+        .query_keymap()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.keys)
+        .unwrap_or([0; 32]);
+    is_key_down(&keymap, ctrl_l) || ctrl_r.is_some_and(|code| is_key_down(&keymap, code))
+}
+
+/// Sends `Ctrl+C` (plain) or `Ctrl+Alt+C` (advanced modifier tiers/crafted/fractured headers).
+///
+/// When the user is physically holding `Ctrl` (or `Alt`), injecting a release for that modifier
+/// would desync the modifier state and turn the next hotkey into a plain key press. Querying the
+/// X keymap lets us inject only the keys that are not already down.
+pub fn send_copy(conn: &RustConnection, root: Window, advanced: bool) -> Result<()> {
     let ctrl_l = keycode_of(conn, KEYSYM_CONTROL_L)?;
-    let ctrl_r = keycode_of(conn, 0xffe4).ok();
+    let ctrl_r = keycode_of(conn, KEYSYM_CONTROL_R).ok();
+    let alt_l = if advanced {
+        keycode_of(conn, KEYSYM_ALT_L).ok()
+    } else {
+        None
+    };
+    let alt_r = if advanced {
+        keycode_of(conn, KEYSYM_ALT_R).ok()
+    } else {
+        None
+    };
     let c = game_keycode(conn, KEYSYM_C)?;
 
     let keymap = conn
@@ -136,16 +188,48 @@ pub fn send_ctrl_c(conn: &RustConnection, root: Window) -> Result<()> {
         .unwrap_or([0; 32]);
     let ctrl_held =
         is_key_down(&keymap, ctrl_l) || ctrl_r.is_some_and(|code| is_key_down(&keymap, code));
+    let alt_held = alt_l.is_some_and(|code| is_key_down(&keymap, code))
+        || alt_r.is_some_and(|code| is_key_down(&keymap, code));
 
     let _guard = InjectGuard::enter();
-    if ctrl_held {
-        press(conn, root, c)?;
-        release(conn, root, c)?;
-    } else {
-        press(conn, root, ctrl_l)?;
-        press(conn, root, c)?;
-        release(conn, root, c)?;
-        release(conn, root, ctrl_l)?;
+    let mut pressed_ctrl = false;
+    let mut pressed_alt: Option<u8> = None;
+
+    if !ctrl_held {
+        fake_key(conn, root, KEY_PRESS_EVENT, ctrl_l)?;
+        pressed_ctrl = true;
+    }
+    if advanced && !alt_held {
+        let alt = alt_l.ok_or(Error::Keycode(KEYSYM_ALT_L))?;
+        if pressed_ctrl {
+            std::thread::sleep(MODIFIER_STEP_DELAY);
+        }
+        fake_key(conn, root, KEY_PRESS_EVENT, alt)?;
+        pressed_alt = Some(alt);
+    }
+    if pressed_ctrl || pressed_alt.is_some() {
+        std::thread::sleep(MODIFIER_SETTLE_DELAY);
+    }
+
+    // Re-check physical Ctrl right before tapping C: if the user lifted Ctrl while Alt was settling,
+    // press Ctrl_L so we never send a bare Alt+C chord.
+    if !pressed_ctrl && pressed_alt.is_some() && !ctrl_is_held(conn, ctrl_l, ctrl_r) {
+        fake_key(conn, root, KEY_PRESS_EVENT, ctrl_l)?;
+        pressed_ctrl = true;
+        std::thread::sleep(MODIFIER_SETTLE_DELAY);
+    }
+
+    fake_key(conn, root, KEY_PRESS_EVENT, c)?;
+    std::thread::sleep(KEY_HOLD_DELAY);
+    fake_key(conn, root, KEY_RELEASE_EVENT, c)?;
+
+    if let Some(alt) = pressed_alt {
+        std::thread::sleep(MODIFIER_STEP_DELAY);
+        fake_key(conn, root, KEY_RELEASE_EVENT, alt)?;
+    }
+    if pressed_ctrl {
+        std::thread::sleep(MODIFIER_STEP_DELAY);
+        fake_key(conn, root, KEY_RELEASE_EVENT, ctrl_l)?;
     }
 
     conn.flush()?;
@@ -222,18 +306,6 @@ pub fn keycode_of(conn: &RustConnection, keysym: u32) -> Result<u8> {
         .position(|keysyms| keysyms.contains(&keysym))
         .map(|index| min_keycode + index as u8)
         .ok_or(Error::Keycode(keysym))
-}
-
-fn press(conn: &RustConnection, root: Window, keycode: u8) -> Result<()> {
-    fake_key(conn, root, KEY_PRESS_EVENT, keycode)?;
-    std::thread::sleep(KEY_DELAY);
-    Ok(())
-}
-
-fn release(conn: &RustConnection, root: Window, keycode: u8) -> Result<()> {
-    fake_key(conn, root, KEY_RELEASE_EVENT, keycode)?;
-    std::thread::sleep(KEY_DELAY);
-    Ok(())
 }
 
 fn fake_key(conn: &RustConnection, root: Window, kind: u8, keycode: u8) -> Result<()> {

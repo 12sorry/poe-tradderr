@@ -1,0 +1,8 @@
+Item Class: Tablet
+Rarity: Magic
+Breach Tablet
+--------
+Item Level: 80
+--------
+Breaches in Map have 15% increased Pack Size
+Breaches in Map spawn an additional Rare Monster

@@ -533,3 +533,78 @@ fn poe2_unique_waystone_gem_and_russian_ring() {
     assert!(stats.contains(&"# to maximum Life"), "stats: {stats:?}");
     assert!(stats.contains(&"#% to Fire Resistance"), "stats: {stats:?}");
 }
+
+#[test]
+fn poe2_tablet_charm_jewel_flask_rune_and_unique_ring() {
+    let Some(tablet) = parse_poe2("en", "tablet.txt") else {
+        return;
+    };
+    assert_eq!(tablet.rarity, Some(Rarity::Magic));
+    assert_eq!(tablet.info.ref_name, "Breach Tablet");
+    assert_eq!(tablet.category.as_deref(), Some("TowerAugment"));
+
+    let Some(charm) = parse_poe2("en", "charm.txt") else {
+        return;
+    };
+    assert_eq!(charm.info.ref_name, "Amethyst Charm");
+    assert_eq!(charm.category.as_deref(), Some("Charm"));
+
+    let Some(jewel) = parse_poe2("en", "jewel.txt") else {
+        return;
+    };
+    assert_eq!(jewel.rarity, Some(Rarity::Rare));
+    assert_eq!(jewel.info.ref_name, "Ruby");
+    assert_eq!(jewel.category.as_deref(), Some("Jewel"));
+
+    let Some(flask) = parse_poe2("en", "flask.txt") else {
+        return;
+    };
+    assert_eq!(flask.info.ref_name, "Colossal Life Flask");
+    assert_eq!(flask.category.as_deref(), Some("Flask"));
+    assert_eq!(flask.quality, Some(20));
+
+    let Some(rune) = parse_poe2("en", "rune.txt") else {
+        return;
+    };
+    assert_eq!(rune.info.ref_name, "Adept Rune");
+    assert_eq!(rune.category.as_deref(), Some("SoulCore"));
+
+    let Some(unique) = parse_poe2("en", "unique_ring.txt") else {
+        return;
+    };
+    assert_eq!(unique.rarity, Some(Rarity::Unique));
+    assert_eq!(unique.info.ref_name, "Andvarius");
+    assert_eq!(unique.category.as_deref(), Some("Ring"));
+}
+
+#[test]
+fn poe2_advanced_copy_extracts_modifier_tiers() {
+    let Some(ring) = parse_poe2("en", "rare_ring_advanced.txt") else {
+        return;
+    };
+    let tiers: Vec<(ModifierType, Option<u8>, &str)> = ring
+        .mods
+        .iter()
+        .flat_map(|m| {
+            m.stats
+                .iter()
+                .map(move |s| (m.kind, m.tier, s.stat.as_str()))
+        })
+        .collect();
+    assert!(
+        tiers.contains(&(ModifierType::Explicit, Some(1), "# to maximum Life")),
+        "missing T1 life: {tiers:?}"
+    );
+    assert!(
+        tiers.contains(&(ModifierType::Explicit, Some(1), "# to maximum Mana")),
+        "missing T1 mana: {tiers:?}"
+    );
+    assert!(
+        tiers.contains(&(ModifierType::Explicit, Some(2), "#% to Fire Resistance")),
+        "missing T2 fire res: {tiers:?}"
+    );
+    assert!(
+        tiers.contains(&(ModifierType::Explicit, Some(5), "#% to Cold Resistance")),
+        "missing T5 cold res: {tiers:?}"
+    );
+}

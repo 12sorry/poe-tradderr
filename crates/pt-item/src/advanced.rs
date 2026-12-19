@@ -20,10 +20,11 @@ use pt_data::ClientStrings;
 
 use crate::stats::ModifierType;
 
-/// One modifier group of an advanced section: its type and the printed lines under its header.
+/// One modifier group of an advanced section: its type, optional tier, and printed lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdvancedGroup {
     pub kind: ModifierType,
+    pub tier: Option<u8>,
     pub lines: Vec<String>,
 }
 
@@ -47,6 +48,7 @@ pub fn split_section(section: &[String], strings: &ClientStrings) -> Option<Vec<
         if is_header(line) {
             groups.push(AdvancedGroup {
                 kind: kind_of(line, strings),
+                tier: tier_of(line),
                 lines: Vec::new(),
             });
         } else if let Some(group) = groups.last_mut() {
@@ -121,6 +123,45 @@ fn kind_of(header: &str, strings: &ClientStrings) -> ModifierType {
     }
 
     ModifierType::Explicit
+}
+
+/// Extracts the modifier tier number from an advanced header (`(Tier: 1)`, `(Уровень: 3)`, …).
+///
+/// Ignores `(Rank: N)` / `(Ранг: N)` when present alongside a tier, and returns `None` for
+/// headers without a numeric tier (such as eldritch ranks like `(Lesser)` or plain implicits).
+pub(crate) fn tier_of(header: &str) -> Option<u8> {
+    let inner = header
+        .strip_prefix('{')
+        .and_then(|line| line.strip_suffix('}'))
+        .unwrap_or(header);
+    let mod_text = inner.split('\u{2014}').next().unwrap_or(inner);
+    let mut fallback = None;
+    let mut rest = mod_text;
+    while let Some(open) = rest.find('(') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let span = &after_open[..close];
+        rest = &after_open[close + 1..];
+        let Some((label, value)) = span.split_once(':') else {
+            continue;
+        };
+        let Ok(number) = value.trim().parse::<u8>() else {
+            continue;
+        };
+        if number == 0 {
+            continue;
+        }
+        let label = label.trim().to_lowercase();
+        if matches!(label.as_str(), "tier" | "уровень" | "階級" | "등급") {
+            return Some(number);
+        }
+        if !matches!(label.as_str(), "rank" | "ранг") && fallback.is_none() {
+            fallback = Some(number);
+        }
+    }
+    fallback
 }
 
 /// The label part of a header: the quoted mod name and the tier/rank in parentheses are removed.
@@ -262,10 +303,34 @@ mod tests {
         let groups = split_section(&section, &strings).expect("the section is advanced");
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].kind, ModifierType::Crafted);
+        assert_eq!(groups[0].tier, Some(1));
         assert_eq!(groups[0].lines, ["+20 to maximum Life"]);
         assert_eq!(groups[1].kind, ModifierType::Fractured);
+        assert_eq!(groups[1].tier, Some(2));
         assert_eq!(groups[1].lines, ["+35% to Chaos Resistance"]);
 
         assert!(split_section(&["+72 to maximum Life".to_owned()], &strings).is_none());
+    }
+
+    #[test]
+    fn tier_of_extracts_tier_and_ignores_rank_or_eldritch() {
+        assert_eq!(
+            tier_of("{ Prefix Modifier \"Hale\" (Tier: 1) — Life }"),
+            Some(1)
+        );
+        assert_eq!(
+            tier_of("{ Prefix Modifier \"Hale\" (Tier: 2) (Rank: 3) — Life }"),
+            Some(2)
+        );
+        assert_eq!(
+            tier_of("{ Расколотое Свойство-префикс \"Крепкий\" (Уровень: 3) }"),
+            Some(3)
+        );
+        assert_eq!(
+            tier_of("{ Eater of Worlds Implicit Modifier (Lesser) }"),
+            None
+        );
+        assert_eq!(tier_of("{ Implicit Modifier — Elemental }"), None);
+        assert_eq!(tier_of("{ Prefix Modifier (Rank: 2) }"), None);
     }
 }

@@ -293,17 +293,16 @@ fn listen(
                     continue;
                 };
 
+                // Always sync against the live X keymap on a trigger press so neither a modifier
+                // held before launch nor a physical release swallowed during `InjectGuard` can
+                // leave stale state.
+                if let Ok(cookie) = conn.query_keymap()
+                    && let Ok(reply) = cookie.reply()
+                {
+                    modifiers.sync_from_keymap(&reply.keys, &keys.modifiers);
+                }
                 if modifiers.mask() != combo.modifiers {
-                    // Fallback against a stale modifier state (e.g. Ctrl was already held before
-                    // the listener started): check the X server's live keymap before dropping it.
-                    if let Ok(cookie) = conn.query_keymap()
-                        && let Ok(reply) = cookie.reply()
-                    {
-                        modifiers.sync_from_keymap(&reply.keys, &keys.modifiers);
-                    }
-                    if modifiers.mask() != combo.modifiers {
-                        continue;
-                    }
+                    continue;
                 }
                 if last.is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD) {
                     continue;

@@ -962,3 +962,155 @@ Item Level: 82
         assert_eq!(mana_total.min, Some(50.0));
     }
 }
+
+#[test]
+fn poe2_tablet_charm_jewel_flask_rune_and_unique_ring_queries() {
+    let Some((data, tablet)) = item_poe2("en", "tablet.txt") else {
+        return;
+    };
+    let req = build_query(&tablet, "Standard", &data);
+    assert_eq!(
+        req.query.filters.groups["type_filters"].filters["category"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("map.tablet")
+    );
+
+    let Some((data, charm)) = item_poe2("en", "charm.txt") else {
+        return;
+    };
+    let req = build_query(&charm, "Standard", &data);
+    assert_eq!(
+        req.query.filters.groups["type_filters"].filters["category"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("flask.charm")
+    );
+
+    let Some((data, jewel)) = item_poe2("en", "jewel.txt") else {
+        return;
+    };
+    let req = build_query(&jewel, "Standard", &data);
+    assert_eq!(
+        req.query.filters.groups["type_filters"].filters["category"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("jewel")
+    );
+
+    let Some((data, flask)) = item_poe2("en", "flask.txt") else {
+        return;
+    };
+    let req = build_query(&flask, "Standard", &data);
+    assert_eq!(
+        req.query.filters.groups["type_filters"].filters["category"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("flask")
+    );
+
+    let Some((_, rune)) = item_poe2("en", "rune.txt") else {
+        return;
+    };
+    assert_eq!(pt_trade::ninja::overview_type_for(&rune), Some("Ultimatum"));
+
+    let Some((data, unique)) = item_poe2("en", "unique_ring.txt") else {
+        return;
+    };
+    let req = build_query(&unique, "Standard", &data);
+    assert_eq!(req.query.name.as_deref(), Some("Andvarius"));
+    assert_eq!(req.query.base_type.as_deref(), Some("Gold Ring"));
+}
+
+#[test]
+fn advanced_copy_enables_t1_t2_explicits_and_deduplicates_pseudos() {
+    let Some((data, ring)) = item_poe2("en", "rare_ring_advanced.txt") else {
+        return;
+    };
+    let (choices, pseudo) = pt_trade::default_choices(&ring, &data);
+    let choice_for = |needle: &str| {
+        choices
+            .iter()
+            .find(|c| ring.mods[c.modifier].stats[c.stat].stat.contains(needle))
+            .expect("stat choice present")
+    };
+
+    // T1 Mana is NOT covered by any enabled pseudo total, so smart defaults turn it on.
+    assert!(
+        choice_for("maximum Mana").include,
+        "T1 explicit Mana should start enabled"
+    );
+    // T5 Cold Resistance starts off.
+    assert!(
+        !choice_for("Cold Resistance").include,
+        "T5 explicit Cold Resistance should start disabled"
+    );
+    // T1 Life and T2 Fire Resistance are folded into enabled pseudo totals, so raw lines stay off.
+    assert!(
+        !choice_for("maximum Life").include,
+        "T1 Life absorbed into pseudo total should be deduplicated"
+    );
+    assert!(
+        !choice_for("Fire Resistance").include,
+        "T2 Fire Res absorbed into pseudo total should be deduplicated"
+    );
+    assert!(
+        pseudo
+            .iter()
+            .any(|p| p.id == "pseudo.pseudo_total_life" && p.include),
+        "total life pseudo active"
+    );
+    assert!(
+        pseudo
+            .iter()
+            .any(|p| p.id == "pseudo.pseudo_total_elemental_resistance" && p.include),
+        "total elemental resistance pseudo active"
+    );
+}
+
+#[test]
+fn listing_age_option_sets_or_omits_indexed_filter() {
+    let Some((data, tablet)) = item_poe2("en", "tablet.txt") else {
+        return;
+    };
+    let (stats, pseudo) = pt_trade::default_choices(&tablet, &data);
+    let props = pt_trade::property_choices(&tablet);
+
+    let any = pt_trade::build_query_with_options(
+        &tablet,
+        "Standard",
+        &stats,
+        &props,
+        &pseudo,
+        pt_trade::QueryOptions {
+            status: pt_trade::ListingStatus::Available,
+            max_age: pt_trade::ListingAge::Any,
+        },
+    );
+    assert!(
+        !any.query.filters.groups["trade_filters"]
+            .filters
+            .contains_key("indexed")
+    );
+
+    let three_days = pt_trade::build_query_with_options(
+        &tablet,
+        "Standard",
+        &stats,
+        &props,
+        &pseudo,
+        pt_trade::QueryOptions {
+            status: pt_trade::ListingStatus::Securable,
+            max_age: pt_trade::ListingAge::Days3,
+        },
+    );
+    assert_eq!(three_days.query.status.option, "securable");
+    assert_eq!(
+        three_days.query.filters.groups["trade_filters"].filters["indexed"].option,
+        Some(pt_trade::FilterOption::Text(String::from("3days")))
+    );
+}

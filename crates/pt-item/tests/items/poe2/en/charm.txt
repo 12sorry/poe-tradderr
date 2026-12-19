@@ -1,0 +1,8 @@
+Item Class: Charms
+Rarity: Magic
+Amethyst Charm
+--------
+Item Level: 75
+--------
+25% increased Charm Charges gained
+20% increased Charm Effect Duration

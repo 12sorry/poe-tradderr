@@ -16,13 +16,13 @@ use std::collections::HashMap;
 
 use pt_data::Game;
 use pt_item::{Item, Rarity};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Public `poe.ninja` origin.
 pub const NINJA_BASE: &str = "https://poe.ninja";
 
 /// PoE 2 core exchange rates for one league, expressed per one Divine Orb.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Poe2Rates {
     pub exalted_per_divine: f64,
     pub chaos_per_divine: f64,

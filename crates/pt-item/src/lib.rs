@@ -324,8 +324,17 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         let ref_name = (!item.info.ref_name.is_empty()).then_some(item.info.ref_name.as_str());
         if let Some(groups) = advanced::split_section(section, strings) {
             for group in groups {
+                let lines: Vec<String> = if data.game() == Game::Poe2 {
+                    group
+                        .lines
+                        .iter()
+                        .map(|line| stats::strip_line_suffix(line).1.to_owned())
+                        .collect()
+                } else {
+                    group.lines
+                };
                 let (matched, unknown) = stats::match_lines_with(
-                    &group.lines,
+                    &lines,
                     group.kind,
                     data,
                     item.category.as_deref(),
@@ -335,10 +344,11 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
                 if matched.is_empty() {
                     // A line that no stat matched is still item text; the header itself is only
                     // metadata and is not shown.
-                    leftover.push(group.lines);
+                    leftover.push(lines);
                 } else {
                     mods.push(Modifier {
                         kind: group.kind,
+                        tier: group.tier,
                         stats: matched,
                         unknown,
                     });
@@ -371,6 +381,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         } else {
             mods.push(Modifier {
                 kind,
+                tier: None,
                 stats: matched,
                 unknown,
             });
@@ -593,10 +604,10 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
     item.info = chosen.clone();
 
     if data.game() == Game::Poe2
-        && is_gem
-        && let Some(gem_category) = chosen.category()
+        && (is_gem || category == Some("Currency"))
+        && let Some(data_category) = chosen.category()
     {
-        item.category = Some(gem_category.to_owned());
+        item.category = Some(data_category.to_owned());
     } else if item.category.is_none() {
         item.category = chosen.category().map(str::to_owned).or_else(|| {
             let base = chosen.unique.as_ref()?.base.as_str();

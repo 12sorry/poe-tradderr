@@ -1,0 +1,10 @@
+Item Class: Life Flasks
+Rarity: Magic
+Colossal Life Flask
+--------
+Quality: +20% (augmented)
+--------
+Item Level: 72
+--------
+30% increased Charges gained
+25% of Recovery applied Instantly

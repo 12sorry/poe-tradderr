@@ -1,0 +1,18 @@
+Item Class: Rings
+Rarity: Rare
+Rapture Coil
+Gold Ring
+--------
+Item Level: 82
+--------
+{ Implicit Modifier — Elemental }
+12% increased Rarity of Items found
+--------
+{ Prefix Modifier "Hale" (Tier: 1) — Life }
++72 to maximum Life
+{ Prefix Modifier "Brawny" (Tier: 1) — Mana }
++65 to maximum Mana
+{ Suffix Modifier "of the Drake" (Tier: 2) — Elemental, Fire, Resistance }
++35% to Fire Resistance
+{ Suffix Modifier "of the Whelpling" (Tier: 5) — Elemental, Cold, Resistance }
++12% to Cold Resistance

@@ -142,6 +142,8 @@ impl MatchedStat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Modifier {
     pub kind: ModifierType,
+    /// Modifier tier parsed from an advanced (`Ctrl+Alt+C`) header, when available.
+    pub tier: Option<u8>,
     pub stats: Vec<MatchedStat>,
     /// Lines that no stat matched, kept so the panel can show them.
     pub unknown: Vec<String>,
@@ -209,6 +211,7 @@ pub fn match_modifiers_poe2(
         }
         return vec![Modifier {
             kind,
+            tier: None,
             stats,
             unknown,
         }];
@@ -241,6 +244,7 @@ pub fn match_modifiers_poe2(
         if !stats.is_empty() {
             out.push(Modifier {
                 kind,
+                tier: None,
                 stats,
                 unknown,
             });

@@ -89,6 +89,8 @@ Optional config file at `~/.config/poe-tradderr/config.toml` (override path with
 
 ```toml
 hotkey = "Ctrl+F"            # any Ctrl/Alt/Shift + key (Ctrl+C is reserved)
+copy_mode = "advanced"       # "advanced" (Ctrl+Alt+C for tiers/crafted/fractured) or "plain" (Ctrl+C)
+listing_age = "any"          # "any", "1hour", "3hours", "12hours", "1day", "3days", "1week", ...
 league = "auto"              # or a specific league name
 poe1_league = "auto"         # overrides `league` for PoE 1
 poe2_league = "auto"         # overrides `league` for PoE 2

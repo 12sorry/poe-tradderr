@@ -29,7 +29,8 @@ pub use bulk::{
 pub use ninja::{NinjaQuote, Poe2Overview, Poe2Rates};
 pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
-    FilterOption, Filters, ListingStatus, PropertyChoice, PropertyKind, Query, SearchRequest,
-    StatChoice, StatFilter, StatGroup, build_query, build_query_full, build_query_with,
-    build_query_with_status, default_choices, default_range, property_choices, stat_choices,
+    FilterOption, Filters, ListingAge, ListingStatus, PropertyChoice, PropertyKind, Query,
+    QueryOptions, SearchRequest, StatChoice, StatFilter, StatGroup, build_query, build_query_full,
+    build_query_with, build_query_with_options, build_query_with_status, default_choices,
+    default_range, property_choices, stat_choices,
 };

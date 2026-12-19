@@ -1371,6 +1371,16 @@ impl SearchOutcome {
         median(amounts)
     }
 
+    /// Number of distinct non-empty seller accounts represented on this page of listings.
+    pub fn unique_sellers(&self) -> usize {
+        self.listings
+            .iter()
+            .map(|listing| listing.account.trim())
+            .filter(|account| !account.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
     /// The median of PoE 2 `exalted`, `chaos`, and `divine` listings converted into exalted orbs.
     pub fn median_exalted(&self, rates: &crate::ninja::Poe2Rates) -> Option<f64> {
         let amounts: Vec<f64> = self
@@ -2101,6 +2111,19 @@ mod tests {
         };
         // 100 ex, 20 c (= 200 ex), 1 div (= 200 ex) -> median 200 ex.
         assert_eq!(outcome.median_exalted(&rates), Some(200.0));
+    }
+
+    #[test]
+    fn unique_sellers_counts_distinct_non_empty_accounts() {
+        let mut a = priced(10.0, "chaos");
+        a.account = String::from("alice");
+        let mut b = priced(12.0, "chaos");
+        b.account = String::from("bob");
+        let mut a2 = priced(15.0, "chaos");
+        a2.account = String::from("alice");
+        let mut blank = priced(18.0, "chaos");
+        blank.account = String::new();
+        assert_eq!(page(vec![a, b, a2, blank]).unique_sellers(), 2);
     }
 
     #[test]

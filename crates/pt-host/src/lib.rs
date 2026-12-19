@@ -19,11 +19,33 @@ use x11rb::rust_connection::RustConnection;
 pub use game::{GameKind, GameWindow, ScreenSide, WindowGeometry};
 
 /// How long to wait for the game to put the item text into the clipboard.
-const POLL_DELAY: Duration = Duration::from_millis(15);
+const POLL_DELAY: Duration = Duration::from_millis(8);
 const POLL_TIMEOUT: Duration = Duration::from_millis(600);
 /// If the clipboard is still empty after this long while the game holds focus, send one more
-/// `Ctrl+C` (recovers from lifting `Ctrl` mid-tap or a frame hitch dropping the first pulse).
-const RETRY_CTRL_C_AFTER: Duration = Duration::from_millis(180);
+/// copy chord in the configured mode (by then the player's fingers are off the hotkey).
+const RETRY_SAME_MODE_AFTER: Duration = Duration::from_millis(160);
+/// If the clipboard is still empty after this long, fall back to plain `Ctrl+C` so an item or UI
+/// state that ignores `Ctrl+Alt+C` still captures instead of timing out.
+const RETRY_PLAIN_AFTER: Duration = Duration::from_millis(340);
+/// How long to wait for the hotkey trigger key (e.g. `F` in `Ctrl+F`) to be released before
+/// injecting `C`, so the game does not see `Ctrl+F+C` and drop the copy.
+const TRIGGER_RELEASE_WAIT: Duration = Duration::from_millis(70);
+/// How often to probe `UTF8_STRING` when the previous owner held non-text data and has not
+/// changed (covers Wine / clipboard bridges that reuse a single owner window across copies).
+const NON_TEXT_PROBE_INTERVAL: Duration = Duration::from_millis(40);
+
+/// Returns the `advanced` flag for the next retry chord, if one is due.
+///
+/// Attempt 1 runs at t=0. At `RETRY_SAME_MODE_AFTER` we retry the configured mode (by then the
+/// player's fingers are off the hotkey). At `RETRY_PLAIN_AFTER` we fall back to plain `Ctrl+C`
+/// so an item or UI state that ignores `Ctrl+Alt+C` still captures instead of timing out.
+fn next_copy_retry(elapsed: Duration, advanced_copy: bool, attempts: u8) -> Option<bool> {
+    match attempts {
+        1 if elapsed >= RETRY_SAME_MODE_AFTER => Some(advanced_copy),
+        2 if elapsed >= RETRY_PLAIN_AFTER => Some(false),
+        _ => None,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -95,12 +117,18 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
 pub struct CaptureOptions {
     /// Put the previous clipboard content back once the item text is read.
     pub restore_clipboard: bool,
+    /// Inject `Ctrl+Alt+C` instead of `Ctrl+C` for modifier tiers, crafted, and fractured headers.
+    pub advanced_copy: bool,
+    /// Trigger keysym (e.g. `F` for `Ctrl+F`) to wait for release before injecting `C`.
+    pub trigger_keysym: Option<u32>,
 }
 
 impl Default for CaptureOptions {
     fn default() -> Self {
         Self {
             restore_clipboard: true,
+            advanced_copy: false,
+            trigger_keysym: None,
         }
     }
 }
@@ -273,71 +301,110 @@ impl Host {
             .ok()
             .flatten();
 
+        let inspect_started = std::time::Instant::now();
         let previous = clipboard::inspect(&self.conn, self.clipboard_window, &self.clipboard_atoms)
             .unwrap_or(clipboard::ClipboardState::Empty);
-        if !matches!(previous, clipboard::ClipboardState::NonText { .. }) {
+        let prev_state = match &previous {
+            clipboard::ClipboardState::Empty => "empty",
+            clipboard::ClipboardState::Text(_) => "text",
+            clipboard::ClipboardState::NonText { .. } => "non_text",
+        };
+        let placeholder_owner = if !matches!(previous, clipboard::ClipboardState::NonText { .. }) {
             let placeholder = format!("__PT_FORCE_EMPTY_{}", now_millis());
             self.write_clipboard_secret(placeholder);
-        }
+            Some(self.clipboard_owner.window())
+        } else {
+            None
+        };
+        let inspect_ms = inspect_started.elapsed().as_millis() as u64;
 
-        input::send_ctrl_c(&self.conn, self.root)?;
+        let release_started = std::time::Instant::now();
+        if let Some(keysym) = options.trigger_keysym {
+            input::wait_key_released(&self.conn, keysym, TRIGGER_RELEASE_WAIT);
+        }
+        let release_ms = release_started.elapsed().as_millis() as u64;
+
+        let send_started = std::time::Instant::now();
+        input::send_copy(&self.conn, self.root, options.advanced_copy)?;
+        let mut send_ms = send_started.elapsed().as_millis() as u64;
 
         let started = std::time::Instant::now();
         let deadline = started + POLL_TIMEOUT;
-        let mut retried_ctrl_c = false;
+        let mut attempts: u8 = 1;
+        let mut fallback_plain = false;
+        let mut owner_changed = false;
+        let mut last_non_text_probe: Option<std::time::Instant> = None;
+
         let captured = loop {
             std::thread::sleep(POLL_DELAY);
 
-            // When the previous clipboard held non-text data (e.g. a screenshot), we skipped the
-            // placeholder to keep it intact. Wait until the selection owner changes before reading
-            // so we neither spam conversion requests on the image nor lose it if nothing hovered.
-            if let clipboard::ClipboardState::NonText { owner } = &previous {
-                let current_owner = self
-                    .conn
-                    .get_selection_owner(self.clipboard_atoms.clipboard)
-                    .ok()
-                    .and_then(|cookie| cookie.reply().ok())
-                    .map(|reply| reply.owner);
-                if current_owner == Some(*owner) {
-                    if !retried_ctrl_c
-                        && started.elapsed() >= RETRY_CTRL_C_AFTER
-                        && game::is_focused(&self.conn, self.root, active.id).unwrap_or(false)
-                    {
-                        retried_ctrl_c = true;
-                        tracing::debug!("retrying Ctrl+C after empty clipboard poll");
-                        input::send_ctrl_c(&self.conn, self.root)?;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        break None;
-                    }
-                    continue;
+            let current_owner = self
+                .conn
+                .get_selection_owner(self.clipboard_atoms.clipboard)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| reply.owner);
+
+            let should_read = if let Some(owner) = placeholder_owner {
+                if current_owner == Some(owner) {
+                    false
+                } else {
+                    owner_changed = true;
+                    true
+                }
+            } else if let clipboard::ClipboardState::NonText { owner } = &previous {
+                if current_owner != Some(*owner) {
+                    owner_changed = true;
+                    true
+                } else {
+                    // Wine / clipboard bridges may keep the same selection owner across copies, so
+                    // probe periodically instead of deadlocking until timeout.
+                    last_non_text_probe.is_none_or(|at| at.elapsed() >= NON_TEXT_PROBE_INTERVAL)
+                }
+            } else {
+                true
+            };
+
+            if should_read {
+                if placeholder_owner.is_none() {
+                    last_non_text_probe = Some(std::time::Instant::now());
+                }
+                let text = self.read_clipboard().unwrap_or(None).unwrap_or_default();
+                if let Some(language) = detect_language(&text) {
+                    break Some(CapturedItem {
+                        text,
+                        language,
+                        game: game_kind,
+                        pointer_side,
+                    });
                 }
             }
 
-            let text = self.read_clipboard().unwrap_or(None).unwrap_or_default();
-            if let Some(language) = detect_language(&text) {
-                break Some(CapturedItem {
-                    text,
-                    language,
-                    game: game_kind,
-                    pointer_side,
-                });
-            }
-
-            if !retried_ctrl_c
-                && started.elapsed() >= RETRY_CTRL_C_AFTER
+            if let Some(retry_advanced) =
+                next_copy_retry(started.elapsed(), options.advanced_copy, attempts)
                 && game::is_focused(&self.conn, self.root, active.id).unwrap_or(false)
             {
-                retried_ctrl_c = true;
-                tracing::debug!("retrying Ctrl+C after empty clipboard poll");
-                input::send_ctrl_c(&self.conn, self.root)?;
+                attempts += 1;
+                fallback_plain |= options.advanced_copy && !retry_advanced;
+                last_non_text_probe = None;
+                tracing::debug!(
+                    attempt = attempts,
+                    advanced = retry_advanced,
+                    fallback_plain,
+                    "retrying copy chord after empty clipboard poll"
+                );
+                let retry_started = std::time::Instant::now();
+                input::send_copy(&self.conn, self.root, retry_advanced)?;
+                send_ms += retry_started.elapsed().as_millis() as u64;
             }
 
             if std::time::Instant::now() >= deadline {
                 break None;
             }
         };
+        let poll_ms = started.elapsed().as_millis() as u64;
 
+        let restore_started = std::time::Instant::now();
         if options.restore_clipboard {
             match previous {
                 clipboard::ClipboardState::Text(text) => self.write_clipboard_secret(text),
@@ -349,6 +416,37 @@ impl Host {
                 clipboard::ClipboardState::NonText { .. } => {}
             }
         }
+        let restore_ms = restore_started.elapsed().as_millis() as u64;
+
+        if captured.is_some() {
+            tracing::info!(
+                inspect_ms,
+                release_ms,
+                send_ms,
+                poll_ms,
+                restore_ms,
+                attempts,
+                advanced = options.advanced_copy,
+                fallback_plain,
+                prev_state,
+                owner_changed,
+                "clipboard capture timings"
+            );
+        } else {
+            tracing::warn!(
+                inspect_ms,
+                release_ms,
+                send_ms,
+                poll_ms,
+                restore_ms,
+                attempts,
+                advanced = options.advanced_copy,
+                fallback_plain,
+                prev_state,
+                owner_changed,
+                "clipboard capture timed out"
+            );
+        }
 
         captured.ok_or(Error::ClipboardTimeout(POLL_TIMEOUT))
     }
@@ -359,4 +457,28 @@ fn now_millis() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_copy_retry_schedules_same_mode_then_plain_fallback() {
+        assert_eq!(next_copy_retry(Duration::from_millis(100), true, 1), None);
+        assert_eq!(
+            next_copy_retry(Duration::from_millis(160), true, 1),
+            Some(true)
+        );
+        assert_eq!(
+            next_copy_retry(Duration::from_millis(200), false, 1),
+            Some(false)
+        );
+        assert_eq!(next_copy_retry(Duration::from_millis(339), true, 2), None);
+        assert_eq!(
+            next_copy_retry(Duration::from_millis(340), true, 2),
+            Some(false)
+        );
+        assert_eq!(next_copy_retry(Duration::from_millis(500), true, 3), None);
+    }
 }

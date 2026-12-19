@@ -198,6 +198,7 @@ enum Command {
 /// Owns the `CLIPBOARD` selection and keeps it available in a background thread.
 pub struct Owner {
     commands: mpsc::Sender<Command>,
+    window: Window,
 }
 
 impl Owner {
@@ -214,12 +215,17 @@ impl Owner {
             })?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self { commands }),
+            Ok(Ok(window)) => Ok(Self { commands, window }),
             Ok(Err(message)) => Err(Error::ClipboardOwner(message)),
             Err(_) => Err(Error::ClipboardOwner(
                 "timed out while connecting".to_owned(),
             )),
         }
+    }
+
+    /// The X11 window owned by this clipboard server.
+    pub fn window(&self) -> Window {
+        self.window
     }
 
     /// Makes `text` the clipboard content and waits until the selection is actually ours.
@@ -259,7 +265,7 @@ impl Drop for Owner {
 fn serve(
     display: String,
     incoming: mpsc::Receiver<Command>,
-    ready: mpsc::Sender<std::result::Result<(), String>>,
+    ready: mpsc::Sender<std::result::Result<Window, String>>,
 ) {
     let (conn, window, atoms) = match init(&display) {
         Ok(parts) => parts,
@@ -269,14 +275,19 @@ fn serve(
         }
     };
     tracing::debug!(window, "clipboard server ready");
-    let _ = ready.send(Ok(()));
+    let _ = ready.send(Ok(window));
 
     let mut current = String::new();
     let mut secret = false;
     let mut owns_selection = false;
 
     loop {
-        match incoming.recv_timeout(Duration::from_millis(20)) {
+        let wait = if owns_selection {
+            Duration::from_millis(2)
+        } else {
+            Duration::from_millis(20)
+        };
+        match incoming.recv_timeout(wait) {
             Ok(Command::Set {
                 text,
                 secret: next_secret,

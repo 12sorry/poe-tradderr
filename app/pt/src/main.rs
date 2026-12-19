@@ -34,8 +34,8 @@ use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host};
 use pt_item::Item;
 use pt_trade::{
-    BulkOutcome, CancelToken, ListingStatus, NinjaQuote, Poe2Overview, Poe2Rates, PropertyChoice,
-    PropertyKind, PseudoChoice, SearchOutcome, StatChoice,
+    BulkOutcome, CancelToken, ListingAge, ListingStatus, NinjaQuote, Poe2Overview, Poe2Rates,
+    PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SearchOutcome, StatChoice,
 };
 
 const GAME_TITLE: &str = "Path of Exile";
@@ -682,6 +682,8 @@ fn divine_rate(
                 chaos_per_divine,
                 at: Instant::now(),
             });
+            drop(cache);
+            store_disk_poe1_rate(league, chaos_per_divine);
             Some(chaos_per_divine)
         }
         Err(error) => {
@@ -691,14 +693,145 @@ fn divine_rate(
     }
 }
 
+/// How long persisted exchange rates on disk stay usable across restarts.
+const DISK_RATE_MAX_AGE_SECS: u64 = 6 * 60 * 60;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DiskPoe1Rate {
+    league: String,
+    chaos_per_divine: f64,
+    saved_unix: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DiskPoe2Rate {
+    league: String,
+    rates: Poe2Rates,
+    saved_unix: u64,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct DiskRates {
+    #[serde(default)]
+    poe1: HashMap<String, DiskPoe1Rate>,
+    #[serde(default)]
+    poe2: HashMap<String, DiskPoe2Rate>,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn rates_cache_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("poe-tradderr/rates.json"));
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache/poe-tradderr/rates.json"))
+}
+
+fn load_disk_rates(path: &Path, now_unix: u64) -> DiskRates {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return DiskRates::default();
+    };
+    let mut rates: DiskRates = serde_json::from_str(&text).unwrap_or_default();
+    rates.poe1.retain(|_, entry| {
+        entry.chaos_per_divine.is_finite()
+            && entry.chaos_per_divine > 0.0
+            && now_unix.saturating_sub(entry.saved_unix) < DISK_RATE_MAX_AGE_SECS
+    });
+    rates.poe2.retain(|_, entry| {
+        entry.rates.is_valid() && now_unix.saturating_sub(entry.saved_unix) < DISK_RATE_MAX_AGE_SECS
+    });
+    rates
+}
+
+fn save_disk_rates(path: &Path, rates: &DiskRates) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(json) = serde_json::to_string_pretty(rates) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn disk_rates() -> &'static Mutex<DiskRates> {
+    static DISK_RATES: OnceLock<Mutex<DiskRates>> = OnceLock::new();
+    DISK_RATES.get_or_init(|| {
+        let loaded = rates_cache_path()
+            .map(|path| load_disk_rates(&path, now_unix_secs()))
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn store_disk_poe1_rate(league: &str, chaos_per_divine: f64) {
+    let mut rates = disk_rates().lock().unwrap_or_else(PoisonError::into_inner);
+    rates.poe1.insert(
+        league.to_owned(),
+        DiskPoe1Rate {
+            league: league.to_owned(),
+            chaos_per_divine,
+            saved_unix: now_unix_secs(),
+        },
+    );
+    if let Some(path) = rates_cache_path() {
+        save_disk_rates(&path, &rates);
+    }
+}
+
+fn store_disk_poe2_rate(league: &str, value: Poe2Rates) {
+    if !value.is_valid() {
+        return;
+    }
+    let mut rates = disk_rates().lock().unwrap_or_else(PoisonError::into_inner);
+    rates.poe2.insert(
+        league.to_owned(),
+        DiskPoe2Rate {
+            league: league.to_owned(),
+            rates: value,
+            saved_unix: now_unix_secs(),
+        },
+    );
+    if let Some(path) = rates_cache_path() {
+        save_disk_rates(&path, &rates);
+    }
+}
+
 /// The last divine rate for `league`, read without touching the network: the panel asks for this
-/// while it draws, and [`divine_rate`] fills it on a worker thread.
+/// while it draws, falling back to the persisted disk cache right after startup.
 fn cached_divine_rate(league: &str) -> Option<f64> {
-    let cache = rate_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    cache
-        .as_ref()
-        .filter(|rate| rate.league == league)
-        .map(|rate| rate.chaos_per_divine)
+    let in_memory = {
+        let cache = rate_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        cache
+            .as_ref()
+            .filter(|rate| rate.league == league)
+            .map(|rate| rate.chaos_per_divine)
+    };
+    if in_memory.is_some() {
+        return in_memory;
+    }
+    let now = now_unix_secs();
+    disk_rates()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .poe1
+        .get(league)
+        .filter(|entry| now.saturating_sub(entry.saved_unix) < DISK_RATE_MAX_AGE_SECS)
+        .map(|entry| entry.chaos_per_divine)
 }
 
 #[derive(Debug, Clone)]
@@ -749,6 +882,10 @@ fn poe2_overview_cached(
                     at: Instant::now(),
                 },
             );
+            drop(cache);
+            if overview_type == "Currency" {
+                store_disk_poe2_rate(league, overview.rates);
+            }
             Ok(overview)
         }
         Err(error) => {
@@ -761,12 +898,27 @@ fn poe2_overview_cached(
 
 /// Cached PoE 2 exalted/chaos per divine rates for `league`, without touching the network.
 fn cached_poe2_rates(league: &str) -> Option<Poe2Rates> {
-    let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    let key = (league.to_owned(), String::from("Currency"));
-    cache
-        .get(&key)
-        .map(|entry| entry.overview.rates)
-        .filter(Poe2Rates::is_valid)
+    let in_memory = {
+        let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (league.to_owned(), String::from("Currency"));
+        cache
+            .get(&key)
+            .map(|entry| entry.overview.rates)
+            .filter(Poe2Rates::is_valid)
+    };
+    if in_memory.is_some() {
+        return in_memory;
+    }
+    let now = now_unix_secs();
+    disk_rates()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .poe2
+        .get(league)
+        .filter(|entry| {
+            entry.rates.is_valid() && now.saturating_sub(entry.saved_unix) < DISK_RATE_MAX_AGE_SECS
+        })
+        .map(|entry| entry.rates)
 }
 
 /// Looks up a PoE 2 stackable quote in `poe.ninja`, falling back to `Currency` if a more specific
@@ -904,6 +1056,10 @@ struct App {
     active_cancel: Option<CancelToken>,
     /// PoE 2 filter toggle: `securable` (instant buyout only) vs `available` (instant + online).
     instant_buyout: bool,
+    /// Optional listing freshness cap (`trade_filters.filters.indexed`).
+    listing_age: ListingAge,
+    /// Trigger keysym remembered when a capture is deferred until `Host::connect` completes.
+    pending_trigger_keysym: Option<u32>,
     /// Why the last capture failed, if it did. Shown above the price until the next capture.
     capture_error: Option<String>,
     /// A short confirmation ("item text copied") for the footer.
@@ -1037,6 +1193,8 @@ enum Message {
     ToggleFilters,
     /// Switches PoE 2 searches between `available` and `securable` (instant buyout only).
     ToggleInstantBuyout,
+    /// Cycles the listing freshness filter (`Any -> 1d -> 3d -> 1w -> Any`).
+    CycleListingAge,
     /// A filter row's checkbox was toggled; the bool is the new state.
     FilterToggled(usize, bool),
     /// A value was typed into a row; the bool is `true` for the upper bound.
@@ -1109,6 +1267,8 @@ impl App {
             search: 0,
             active_cancel: None,
             instant_buyout: config.poe2_instant_buyout,
+            listing_age: config.listing_age,
+            pending_trigger_keysym: None,
             capture_error: None,
             notice,
             notice_is_error,
@@ -1329,6 +1489,10 @@ impl App {
         } else {
             ListingStatus::Available
         };
+        let options = QueryOptions {
+            status,
+            max_age: self.listing_age,
+        };
         let league_override = self.config.league_override(item.game).map(str::to_owned);
         let (search, cancel) = self.next_search();
         let client = self.client.clone();
@@ -1353,7 +1517,7 @@ impl App {
                 choices,
                 properties,
                 pseudo,
-                status,
+                options,
                 league_override,
                 bypass_cache,
                 cancel,
@@ -1378,11 +1542,12 @@ impl App {
         }))
     }
 
-    fn start_capture(&mut self) -> Task<Message> {
+    fn start_capture(&mut self, trigger_keysym: Option<u32>) -> Task<Message> {
         if self.host.is_none() {
             // The lookup is asynchronous now, so the capture waits for its answer instead of
             // failing while the connection is still being made.
             self.capture_when_connected = true;
+            self.pending_trigger_keysym = trigger_keysym;
             return self.connect();
         }
         let Some(host) = self.host.as_ref().map(Arc::clone) else {
@@ -1398,6 +1563,8 @@ impl App {
         self.notice_is_wait = false;
         let options = CaptureOptions {
             restore_clipboard: self.config.clipboard.restore,
+            advanced_copy: self.config.copy_mode == config::CopyMode::Advanced,
+            trigger_keysym,
         };
         let ui_lang = self.lang.clone();
         Task::perform(capture(host, options, ui_lang), Message::Captured)
@@ -1419,6 +1586,7 @@ impl App {
                     tracing::warn!("{warning}");
                 }
                 self.instant_buyout = config.poe2_instant_buyout;
+                self.listing_age = config.listing_age;
                 self.active_anchor = config.panel.anchor_for(None, self.active_anchor);
                 let env_lang = lang::forced();
                 self.lang_forced = env_lang.is_some() || config.language.is_some();
@@ -1456,7 +1624,7 @@ impl App {
                 Task::none()
             }
             Message::Refresh => self.start_search_with(true),
-            Message::Capture => self.start_capture(),
+            Message::Capture => self.start_capture(None),
             Message::FilterToggled(index, include) => {
                 let sources = if let Some(row) = self.filters.get_mut(index) {
                     row.include = include;
@@ -1538,6 +1706,10 @@ impl App {
                 self.instant_buyout = !self.instant_buyout;
                 self.start_search()
             }
+            Message::CycleListingAge => {
+                self.listing_age = self.listing_age.next_preset();
+                self.start_search()
+            }
             Message::Hotkey(combo) => {
                 tracing::info!(?combo, "hotkey triggered a capture");
                 // Defer opening the panel until capture completes when hidden so mapping a new
@@ -1546,7 +1718,7 @@ impl App {
                 if !self.is_visible() {
                     self.reveal_after_capture = true;
                 }
-                self.start_capture()
+                self.start_capture(Some(combo.keysym))
             }
             Message::CopyCaptured => {
                 let Some(host) = self.host.as_ref().map(Arc::clone) else {
@@ -1594,8 +1766,9 @@ impl App {
                 }
                 if self.capture_when_connected {
                     self.capture_when_connected = false;
+                    let trigger = self.pending_trigger_keysym.take();
                     if self.host.is_some() {
-                        return self.start_capture();
+                        return self.start_capture(trigger);
                     }
                 }
                 if self.host.is_some() {
@@ -2273,7 +2446,7 @@ impl App {
                     Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
                     Game::Poe2 => cached_poe2_rates(&outcome.league).map(MarketRate::Poe2),
                 };
-                let median = median_text(&self.lang, outcome, rate);
+                let median = median_with_sellers_text(&self.lang, outcome, rate);
 
                 column![
                     row![
@@ -2461,6 +2634,32 @@ impl App {
         .style(button_plain)
         .on_press(Message::ToggleFilters);
 
+        let age_key = match self.listing_age {
+            ListingAge::Any => "pt.age_filter.any",
+            ListingAge::Hour1 => "pt.age_filter.1hour",
+            ListingAge::Hours3 => "pt.age_filter.3hours",
+            ListingAge::Hours12 => "pt.age_filter.12hours",
+            ListingAge::Day1 => "pt.age_filter.1day",
+            ListingAge::Days3 => "pt.age_filter.3days",
+            ListingAge::Week1 => "pt.age_filter.1week",
+            ListingAge::Weeks2 => "pt.age_filter.2weeks",
+            ListingAge::Month1 => "pt.age_filter.1month",
+            ListingAge::Months2 => "pt.age_filter.2months",
+        };
+        let age_active = self.listing_age != ListingAge::Any;
+        let age_button = button(text(self.lang.text(age_key)).size(10).color(if age_active {
+            ACCENT
+        } else {
+            MUTED
+        }))
+        .padding([2, 8])
+        .style(if age_active {
+            button_chip
+        } else {
+            button_secondary
+        })
+        .on_press(Message::CycleListingAge);
+
         let header: Element<'_, Message> = if self.game == Game::Poe2 {
             let buyout = button(
                 text(self.lang.text("pt.instant_buyout"))
@@ -2474,12 +2673,15 @@ impl App {
                 button_secondary
             })
             .on_press(Message::ToggleInstantBuyout);
-            row![toggle, buyout]
-                .spacing(8)
+            row![toggle, age_button, buyout]
+                .spacing(6)
                 .align_y(iced::Alignment::Center)
                 .into()
         } else {
-            toggle.into()
+            row![toggle, age_button]
+                .spacing(6)
+                .align_y(iced::Alignment::Center)
+                .into()
         };
 
         let body: Element<'_, Message> = if open {
@@ -2720,13 +2922,18 @@ fn filter_rows(
     });
 
     let stats = stats.into_iter().map(|choice| {
-        let stat = &item.mods[choice.modifier].stats[choice.stat];
+        let modifier = &item.mods[choice.modifier];
+        let stat = &modifier.stats[choice.stat];
+        let label = match modifier.tier {
+            Some(tier) => format!("[T{tier}] {}", stat.display()),
+            None => stat.display(),
+        };
         FilterRow {
             kind: RowKind::Stat {
                 modifier: choice.modifier,
                 stat: choice.stat,
             },
-            label: stat.display(),
+            label,
             searchable: choice.searchable,
             include: choice.include,
             ranged: stat.roll.is_some(),
@@ -2970,6 +3177,24 @@ fn shorten(text: &str, limit: usize) -> String {
 /// market readable. The number is quoted in chaos so items priced in different currencies can be
 /// compared, and a divine equivalent is added once it reaches one divine, because "2 divine" reads
 /// better than "360 chaos".
+fn median_with_sellers_text(
+    lang: &Lang,
+    outcome: &SearchOutcome,
+    rate: Option<MarketRate>,
+) -> String {
+    let median = median_text(lang, outcome, rate);
+    let sellers = outcome.unique_sellers();
+    if sellers == 0 {
+        return median;
+    }
+    let sellers_text = lang.count("pt.sellers", sellers as u64);
+    if median.is_empty() {
+        sellers_text
+    } else {
+        format!("{median} · {sellers_text}")
+    }
+}
+
 fn median_text(lang: &Lang, outcome: &SearchOutcome, rate: Option<MarketRate>) -> String {
     match rate {
         Some(MarketRate::Poe1(chaos_per_divine))
@@ -3217,9 +3442,14 @@ async fn capture(
 ) -> Result<CaptureResult, String> {
     run_blocking(move || {
         let started = Instant::now();
-        let item = lock(&host)
-            .capture_item_text(&options)
-            .map_err(|error| error.to_string())?;
+        let item = lock(&host).capture_item_text(&options).map_err(|error| {
+            tracing::warn!(
+                capture_ms = started.elapsed().as_millis() as u64,
+                %error,
+                "item capture failed"
+            );
+            error.to_string()
+        })?;
         let capture_ms = started.elapsed().as_millis() as u64;
         let game = host_game_to_data(item.game);
         tracing::info!(
@@ -3278,7 +3508,7 @@ async fn price_check(
     choices: Vec<StatChoice>,
     properties: Vec<PropertyChoice>,
     pseudo: Vec<PseudoChoice>,
-    status: ListingStatus,
+    options: QueryOptions,
     league_override: Option<String>,
     bypass_cache: bool,
     cancel: CancelToken,
@@ -3289,13 +3519,13 @@ async fn price_check(
     run_blocking(move || {
         let game = item.game;
         let league = search_league(&client, game, league_override.as_deref())?;
-        let request = pt_trade::build_query_with_status(
+        let request = pt_trade::build_query_with_options(
             &item,
             &league,
             &choices,
             &properties,
             &pseudo,
-            status,
+            options,
         );
         let cache_key = serde_json::to_string(&request)
             .ok()
@@ -3647,6 +3877,73 @@ mod tests {
                     now + Duration::from_secs(1)
                 )
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn median_with_sellers_appends_unique_account_count() {
+        let mut a = priced(10.0, "chaos");
+        a.account = String::from("alice");
+        let mut b = priced(12.0, "chaos");
+        b.account = String::from("bob");
+        let mut c = priced(14.0, "chaos");
+        c.account = String::from("alice");
+        let outcome = market(vec![a, b, c]);
+        assert_eq!(
+            median_with_sellers_text(&Lang::english(), &outcome, None),
+            "~12 chaos median · 2 sellers"
+        );
+    }
+
+    #[test]
+    fn disk_rate_cache_round_trips_and_expires_old_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "poe-tradderr-rates-test-{}-{}.json",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let now = 1_800_000_000;
+        let mut rates = DiskRates::default();
+        rates.poe1.insert(
+            String::from("Fresh"),
+            DiskPoe1Rate {
+                league: String::from("Fresh"),
+                chaos_per_divine: 180.0,
+                saved_unix: now - 60,
+            },
+        );
+        rates.poe1.insert(
+            String::from("Old"),
+            DiskPoe1Rate {
+                league: String::from("Old"),
+                chaos_per_divine: 150.0,
+                saved_unix: now - DISK_RATE_MAX_AGE_SECS - 1,
+            },
+        );
+        rates.poe2.insert(
+            String::from("Poe2"),
+            DiskPoe2Rate {
+                league: String::from("Poe2"),
+                rates: Poe2Rates {
+                    exalted_per_divine: 210.0,
+                    chaos_per_divine: 21.0,
+                },
+                saved_unix: now - 120,
+            },
+        );
+
+        save_disk_rates(&path, &rates);
+        let loaded = load_disk_rates(&path, now);
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded.poe1.get("Fresh").map(|r| r.chaos_per_divine),
+            Some(180.0)
+        );
+        assert!(!loaded.poe1.contains_key("Old"));
+        assert_eq!(
+            loaded.poe2.get("Poe2").map(|r| r.rates.exalted_per_divine),
+            Some(210.0)
         );
     }
 }

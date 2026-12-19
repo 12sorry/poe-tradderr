@@ -11,10 +11,20 @@ use iced_exwlshell::reexport::{Anchor, OutputOption};
 use pt_data::Game;
 use pt_host::ScreenSide;
 use pt_host::hotkey::Combo;
+use pt_trade::ListingAge;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CopyMode {
+    Plain,
+    #[default]
+    Advanced,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub hotkey: Combo,
+    pub copy_mode: CopyMode,
+    pub listing_age: ListingAge,
     pub league: Option<String>,
     pub poe1_league: Option<String>,
     pub poe2_league: Option<String>,
@@ -30,6 +40,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: Combo::CTRL_F,
+            copy_mode: CopyMode::Advanced,
+            listing_age: ListingAge::Any,
             league: None,
             poe1_league: None,
             poe2_league: None,
@@ -100,6 +112,27 @@ impl Config {
                     },
                     Err(error) => {
                         warnings.push(format!("config line {line_no}: hotkey {error}"))
+                    }
+                },
+                ("", "copy_mode") => match parse_string(raw_value) {
+                    Ok(value) => match value.to_ascii_lowercase().as_str() {
+                        "advanced" => config.copy_mode = CopyMode::Advanced,
+                        "plain" => config.copy_mode = CopyMode::Plain,
+                        other => warnings.push(format!(
+                            "config line {line_no}: unknown copy_mode {other:?}; expected advanced or plain"
+                        )),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: copy_mode {error}"))
+                    }
+                },
+                ("", "listing_age") => match parse_string(raw_value) {
+                    Ok(value) => match ListingAge::parse(&value) {
+                        Ok(age) => config.listing_age = age,
+                        Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: listing_age {error}"))
                     }
                 },
                 ("", "league") => match parse_string(raw_value) {
@@ -500,5 +533,28 @@ mod tests {
         let (cfg_none, warnings) = Config::parse(r#"poesessid = "none""#);
         assert!(warnings.is_empty());
         assert_eq!(cfg_none.poesessid, None);
+    }
+
+    #[test]
+    fn copy_mode_and_listing_age_parse_and_warn_on_invalid() {
+        let (cfg, warnings) = Config::parse(
+            r#"
+            copy_mode = "plain"
+            listing_age = "3d"
+            "#,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.copy_mode, CopyMode::Plain);
+        assert_eq!(cfg.listing_age, ListingAge::Days3);
+
+        let (defaults, warnings) = Config::parse(
+            r#"
+            copy_mode = "turbo"
+            listing_age = "decade"
+            "#,
+        );
+        assert_eq!(defaults.copy_mode, CopyMode::Advanced);
+        assert_eq!(defaults.listing_age, ListingAge::Any);
+        assert_eq!(warnings.len(), 2);
     }
 }

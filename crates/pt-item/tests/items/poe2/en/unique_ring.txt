@@ -1,0 +1,11 @@
+Item Class: Rings
+Rarity: Unique
+Andvarius
+Gold Ring
+--------
+Item Level: 68
+--------
+12% increased Rarity of Items found (implicit)
+--------
++10 to all Attributes
+-20% to all Elemental Resistances

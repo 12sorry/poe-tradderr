@@ -1,0 +1,9 @@
+Item Class: Jewels
+Rarity: Rare
+Grim Shard
+Ruby
+--------
+Item Level: 78
+--------
+12% increased Critical Hit Chance for Attacks
+18% increased Life Recovery from Flasks

@@ -1,0 +1,7 @@
+Item Class: Socketable
+Rarity: Currency
+Adept Rune
+--------
+Stack Size: 5/10
+--------
++25 to Dexterity

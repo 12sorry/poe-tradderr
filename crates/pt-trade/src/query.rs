@@ -127,6 +127,74 @@ impl ListingStatus {
     }
 }
 
+/// Maximum listing age passed as `trade_filters.filters.indexed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListingAge {
+    #[default]
+    Any,
+    Hour1,
+    Hours3,
+    Hours12,
+    Day1,
+    Days3,
+    Week1,
+    Weeks2,
+    Month1,
+    Months2,
+}
+
+impl ListingAge {
+    pub fn as_option(self) -> Option<&'static str> {
+        match self {
+            ListingAge::Any => None,
+            ListingAge::Hour1 => Some("1hour"),
+            ListingAge::Hours3 => Some("3hours"),
+            ListingAge::Hours12 => Some("12hours"),
+            ListingAge::Day1 => Some("1day"),
+            ListingAge::Days3 => Some("3days"),
+            ListingAge::Week1 => Some("1week"),
+            ListingAge::Weeks2 => Some("2weeks"),
+            ListingAge::Month1 => Some("1month"),
+            ListingAge::Months2 => Some("2months"),
+        }
+    }
+
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "" | "any" => Ok(ListingAge::Any),
+            "1h" | "1hour" => Ok(ListingAge::Hour1),
+            "3h" | "3hours" => Ok(ListingAge::Hours3),
+            "12h" | "12hours" => Ok(ListingAge::Hours12),
+            "1d" | "1day" => Ok(ListingAge::Day1),
+            "3d" | "3days" => Ok(ListingAge::Days3),
+            "1w" | "1week" => Ok(ListingAge::Week1),
+            "2w" | "2weeks" => Ok(ListingAge::Weeks2),
+            "1m" | "1month" => Ok(ListingAge::Month1),
+            "2m" | "2months" => Ok(ListingAge::Months2),
+            other => Err(format!(
+                "unknown listing_age {other:?}; expected any, 1hour, 3hours, 12hours, 1day, 3days, 1week, 2weeks, 1month, or 2months"
+            )),
+        }
+    }
+
+    /// Cycles the quick age filter button in the panel: `Any -> 1d -> 3d -> 1w -> Any`.
+    pub fn next_preset(self) -> Self {
+        match self {
+            ListingAge::Any => ListingAge::Day1,
+            ListingAge::Day1 => ListingAge::Days3,
+            ListingAge::Days3 => ListingAge::Week1,
+            _ => ListingAge::Any,
+        }
+    }
+}
+
+/// Trade-level search modifiers applied outside item stats and properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueryOptions {
+    pub status: ListingStatus,
+    pub max_age: ListingAge,
+}
+
 /// Option value in a filter payload: string flags/categories or numeric option ids (anointments).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
@@ -279,13 +347,17 @@ pub fn default_choices(item: &Item, data: &Data) -> (Vec<StatChoice>, Vec<Pseudo
     for choice in &mut stats {
         // Upstream's default preset, mirrored: a plain `Ctrl+C` never says which tier a roll is,
         // and asking for every explicit line at the item's own roll only finds listings that
-        // rolled all of them — usually none, which is the "No price" dead end. Implicits, crafts,
-        // fractures, and desecrated mods stay on: they are the part that makes a base worth
-        // something. Runes in PoE 2 are replaceable socketables, so they start off like explicits.
-        if matches!(
-            item.mods[choice.modifier].kind,
-            ModifierType::Explicit | ModifierType::Rune
-        ) {
+        // rolled all of them — usually none, which is the "No price" dead end. With advanced copy
+        // (`Ctrl+Alt+C`), strong explicit rolls (T1–T2) on non-uniques start switched on. Implicits,
+        // crafts, fractures, and desecrated mods stay on; PoE 2 runes stay off like plain explicits.
+        let modifier = &item.mods[choice.modifier];
+        let strong_explicit = modifier.kind == ModifierType::Explicit
+            && item.rarity != Some(Rarity::Unique)
+            && modifier.tier.is_some_and(|tier| tier <= 2)
+            && choice.searchable;
+        if modifier.kind == ModifierType::Rune
+            || (modifier.kind == ModifierType::Explicit && !strong_explicit)
+        {
             choice.include = false;
         }
         // A line that feeds a switched-on total is switched off, because the total asks for the sum
@@ -633,6 +705,29 @@ pub fn build_query_with_status(
     pseudo: &[PseudoChoice],
     status: ListingStatus,
 ) -> SearchRequest {
+    build_query_with_options(
+        item,
+        league,
+        choices,
+        properties,
+        pseudo,
+        QueryOptions {
+            status,
+            max_age: ListingAge::Any,
+        },
+    )
+}
+
+/// Like [`build_query_full`], applying explicit [`QueryOptions`] (`status` and `max_age`).
+pub fn build_query_with_options(
+    item: &Item,
+    league: &str,
+    choices: &[StatChoice],
+    properties: &[PropertyChoice],
+    pseudo: &[PseudoChoice],
+    options: QueryOptions,
+) -> SearchRequest {
+    let status = options.status;
     let mut filters = Filters::default();
     let unique = item.rarity == Some(Rarity::Unique);
     let craftable = item.info.craftable.is_some();
@@ -744,6 +839,9 @@ pub fn build_query_with_status(
 
     // Collapse listings by seller so one price-fixer cannot flood the first page and skew medians.
     filters.set_bool("trade_filters", "collapse", true);
+    if let Some(indexed) = options.max_age.as_option() {
+        filters.set_option("trade_filters", "indexed", indexed);
+    }
 
     // In PoE 1, items that cannot be crafted are traded in bulk on the currency exchange, so a
     // price check for one only makes sense in chaos or divine. PoE 2 uses exalted/divine/chaos, so
@@ -1067,7 +1165,7 @@ pub fn category_trade_id_for(category: &str, game: Game) -> Option<&'static str>
             "Active Skill Gem" => return Some("gem.activegem"),
             "Support Skill Gem" => return Some("gem.supportgem"),
             "MetaSkillGem" => return Some("gem.metagem"),
-            "Tablet" => return Some("map.tablet"),
+            "TowerAugment" | "Tablet" => return Some("map.tablet"),
             "MapFragment" => return Some("map.fragment"),
             "Waystone" => return Some("map.waystone"),
             "One Hand Axe" => return Some("weapon.oneaxe"),
@@ -1148,6 +1246,28 @@ mod tests {
     fn ranges_grow_by_ten_percent_and_stay_inside_the_real_range() {
         let (min, max) = default_range(roll(72.0, 60.0, 80.0, false), 1, Some(Rarity::Rare));
         assert_eq!((min, max), (Some(64.0), None));
+    }
+
+    #[test]
+    fn listing_age_parses_aliases_and_cycles_presets() {
+        assert_eq!(ListingAge::parse("any").unwrap(), ListingAge::Any);
+        assert_eq!(ListingAge::parse("1d").unwrap(), ListingAge::Day1);
+        assert_eq!(ListingAge::parse("3days").unwrap(), ListingAge::Days3);
+        assert_eq!(ListingAge::parse("1w").unwrap(), ListingAge::Week1);
+        assert_eq!(ListingAge::Days3.as_option(), Some("3days"));
+        assert_eq!(ListingAge::Any.as_option(), None);
+        assert!(ListingAge::parse("century").is_err());
+
+        assert_eq!(ListingAge::Any.next_preset(), ListingAge::Day1);
+        assert_eq!(ListingAge::Day1.next_preset(), ListingAge::Days3);
+        assert_eq!(ListingAge::Days3.next_preset(), ListingAge::Week1);
+        assert_eq!(ListingAge::Week1.next_preset(), ListingAge::Any);
+        assert_eq!(ListingAge::Hour1.next_preset(), ListingAge::Any);
+    }
+
+    #[test]
+    fn listing_age_keeps_module_tail() {
+        let _ = default_range(roll(72.0, 60.0, 80.0, false), 1, Some(Rarity::Rare));
 
         // A top roll cannot relax upwards past the maximum.
         let (min, max) = default_range(roll(80.0, 60.0, 80.0, false), -1, Some(Rarity::Rare));
