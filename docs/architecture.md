@@ -53,7 +53,7 @@ States are explicit and never leave stale data on screen looking fresh:
 
 | State | Price block | Listings |
 |---|---|---|
-| idle (nothing captured) | "hover an item and press Ctrl+D" | none |
+| idle (nothing captured) | "hover an item and press Ctrl+F" | none |
 | searching | the previous numbers, plus a spinner and a dim "searching" | the previous rows |
 | ready | the median of the returned prices, the count and the league | up to five rows, age coloured by freshness |
 | empty result | "No price" and the reason | one line saying how to widen the search |
@@ -262,7 +262,7 @@ Known gaps:
 ## Milestones
 
 - **M0 — spike (done)**: layer-shell panel over the game, game window discovery, XTest `Ctrl+C`, X11 clipboard read and
-  write, global `Ctrl+D` hotkey (XInput2 raw events), tray icon (show/hide/quit), headless `--status` /
+  write, global `Ctrl+F` hotkey (XInput2 raw events), tray icon (show/hide/quit), headless `--status` /
   `--capture-once` entry points, dev probes (`clipboard_probe`, `xtest_probe`, `grab_probe`, `rawkey_probe`,
   `hotkey_probe`).
 - **M1 — data and parser (done)**: `cargo data-sync`, `pt-data` (items, stats, client strings), `pt-item` (sections,
@@ -300,14 +300,14 @@ Details of the listener:
 - Auto-repeat and the duplicate event the server sends for the master and the slave device are collapsed by a 250 ms
   guard per combination.
 - `MappingNotify` re-resolves the keycodes, so a layout switch does not silently break the hotkey.
-- Bound combination: `Ctrl+D` only — the upstream default. `Ctrl+C` is deliberately unbound, because it is the key the
+- Bound combination: `Ctrl+F` only. `Ctrl+C` is deliberately unbound, because it is the key the
   game copies with; binding it would start a price check on every manual copy and re-inject its own `Ctrl+C`.
 - A hotkey pressed while the panel is hidden reveals the panel before capturing, otherwise the result would be
   rendered into a surface that draws nothing.
-- Keys are resolved by **physical position** first: the XKB key names `AB03` (`C`) and `AC03` (`D`) are looked up in
+- Keys are resolved by **physical position** first: the XKB key names `AB03` (`C`) and `AC04` (`F`) are looked up in
   the keymap, and the US keysym (`c`, `d`) is only a fallback. A layout may have no Latin group at all — a pure
   Russian layout has no `d` keysym anywhere — and the game, being a Windows build, wants the physical key; the symbol
-  lookup used to leave `Ctrl+D` dead there. `MappingNotify` re-resolves after a layout switch.
+  lookup used to leave `Ctrl+F` dead there. `MappingNotify` re-resolves after a layout switch.
 - Modifiers already held when the listener starts are not in its state (it only sees presses that happen while it
   runs); releasing and pressing `Ctrl` again fixes that one missed press.
 
@@ -341,7 +341,7 @@ A Russian layout is *not* simulated in CI: `Xvfb` returns success for `xmodmap -
 keeps the US keymap, so such a step would pass without testing anything. The layout choice lives in
 `input::choose_keycode` with unit tests (the physical key wins, a missing symbol still finds the key, an unnamed key
 falls back to its symbol), and the real remap stays a manual check: set keycodes 54 and 40 to `Cyrillic_es` and
-`Cyrillic_ve`, then rerun `hotkey_probe` and `xtest_probe`.
+`Cyrillic_a`, then rerun `hotkey_probe` and `xtest_probe`.
 
 ## Risks
 

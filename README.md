@@ -69,7 +69,7 @@ typed bound searches on Enter or shortly after the last keystroke. Lines the tra
 anointment options, are listed without a checkbox. Game text no price check uses (requirements, gem help, flavour) is
 left out. The editor scrolls inside the panel so it never grows past the screen.
 
-The action bar has one primary button, `Capture` (`Ctrl+D`), then `Refresh`, `Open in browser` (the same search on the
+The action bar has one primary button, `Capture` (`Ctrl+F`), then `Refresh`, `Open in browser` (the same search on the
 trade site; the overlay never embeds it) and `Copy text`. A dim line under it lists the remaining keys.
 
 `--parse` prints the parse result plus the trade ids. `--price` does the whole price check in the terminal: it prints
@@ -114,7 +114,7 @@ A launcher click starts the app without a terminal, so its output goes to a log 
 somewhere else and `PT_LOG=off` turns the file off; `RUST_LOG` sets the level. Launching a second copy does not
 start a second overlay: it toggles the panel of the running one.
 
-If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
+If `Ctrl+F` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
 fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
 at all (a session where keys go elsewhere never sees them).
 
@@ -123,13 +123,13 @@ game every few seconds, reconnecting on its own when it appears, restarts, or wh
 The `Reconnect` button is only a manual nudge for the same thing.
 
 The hotkey and the injected `Ctrl+C` follow the physical keys, not the letters: a Russian layout has no `d` symbol
-anywhere, but the key is still the key the game copies with, so `Ctrl+D` works there too.
+anywhere, but the key is still the key the game copies with, so `Ctrl+F` works there too.
 
 Hotkeys:
 
 | Key | Action |
 |---|---|
-| `Ctrl+D` (global, works while the game has focus) | price check: inject `Ctrl+C`, read the item, reveal the panel |
+| `Ctrl+F` (global, works while the game has focus) | price check: inject `Ctrl+C`, read the item, reveal the panel |
 | `Esc` (panel focused) | hide the panel |
 | `Ctrl+Q` (panel focused) | quit |
 
@@ -144,12 +144,12 @@ cargo run -p pt-host --example clipboard_probe -- --set hi  # own CLIPBOARD, rea
 cargo run -p pt-host --example xtest_probe                  # check that Ctrl+C reaches the X focus
 cargo run -p pt-host --example grab_probe                   # why XGrabKey is not enough (game focus)
 cargo run -p pt-host --example rawkey_probe                 # XInput2 raw key events arrive
-cargo run -p pt-host --example hotkey_probe                 # the hotkey listener fires on Ctrl+D
+cargo run -p pt-host --example hotkey_probe                 # the hotkey listener fires on Ctrl+F
 ```
 
 All three probes also run in CI under `Xvfb`. A Russian layout is not simulated there, because `Xvfb` accepts keymap
 writes and keeps the US map; to check it by hand, run `xmodmap -e "keycode 54 = Cyrillic_es Cyrillic_ES"` (same for
-keycode 40 with `Cyrillic_ve`) and then `hotkey_probe` and `xtest_probe` again — both still follow the physical keys.
+keycode 41 with `Cyrillic_a`) and then `hotkey_probe` and `xtest_probe` again — both still follow the physical keys.
 
 Game data (`items.ndjson`, `stats.ndjson`, translations) is not committed. Fetch it from the upstream data repository:
 

@@ -4,7 +4,7 @@
 //! cargo run -p pt-host --example hotkey_probe
 //! ```
 //!
-//! Starts the listener for `Ctrl+D` and `Ctrl+C`, then injects them through XTest.
+//! Starts the listener for `Ctrl+F` and `Ctrl+C`, then injects them through XTest.
 //! The injection travels the same path as a real key press, so a firing listener proves the hotkey
 //! works while the game holds its active keyboard grab.
 
@@ -24,14 +24,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let display = std::env::var("DISPLAY").unwrap_or_else(|_| String::from(":0"));
-    let hotkeys = Hotkeys::spawn(&display, &[Combo::CTRL_D, Combo::CTRL_C])?;
+    let hotkeys = Hotkeys::spawn(&display, &[Combo::CTRL_F, Combo::CTRL_C])?;
     let events = hotkeys.into_receiver();
 
     let (conn, screen_num) = RustConnection::connect(Some(&display))?;
     let root = conn.setup().roots[screen_num].root;
 
-    println!("injecting Ctrl+D");
-    send_ctrl(&conn, root, 0x64)?;
+    println!("injecting Ctrl+F");
+    send_ctrl(&conn, root, 0x66)?;
     println!("injecting Ctrl+C");
     send_ctrl(&conn, root, 0x63)?;
 
@@ -44,13 +44,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("received: {seen:?}");
-    let d = seen.contains(&Combo::CTRL_D);
+    let f = seen.contains(&Combo::CTRL_F);
     let c = seen.contains(&Combo::CTRL_C);
-    if d && c {
+    if f && c {
         println!("PASS: both hotkeys fire while the game is focused");
         Ok(())
     } else {
-        Err(format!("FAIL: Ctrl+D={d}, Ctrl+C={c}").into())
+        Err(format!("FAIL: Ctrl+F={f}, Ctrl+C={c}").into())
     }
 }
 

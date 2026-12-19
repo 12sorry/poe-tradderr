@@ -1,6 +1,6 @@
 //! Native Linux overlay for Path of Exile.
 //!
-//! A layer-shell panel on top of the game: `Ctrl+D` (or the button) sends `Ctrl+C` to the game,
+//! A layer-shell panel on top of the game: `Ctrl+F` (or the button) sends `Ctrl+C` to the game,
 //! reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
 mod instance;
@@ -37,11 +37,11 @@ use pt_trade::{
 };
 
 const GAME_TITLE: &str = "Path of Exile";
-/// The global price-check hotkey, the same `Ctrl+D` the Electron app uses by default.
+/// The global price-check hotkey.
 ///
 /// `Ctrl+C` is deliberately not bound: it is the key the game itself copies an item with, and
 /// binding it would make every manual copy start a price check (and re-inject its own `Ctrl+C`).
-const HOTKEYS: [Combo; 1] = [Combo::CTRL_D];
+const HOTKEYS: [Combo; 1] = [Combo::CTRL_F];
 /// Panel width in logical pixels. The height follows the content: every state change asks the
 /// compositor for exactly the height the blocks below need (see `App::relayout`).
 const PANEL_WIDTH: i32 = 560;
@@ -755,7 +755,7 @@ struct App {
     host: Option<Arc<Mutex<Host>>>,
     /// X display the hotkey listener watches. It is primed from `$DISPLAY`/the X sockets at start,
     /// before the game is found, because raw XInput2 events do not need the game window: waiting
-    /// for it would silence `Ctrl+D` until the player pressed "Reconnect".
+    /// for it would silence `Ctrl+F` until the player pressed "Reconnect".
     display: Option<String>,
     connection_error: Option<String>,
     captured: Option<CapturedItem>,
@@ -925,7 +925,7 @@ impl App {
         lang::set_current(lang.clone());
         tracing::info!(game = %initial_game.label(), language = %tag, "panel language");
         // The hotkey listener is started before the game is found: it only needs an X display, and
-        // starting it late is what left `Ctrl+D` dead when the overlay came up first (P0-3).
+        // starting it late is what left `Ctrl+F` dead when the overlay came up first (P0-3).
         let display = if preview.is_none() {
             pt_host::display::candidates().into_iter().next()
         } else {
@@ -1007,7 +1007,7 @@ impl App {
 
         // Without the game there is nothing to watch, but there is something to wait for: a
         // periodic reconnect is what makes "start the overlay, then the game" work, instead of
-        // leaving `Ctrl+D` dead until the player finds the Reconnect button.
+        // leaving `Ctrl+F` dead until the player finds the Reconnect button.
         let watchdog = if self.live {
             Subscription::run(watchdog_stream)
         } else {

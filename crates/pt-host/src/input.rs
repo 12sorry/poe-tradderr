@@ -23,6 +23,7 @@ const KEYSYM_CONTROL_L: u32 = 0xffe3;
 /// the key produces changes. The names come from the standard XKB keycodes component.
 pub const KEY_C: &str = "AB03";
 pub const KEY_D: &str = "AC03";
+pub const KEY_F: &str = "AC04";
 
 /// The physical key that carries `keysym` on a US layout, for the handful of keys this app presses.
 ///
@@ -33,6 +34,7 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
     match keysym {
         0x0063 => Some(KEY_C),
         0x0064 => Some(KEY_D),
+        0x0066 => Some(KEY_F),
         _ => None,
     }
 }
@@ -154,6 +156,7 @@ mod tests {
         // Row B third key and row C third key: the same position on every layout.
         assert_eq!(key_name_of(KEYSYM_C), Some(KEY_C));
         assert_eq!(key_name_of(0x0064), Some(KEY_D));
+        assert_eq!(key_name_of(0x0066), Some(KEY_F));
         // Control is looked up by symbol: every layout carries it, and it is not a letter.
         assert_eq!(key_name_of(KEYSYM_CONTROL_L), None);
     }

@@ -9,7 +9,7 @@
 //! Modifier state is tracked by hand because raw key events carry only a keycode.
 //!
 //! A modifier that was already held when the listener started is not in that state: the listener
-//! only sees presses that happen while it runs, so a `Ctrl+D` typed with `Ctrl` held from before
+//! only sees presses that happen while it runs, so a `Ctrl+F` typed with `Ctrl` held from before
 //! the launch is missed once. Releasing and pressing the modifier again fixes it.
 
 use std::sync::Arc;
@@ -33,7 +33,7 @@ pub struct Combo {
     pub modifiers: u16,
     /// The keysym of the key on a US layout. It identifies the key, not the character the player's
     /// layout produces: the listener presses the physical key through `input::game_keycode`, so
-    /// `Ctrl+D` is the same key on a Russian layout.
+    /// `Ctrl+F` is the same key on a Russian layout.
     pub keysym: u32,
 }
 
@@ -48,6 +48,8 @@ impl Combo {
 
     /// `Ctrl+D`, the upstream default.
     pub const CTRL_D: Self = Self::new(Self::CONTROL, 0x0064);
+    /// `Ctrl+F`, the price-check hotkey.
+    pub const CTRL_F: Self = Self::new(Self::CONTROL, 0x0066);
     /// `Ctrl+C`, the key the game itself uses to copy an item.
     pub const CTRL_C: Self = Self::new(Self::CONTROL, 0x0063);
 }
@@ -71,7 +73,7 @@ const REPEAT_GUARD: Duration = Duration::from_millis(250);
 /// How long to wait for the first raw event before saying that the session is not delivering them.
 ///
 /// This exists because the failure is invisible: the listener sits in `wait_for_event` looking
-/// perfectly healthy while the player presses `Ctrl+D` and nothing happens. One line in the log is
+/// perfectly healthy while the player presses `Ctrl+F` and nothing happens. One line in the log is
 /// the difference between "the hotkey never arrived" and "the hotkey fired and the capture failed".
 /// It stays at `debug`: a session where nobody pressed a key in the first 20 seconds is normal, and
 /// an `info` line there would look like a failure on every launch.
@@ -218,7 +220,7 @@ fn watch_delivery(heard: Arc<AtomicBool>) {
             if !heard.load(Ordering::Relaxed) {
                 tracing::debug!(
                     "no raw key events in the first {} s; set RUST_LOG=debug to see this while \
-                     checking whether Ctrl+D reaches the window",
+                     checking whether Ctrl+F reaches the window",
                     DELIVERY_GRACE.as_secs()
                 );
             }
