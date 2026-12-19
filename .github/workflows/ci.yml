@@ -4,6 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # The pinned data snapshot below is reproducible but ages; this finds an
+    # upstream format break (items.ndjson, client_strings.js) before a user
+    # does.
+    - cron: "0 6 * * *"
+
+env:
+  # Pinned commit of the Awakened PoE Trade data snapshot
+  # (`SnosMe/awakened-poe-trade`), the same data `cargo data-sync` downloads.
+  # Bumping it is a one-line change and invalidates the data cache.
+  DATA_REV: 038ff623408d164779df060ea067bf66323ef439
+  # The parser and query tests read the snapshot. Without it they finish in
+  # 0,00 s and assert nothing, so a skip is a failure here; the guard lives in
+  # the test helpers they share.
+  PT_REQUIRE_DATA: "1"
 
 jobs:
   check:
@@ -14,22 +29,38 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # The overlay links against Wayland and xkbcommon; the runner image does not carry the headers.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev
+      # The overlay links against Wayland and xkbcommon; the runner image does
+      # not carry the headers.
+      - name: System headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev
+      - uses: actions/cache@v4
+        id: game-data
+        with:
+          path: data
+          key: pt-data-${{ env.DATA_REV }}
+      - if: steps.game-data.outputs.cache-hit != 'true'
+        run: cargo data-sync --rev "$DATA_REV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
   host:
-    # The X11 layer cannot be unit tested: the clipboard, the key injection and the hotkey
-    # listener need a server. Xvfb is one, and each probe asserts its own preconditions, so a
-    # server that behaves differently fails the probe instead of passing it.
+    # The X11 layer cannot be unit tested: the clipboard, the key injection and
+    # the hotkey listener need a server. Xvfb is one, and each probe asserts its
+    # own preconditions, so a server that behaves differently fails the probe
+    # instead of passing it.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
+      - name: Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb
       - run: cargo build -p pt-host --examples
       - name: Clipboard, injection and hotkey probes
         run: |
@@ -39,13 +70,35 @@ jobs:
             sleep 0.1
           done
           export DISPLAY=:99
-          # Own CLIPBOARD, read the text back, release the selection, read again.
+          # Own CLIPBOARD, read the text back, release the selection, read
+          # again.
           cargo run -p pt-host --example clipboard_probe -- --set "ci probe"
-          # Resolve the physical C key, inject Ctrl+C, check the events and their modifiers.
+          # Resolve the physical C key, inject Ctrl+C, check the events and
+          # their modifiers.
           cargo run -p pt-host --example xtest_probe
           # The XInput2 listener sees an injected Ctrl+D and Ctrl+C.
           cargo run -p pt-host --example hotkey_probe
-          # A Russian layout is not simulated here: Xvfb accepts every keymap write with exit 0
-          # (`xmodmap -e`, `setxkbmap`, `xkbcomp`) and keeps the US map, so a remap step would
-          # silently test nothing. The layout choice is covered by the unit tests in
-          # `pt_host::input`, and the real remap is the manual `xmodmap` recipe in the README.
+          # A Russian layout is not simulated here: Xvfb accepts every keymap
+          # write with exit 0 (`xmodmap -e`, `setxkbmap`, `xkbcomp`) and keeps
+          # the US map, so a remap step would silently test nothing. The layout
+          # choice is covered by the unit tests in `pt_host::input`, and the
+          # real remap is the manual `xmodmap` recipe in the README.
+
+  upstream-data:
+    # Pinned data keeps CI reproducible; this job does the opposite on purpose:
+    # it runs the same tests against whatever upstream `master` carries today,
+    # so a changed snapshot format shows up as a red nightly run instead of as
+    # a user report.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev
+      - run: cargo data-sync --rev master
+      - run: cargo test -p pt-data -p pt-item -p pt-trade

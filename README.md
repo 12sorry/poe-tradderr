@@ -89,7 +89,16 @@ overrides the location; otherwise `./data`, `data/` next to the executable, `<pr
 packaging/install.sh                    # binary + icon + desktop entry in ~/.local, data copied
 packaging/install.sh --link             # the same, but data is a symlink to this checkout
 packaging/install.sh --dev              # the same, but the binary links to target/release
-PREFIX=/usr/local sudo packaging/install.sh
+sudo PREFIX=/usr/local packaging/install.sh --no-build   # system-wide
+```
+
+For a system-wide install build first and install afterwards: `sudo` drops `PREFIX` from the
+environment (`PREFIX=/usr/local sudo …` would install into `/root/.local`), and a `cargo build`
+under `sudo` runs as root and leaves a root-owned `target/` in your checkout. So:
+
+```shell
+cargo build --release -p poetradderr
+sudo PREFIX=/usr/local packaging/install.sh --no-build
 ```
 
 After that "Poe Traderr" shows up in the launcher with a tray-worthy icon, and `poetradderr` runs from anywhere.
@@ -105,6 +114,10 @@ start a second overlay: it toggles the panel of the running one.
 If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
 fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
 at all (a session where keys go elsewhere never sees them).
+
+Starting the overlay before the game is fine: the hotkey listener only needs an X display, and a watchdog looks for the
+game every few seconds, reconnecting on its own when it appears, restarts, or when `xwayland-satellite` comes back.
+The `Reconnect` button is only a manual nudge for the same thing.
 
 The hotkey and the injected `Ctrl+C` follow the physical keys, not the letters: a Russian layout has no `d` symbol
 anywhere, but the key is still the key the game copies with, so `Ctrl+D` works there too.

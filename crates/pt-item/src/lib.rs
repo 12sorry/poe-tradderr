@@ -214,13 +214,23 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         return Err(ParseError::NotAnItem);
     }
 
-    // Items the character cannot use carry an extra line, and the game moves the name plate down.
+    // Items the character cannot use carry an extra line. The game puts it at the end of the name
+    // plate block, which moves the plate itself into the next section; a paste that does not split
+    // the block (or is truncated after the warning) must not panic and must not be misread.
     let cannot_use = strings.text("CANNOT_USE_ITEM").ok();
     if sections[0].get(2).map(String::as_str) == cannot_use {
-        sections[0].pop();
-        let first = std::mem::take(&mut sections[0]);
-        sections[1].splice(0..0, first);
-        sections.remove(0);
+        sections[0].remove(2);
+        // Class and rarity alone: the name plate continues in the next section.
+        if sections[0].len() < 3 {
+            let first = std::mem::take(&mut sections[0]);
+            sections.remove(0);
+            let Some(rest) = sections.first_mut() else {
+                // The paste stopped after the warning line, so the name plate is not there at all.
+                // A malformed paste is an error, never a panic: the text comes from the clipboard.
+                return Err(ParseError::TruncatedNamePlate);
+            };
+            rest.splice(0..0, first);
+        }
     }
     if sections.is_empty() {
         return Err(ParseError::NotAnItem);
@@ -455,7 +465,7 @@ fn strip_markup(line: &str) -> String {
 /// Upstream `findInDatabase`: which namespace to look in depends on the item.
 fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
     let category = item.category.as_deref();
-    let candidates: &[BaseType] = match (item.rarity, category) {
+    let candidates: Vec<&BaseType> = match (item.rarity, category) {
         (_, Some("Divination Card")) => data.item_by_name("DIVINATION_CARD", &item.name),
         (_, Some("Captured Beast")) => data.item_by_name(
             "CAPTURED_BEAST",
@@ -478,7 +488,7 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
         _ => data.item_by_name("ITEM", item.base_type.as_deref().unwrap_or(&item.name)),
     };
 
-    let Some(first) = candidates.first() else {
+    let Some(&first) = candidates.first() else {
         return Err(ParseError::UnknownItem {
             name: item.search_name().to_owned(),
         });
@@ -492,13 +502,14 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
                 name: item.name.clone(),
             });
         };
-        let Some(base_ref) = data.item_by_name("ITEM", base).first() else {
+        let Some(base_ref) = data.item_by_name("ITEM", base).first().copied() else {
             return Err(ParseError::UnknownItem {
                 name: base.to_owned(),
             });
         };
         candidates
             .iter()
+            .copied()
             .find(|candidate| {
                 candidate
                     .unique
@@ -515,7 +526,7 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
     if item.category.is_none() {
         item.category = chosen.category().map(str::to_owned).or_else(|| {
             let base = chosen.unique.as_ref()?.base.as_str();
-            let base = data.item_by_ref("ITEM", base).first()?;
+            let base = data.item_by_ref("ITEM", base).first().copied()?;
             base.category().map(str::to_owned)
         });
     }
@@ -967,7 +978,15 @@ Corrupted
     fn data() -> Option<Data> {
         let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
         if !root.join("en/items.ndjson").exists() {
+            if std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some() {
+                panic!(
+                    "the game data is missing under {}; run `cargo data-sync` (the tests would \
+                     otherwise test nothing)",
+                    root.display()
+                );
+            }
             // The snapshot is gitignored; `cargo data-sync` fetches it.
+            eprintln!("SKIPPED: no game data, run `cargo data-sync`");
             return None;
         }
         Some(Data::load(root, "en").expect("the snapshot loads"))
@@ -996,6 +1015,29 @@ Corrupted
         // A space that does not sit between two digits still ends the number.
         assert_eq!(number("10 / 40"), Some(10.0));
         assert_eq!(number("no number"), None);
+    }
+
+    /// Regression: a paste that stops right after the "you cannot use this item" line used to
+    /// index a section that is not there and panic — on the UI thread, from clipboard text.
+    #[test]
+    fn a_cannot_use_paste_without_a_name_plate_is_an_error() {
+        let Some(data) = data() else { return };
+        let warning = data
+            .strings()
+            .text("CANNOT_USE_ITEM")
+            .expect("the client strings carry the cannot-use line");
+        let text = format!("Item Class: Rings\nRarity: Rare\n{warning}\n");
+
+        assert_eq!(
+            parse(&text, &data).unwrap_err(),
+            ParseError::TruncatedNamePlate
+        );
+        // The same paste with the name plate behind the warning still parses.
+        let text =
+            format!("Item Class: Rings\nRarity: Rare\n{warning}\nInfernal Circle\nGold Ring\n");
+        let item = parse(&text, &data).expect("the ring parses");
+        assert_eq!(item.name, "Infernal Circle");
+        assert_eq!(item.base_type.as_deref(), Some("Gold Ring"));
     }
 
     #[test]

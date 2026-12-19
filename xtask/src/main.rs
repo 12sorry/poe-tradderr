@@ -8,7 +8,8 @@
 //!   the app, so `cargo xtask dev -- --preview item.txt ru` is the usual way to look at a layout.
 //! - `preview <item.txt> [lang] [--debug]` — build and draw the panel for a saved item in the
 //!   foreground, so a bad file or a panic lands in the terminal instead of a log file.
-//! - `check` — the gates CI runs, in the same order: `fmt --check`, `clippy --all-targets`, tests.
+//! - `check` — the gates CI runs, in the same order: `fmt --check`, `clippy --all-targets`, tests
+//!   (with `PT_REQUIRE_DATA=1`, so a missing game-data snapshot fails instead of skipping).
 
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -400,7 +401,13 @@ fn check() -> anyhow::Result<()> {
 
     println!("== test");
     let mut test = cargo();
-    status(test.args(["test", "-q", "--workspace"]), "cargo test")?;
+    // CI treats a missing data snapshot as a failure (the tests would otherwise pass without
+    // testing anything), and this task runs the same gates as CI.
+    status(
+        test.env("PT_REQUIRE_DATA", "1")
+            .args(["test", "-q", "--workspace"]),
+        "cargo test",
+    )?;
 
     println!("all gates passed");
     Ok(())

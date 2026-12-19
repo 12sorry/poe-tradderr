@@ -2,7 +2,8 @@
 # Installs Poe Traderr for the current user: binary, icon and a desktop entry.
 #
 #   packaging/install.sh              # ~/.local (binary in ~/.local/bin)
-#   PREFIX=/usr/local sudo packaging/install.sh
+#   cargo build --release -p poetradderr
+#   sudo PREFIX=/usr/local packaging/install.sh --no-build   # system-wide
 #   packaging/install.sh --link       # symlink game data instead of copying it
 #   packaging/install.sh --dev        # symlink the binary to this checkout too: a launcher click
 #                                     # then always runs the newest `cargo build --release`
@@ -16,9 +17,11 @@ set -eu
 
 link_data=0
 link_binary=0
+no_build=0
 for arg in "$@"; do
 	case "$arg" in
 	--link) link_data=1 ;;
+	--no-build) no_build=1 ;;
 	--dev)
 		link_binary=1
 		# A dev install always reads the checkout's data, otherwise `cargo data-sync` would need a
@@ -26,7 +29,7 @@ for arg in "$@"; do
 		link_data=1
 		;;
 	-h | --help)
-		sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+		sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
 	*)
@@ -50,8 +53,14 @@ else
 	icondir=${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor
 fi
 
-echo "building the release binary"
-cargo build --release -p poetradderr --manifest-path "$root/Cargo.toml"
+if [ "$no_build" = 0 ]; then
+	if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then
+		echo "warning: building as root leaves root-owned files in target/" >&2
+		echo "         build as $SUDO_USER first, then re-run with --no-build" >&2
+	fi
+	echo "building the release binary"
+	cargo build --release -p poetradderr --manifest-path "$root/Cargo.toml"
+fi
 
 if [ "$link_binary" = 1 ]; then
 	mkdir -p "$bindir"

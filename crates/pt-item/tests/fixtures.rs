@@ -24,12 +24,30 @@ fn items_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/items")
 }
 
+/// Whether a missing snapshot has to fail the run instead of skipping the test.
+///
+/// CI sets `PT_REQUIRE_DATA`: without the data these tests finish in 0,00 s and prove nothing,
+/// which is exactly the regression the audit found. Locally the snapshot is gitignored, so a
+/// missing `data/` is a skip; `cargo test -- --nocapture` shows the `SKIPPED` line.
+fn data_is_required() -> bool {
+    std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some()
+}
+
 /// Loads the game data for `lang`, skipping the test when the gitignored snapshot is absent.
 fn data(lang: &str) -> Option<Data> {
-    if !data_root().join(lang).join("items.ndjson").exists() {
+    let root = data_root();
+    if !root.join(lang).join("items.ndjson").exists() {
+        if data_is_required() {
+            panic!(
+                "the game data for {lang} is missing under {}; run `cargo data-sync` \
+                 (PT_REQUIRE_DATA is set, so a skip is a failure)",
+                root.display()
+            );
+        }
+        eprintln!("SKIPPED: no game data for {lang}, run `cargo data-sync`");
         return None;
     }
-    Some(Data::load(data_root(), lang).expect("the snapshot loads"))
+    Some(Data::load(root, lang).expect("the snapshot loads"))
 }
 
 fn parse(lang: &str, name: &str) -> Option<Item> {

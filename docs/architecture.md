@@ -309,6 +309,13 @@ Details of the listener:
 - **Nothing blocks the UI thread.** `Host::connect` walks every window of every candidate display and a clipboard write
   waits for the selection owner to answer, so both run on worker threads: the panel starts with a "not connected" state
   and receives `Connected`/`Copied` messages. A capture asked for during the connection waits for it instead of failing.
+  The parse of a captured item runs there too (`CaptureResult`): a malformed paste used to panic the parser on the UI
+  thread and take the whole overlay down, and loading the game data for a new client language is disk I/O.
+- **The connection is a state machine, not a single attempt.** The hotkey listener only needs an X display, not the game
+  window, so it starts at launch from `$DISPLAY`/the first X socket; the listener is re-keyed when `Host::connect` finds
+  the game on another display. A 3 s watchdog reconnects while the game is absent and checks that the connected window
+  still exists, so "overlay first, game later", a restarted game and a restarted `xwayland-satellite` all resolve on
+  their own. Reconnect is a fallback, not the only way back.
 - **The clipboard is read with cached atoms.** Interning `CLIPBOARD`, `UTF8_STRING`, `TEXT` and the private property
   costs a round trip each, and one capture polls the clipboard up to ten times, so `Host` interns them once.
 - **Restoring an empty clipboard releases the selection.** When the clipboard was empty before a capture, the panel

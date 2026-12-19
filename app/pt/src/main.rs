@@ -64,6 +64,28 @@ const BULK_LISTINGS_SHOWN: usize = 4;
 const FILTER_SCROLL_HEIGHT: f32 = 240.0;
 /// How long a bound edit waits after the last keystroke before a search runs.
 const DEBOUNCE_MS: u64 = 400;
+/// How often the overlay looks for the game / checks that it is still there.
+const WATCHDOG_SECS: u64 = 3;
+
+/// What a panel state asks the compositor for: the surface size and, while the panel is visible,
+/// the rectangle that should receive input.
+///
+/// Pure, so the hide/resize interaction (P0-2) is testable without a Wayland session.
+struct PanelExtent {
+    size: LayerSize,
+    input: Option<(i32, i32, i32, i32)>,
+}
+
+/// The size and input region for a panel of `height` logical pixels.
+///
+/// A hidden panel paints nothing, so it must not own an input region: otherwise it silently eats
+/// clicks on the game, which is invisible and baffling (P0-2).
+fn panel_extent(visible: bool, height: i32) -> PanelExtent {
+    PanelExtent {
+        size: LayerSize::px(PANEL_WIDTH as u32, height as u32),
+        input: visible.then_some((0, 0, PANEL_WIDTH, height)),
+    }
+}
 
 /// `--preview` hands the panel an item from a file and the language it was written in.
 #[derive(Clone)]
@@ -71,6 +93,17 @@ struct Preview {
     data: Arc<Data>,
     item: Item,
     lang: String,
+}
+
+/// A capture that is already parsed, both produced on a worker thread.
+///
+/// The parse used to run in `update`, i.e. on the UI thread. A malformed paste could then panic the
+/// whole overlay (`index out of bounds` in the parser), and loading the game data for a client
+/// language seen for the first time blocked a frame.
+#[derive(Debug, Clone)]
+struct CaptureResult {
+    item: CapturedItem,
+    parsed: Result<Item, String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -529,7 +562,9 @@ const MONO: Font = Font::MONOSPACE;
 
 struct App {
     host: Option<Arc<Mutex<Host>>>,
-    /// X display the hotkey listener watches; `None` until the game is found.
+    /// X display the hotkey listener watches. It is primed from `$DISPLAY`/the X sockets at start,
+    /// before the game is found, because raw XInput2 events do not need the game window: waiting
+    /// for it would silence `Ctrl+D` until the player pressed "Reconnect".
     display: Option<String>,
     connection_error: Option<String>,
     captured: Option<CapturedItem>,
@@ -573,6 +608,11 @@ struct App {
     /// Logical height the surface is currently sized to. The compositor keeps the last size while
     /// the panel is hidden, so this is also the height the input region has to cover.
     panel_height: i32,
+    /// Whether this is the overlay (`true`) and not a `--preview` workbench. A preview runs next to
+    /// the real overlay and must not fight it over the game or the hotkey.
+    live: bool,
+    /// A check of the game window is already in flight.
+    probing: bool,
 }
 
 /// What a filter row edits: a printed modifier line, a total the site computes from several lines,
@@ -633,7 +673,12 @@ enum Message {
     Refresh,
     Capture,
     CopyCaptured,
-    Captured(Result<CapturedItem, String>),
+    Captured(Result<CaptureResult, String>),
+    /// The periodic check of the connection: it reconnects while the game is not there and watches
+    /// the window once it is (the game may be restarted, or XWayland may come back).
+    Watchdog,
+    /// Whether the connected host still sees the game window.
+    HostChecked(bool),
     /// The host found the game (or did not); the connection runs off the UI thread because
     /// scanning every X window can take a while on a busy server.
     Connected(Result<Arc<Host>, String>),
@@ -683,9 +728,16 @@ impl App {
         let lang = lang::cached(tag);
         lang::set_current(lang.clone());
         tracing::info!(language = %tag, "panel language");
+        // The hotkey listener is started before the game is found: it only needs an X display, and
+        // starting it late is what left `Ctrl+D` dead when the overlay came up first (P0-3).
+        let display = if preview.is_none() {
+            pt_host::display::candidates().into_iter().next()
+        } else {
+            None
+        };
         let mut app = Self {
             host: None,
-            display: None,
+            display,
             connection_error: None,
             captured: None,
             parsed: None,
@@ -706,6 +758,8 @@ impl App {
             capture_when_connected: false,
             visible: true,
             panel_height: PANEL_HEIGHT,
+            live: preview.is_none(),
+            probing: false,
             lang,
             lang_forced: forced.is_some(),
         };
@@ -754,10 +808,20 @@ impl App {
             None => Subscription::none(),
         };
 
+        // Without the game there is nothing to watch, but there is something to wait for: a
+        // periodic reconnect is what makes "start the overlay, then the game" work, instead of
+        // leaving `Ctrl+D` dead until the player finds the Reconnect button.
+        let watchdog = if self.live {
+            Subscription::run(watchdog_stream)
+        } else {
+            Subscription::none()
+        };
+
         Subscription::batch([
             tray::subscription(),
             keys,
             hotkeys,
+            watchdog,
             instance::subscription(),
         ])
     }
@@ -773,6 +837,24 @@ impl App {
         }
         self.connecting = true;
         Task::perform(connect_host(), Message::Connected)
+    }
+
+    /// One tick of the connection watchdog (P0-3).
+    ///
+    /// The overlay may be started before the game, and the game may be restarted or its XWayland
+    /// server may come back. Every tick either retries the connection or checks that the window the
+    /// host remembers still exists, instead of leaving a dead hotkey and a manual Reconnect.
+    fn watch_game(&mut self) -> Task<Message> {
+        if !self.live || self.connecting || self.probing {
+            return Task::none();
+        }
+        match self.host.as_ref().map(Arc::clone) {
+            None => self.connect(),
+            Some(host) => {
+                self.probing = true;
+                Task::perform(host_alive(host), Message::HostChecked)
+            }
+        }
     }
 
     /// Starts the trade search for the item the panel just parsed, with the filters as they are.
@@ -988,7 +1070,13 @@ impl App {
                         self.host = Some(Arc::new(Mutex::new(host)));
                     }
                     Err(error) => {
-                        tracing::info!(%error, "cannot reach the game yet");
+                        // The watchdog retries every few seconds and the log lives for weeks in the
+                        // tray, so an unchanged failure is worth one `info` line, not one every tick.
+                        if self.connection_error.as_deref() == Some(error.as_str()) {
+                            tracing::debug!(%error, "still cannot reach the game");
+                        } else {
+                            tracing::info!(%error, "cannot reach the game yet");
+                        }
                         self.connection_error = Some(error);
                         self.host = None;
                     }
@@ -1005,26 +1093,24 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok(captured) => {
+                        let language = captured.item.language;
                         // The item text names the client language, so the panel's chrome can speak
                         // it too — unless the player pinned a language with `PT_LANG`.
                         if !self.lang_forced {
-                            let lang = lang::cached(captured.language);
+                            let lang = lang::cached(language);
                             if lang.code() != self.lang.code() {
-                                tracing::info!(
-                                    language = captured.language,
-                                    "panel follows the client language"
-                                );
+                                tracing::info!(language, "panel follows the client language");
                                 self.lang = lang;
                                 lang::set_current(self.lang.clone());
                             }
                         }
-                        let parsed = parse_item(&captured.text, captured.language);
+                        let parsed = captured.parsed;
                         self.capture_error = match &parsed {
                             Ok(_) => None,
                             Err(error) => Some(error.clone()),
                         };
                         if let Ok(item) = &parsed
-                            && let Ok(data) = game_data(captured.language)
+                            && let Ok(data) = game_data(language)
                         {
                             let (stats, pseudo) = pt_trade::default_choices(item, &data);
                             self.filters = filter_rows(item, stats, &pseudo, &self.lang);
@@ -1039,7 +1125,7 @@ impl App {
                         }
                         let ok = parsed.is_ok();
                         self.parsed = Some(parsed);
-                        self.captured = Some(captured);
+                        self.captured = Some(captured.item);
                         if ok {
                             return self.start_search();
                         }
@@ -1049,6 +1135,20 @@ impl App {
                         self.capture_error = Some(error);
                     }
                 }
+                Task::none()
+            }
+            Message::Watchdog => self.watch_game(),
+            Message::HostChecked(alive) => {
+                self.probing = false;
+                if alive {
+                    return Task::none();
+                }
+                // The game was restarted (or XWayland came back): drop the stale connection and
+                // wait for the next tick to find the new window.
+                tracing::info!("the game window is gone; waiting for it");
+                self.host = None;
+                self.capture_when_connected = false;
+                self.connection_error = Some(String::from("the game window is gone"));
                 Task::none()
             }
             Message::Searched(search, result) => {
@@ -1219,14 +1319,16 @@ impl App {
     /// Reveals the panel and lets it receive input again.
     fn show(&mut self) -> Task<Message> {
         self.visible = true;
-        let height = self.panel_height;
+        let Some((x, y, width, height)) = panel_extent(true, self.panel_height).input else {
+            return Task::none();
+        };
         Task::batch([
             Task::done(Message::KeyboardInteractivityChange(
                 KeyboardInteractivity::OnDemand,
             )),
             Task::done(Message::SetInputRegion(RegionActionCB::new(
                 move |region| {
-                    let _ = region.add(0, 0, PANEL_WIDTH, height);
+                    let _ = region.add(x, y, width, height);
                 },
             ))),
         ])
@@ -1249,6 +1351,10 @@ impl App {
     /// compositor for exactly the height its blocks need. The estimate below mirrors the view:
     /// blocks are fixed height except the title, the listings (capped at five) and the filter rows
     /// (capped by their own scroll), which keeps it accurate without a layout pass.
+    ///
+    /// The input region is only touched while the panel is visible: a resize of a hidden panel used
+    /// to make its whole rectangle clickable again, and it swallowed clicks on the game until the
+    /// player hid it a second time (P0-2).
     fn relayout(&mut self) -> Task<Message> {
         let height = self.content_height().clamp(220, 1000);
         if height == self.panel_height {
@@ -1256,18 +1362,19 @@ impl App {
         }
         self.panel_height = height;
 
-        let size = LayerSize::px(PANEL_WIDTH as u32, height as u32);
-        Task::batch([
-            Task::done(Message::LayoutChange {
-                anchor: Anchor::Top | Anchor::Left,
-                size,
-            }),
-            Task::done(Message::SetInputRegion(RegionActionCB::new(
+        let extent = panel_extent(self.visible, height);
+        let mut tasks = vec![Task::done(Message::LayoutChange {
+            anchor: Anchor::Top | Anchor::Left,
+            size: extent.size,
+        })];
+        if let Some((x, y, width, height)) = extent.input {
+            tasks.push(Task::done(Message::SetInputRegion(RegionActionCB::new(
                 move |region| {
-                    let _ = region.add(0, 0, PANEL_WIDTH, height);
+                    let _ = region.add(x, y, width, height);
                 },
-            ))),
-        ])
+            ))));
+        }
+        Task::batch(tasks)
     }
 
     fn content_height(&self) -> i32 {
@@ -1858,6 +1965,24 @@ impl App {
     }
 }
 
+/// Streams the periodic connection check into the application.
+///
+/// `iced::time::every` is only available for the tokio and smol executors; this build runs on the
+/// plain thread pool, so the timer is an `async_io::Timer`, the same way the bound debounce works.
+fn watchdog_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(
+        4,
+        |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            loop {
+                async_io::Timer::after(Duration::from_secs(WATCHDOG_SECS)).await;
+                if output.send(Message::Watchdog).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
+}
+
 /// Streams global hotkey presses into the application.
 ///
 /// The signature is dictated by `Subscription::run_with`, which hands the stream builder a reference to
@@ -2399,15 +2524,37 @@ async fn copy_text(host: Arc<Mutex<Host>>, text: String) {
     let _ = run_blocking(move || lock(&host).write_clipboard(text)).await;
 }
 
-/// Runs a blocking clipboard round trip off the UI thread.
-async fn capture(host: Arc<Mutex<Host>>) -> Result<CapturedItem, String> {
+/// Runs the whole capture off the UI thread: the clipboard round trip and the parse.
+///
+/// The parse needs the game data, which may have to be read from disk the first time the client
+/// speaks a new language; that is I/O the UI thread must not do.
+async fn capture(host: Arc<Mutex<Host>>) -> Result<CaptureResult, String> {
     run_blocking(move || {
-        lock(&host)
+        let item = lock(&host)
             .capture_item_text(&CaptureOptions::default())
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        let parsed = parse_item_caught(&item.text, item.language);
+        Ok(CaptureResult { item, parsed })
     })
     .await
     .and_then(|result| result)
+}
+
+/// Parses captured text, turning a parser panic into an error.
+///
+/// The parser reads a string that came from the outside world, so it must not panic (and its tests
+/// cover that). `catch_unwind` is the cheap second line: a panic here kills the whole overlay,
+/// while an error only shows as "could not parse" in the panel.
+fn parse_item_caught(text: &str, lang: &str) -> Result<Item, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_item(text, lang)))
+        .unwrap_or_else(|_| Err(String::from("the item text could not be parsed")))
+}
+
+/// Says whether the connected host still sees the game window, off the UI thread.
+async fn host_alive(host: Arc<Mutex<Host>>) -> bool {
+    run_blocking(move || lock(&host).game().is_ok())
+        .await
+        .unwrap_or(false)
 }
 
 /// Runs the whole price check off the UI thread: league, query body, search and first page.
@@ -2628,5 +2775,17 @@ mod tests {
         let started = std::time::Instant::now();
         iced::futures::executor::block_on(debounce());
         assert!(started.elapsed() >= Duration::from_millis(DEBOUNCE_MS - 10));
+    }
+
+    /// Regression (P0-2): a hidden panel keeps its surface but must not own an input region. A
+    /// resize used to set one from `relayout` regardless of visibility, so a search that finished
+    /// after Esc left an invisible rectangle swallowing clicks on the game.
+    #[test]
+    fn a_hidden_panel_asks_for_no_input_region() {
+        assert_eq!(panel_extent(false, 400).input, None);
+        assert_eq!(
+            panel_extent(true, 400).input,
+            Some((0, 0, PANEL_WIDTH, 400))
+        );
     }
 }

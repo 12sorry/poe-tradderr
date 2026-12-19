@@ -332,31 +332,30 @@ impl Data {
     }
 
     /// Base types whose translated name matches, in the order the game data lists them.
-    pub fn item_by_name(&self, namespace: &str, name: &str) -> &[BaseType] {
+    pub fn item_by_name(&self, namespace: &str, name: &str) -> Vec<&BaseType> {
         self.lookup(&self.items_by_name, namespace, name)
     }
 
     /// Base types whose reference name matches.
-    pub fn item_by_ref(&self, namespace: &str, name: &str) -> &[BaseType] {
+    pub fn item_by_ref(&self, namespace: &str, name: &str) -> Vec<&BaseType> {
         self.lookup(&self.items_by_ref, namespace, name)
     }
 
+    /// The records behind the ids stored under one key.
+    ///
+    /// The ids are NOT assumed to be a contiguous run: the upstream snapshot lists the same
+    /// `(namespace, name)` in more than one place (`ko`, `cmn-Hant`), and a slice between the first
+    /// and the last id then carries a thousand unrelated records. The order is the insertion order,
+    /// which keeps the upstream ordering (the first variant wins until the parser picks another).
     fn lookup<'a>(
         &'a self,
         index: &HashMap<String, Vec<u32>>,
         namespace: &str,
         name: &str,
-    ) -> &'a [BaseType] {
+    ) -> Vec<&'a BaseType> {
         match index.get(&name_key(namespace, name)) {
-            Some(ids) => {
-                // The ids are contiguous for one key and sorted by insertion, which keeps the
-                // upstream ordering (the first variant wins until the parser picks another).
-                let first = ids[0] as usize;
-                let last = ids[ids.len() - 1] as usize;
-                debug_assert_eq!(last - first + 1, ids.len());
-                &self.items[first..=last]
-            }
-            None => &[],
+            Some(ids) => ids.iter().map(|&id| &self.items[id as usize]).collect(),
+            None => Vec::new(),
         }
     }
 
@@ -657,14 +656,34 @@ pub fn memory_footprint(range: Range<usize>) -> usize {
 mod tests {
     use super::*;
 
+    const LANGUAGES: [&str; 4] = ["en", "ru", "ko", "cmn-Hant"];
+
+    /// Loads the snapshot for `lang`, or `None` when it was never synced.
+    ///
+    /// A missing snapshot must not pass silently in CI: without the data every test below would be
+    /// green while testing nothing. `PT_REQUIRE_DATA=1` (set by CI) turns the skip into a failure.
+    fn data(lang: &str) -> Option<Data> {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
+        if !std::path::Path::new(root)
+            .join(lang)
+            .join("items.ndjson")
+            .exists()
+        {
+            if std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some() {
+                panic!(
+                    "the game data for {lang} is missing under {root}; run `cargo data-sync` \
+                     (this is a failure because the tests would test nothing)"
+                );
+            }
+            // Locally the snapshot is gitignored; `cargo data-sync` fetches it.
+            return None;
+        }
+        Some(Data::load(root, lang).expect("the snapshot loads"))
+    }
+
     #[test]
     fn loads_the_real_snapshot() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
-        if !std::path::Path::new(root).join("en/items.ndjson").exists() {
-            // The snapshot is gitignored; `cargo data-sync` fetches it.
-            return;
-        }
-        let data = Data::load(root, "en").expect("the snapshot loads");
+        let Some(data) = data("en") else { return };
 
         assert!(!data.items().is_empty());
         assert!(!data.stats().is_empty());
@@ -699,5 +718,51 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    /// Regression for the snapshot's broken contiguity assumption: `ko` and `cmn-Hant` list one
+    /// name in two separate places, and the old slice-based index returned ~1.4k unrelated records
+    /// (and tripped a `debug_assert` in debug builds). Every key must return exactly its own rows.
+    #[test]
+    fn every_name_lookup_returns_exactly_its_own_records() {
+        for lang in LANGUAGES {
+            let Some(data) = data(lang) else { continue };
+
+            let mut expected: HashMap<(String, String), usize> = HashMap::new();
+            for item in data.items() {
+                *expected
+                    .entry((item.namespace.clone(), item.name.clone()))
+                    .or_default() += 1;
+            }
+
+            for ((namespace, name), count) in &expected {
+                let found = data.item_by_name(namespace, name);
+                assert_eq!(found.len(), *count, "{lang}: {namespace}/{name} (by name)");
+                assert!(
+                    found.iter().all(|base| base.name == *name),
+                    "{lang}: {namespace}/{name} returned a different item"
+                );
+            }
+
+            let mut expected_refs: HashMap<(String, String), usize> = HashMap::new();
+            for item in data.items() {
+                *expected_refs
+                    .entry((item.namespace.clone(), item.ref_name.clone()))
+                    .or_default() += 1;
+            }
+
+            for ((namespace, ref_name), count) in &expected_refs {
+                let found = data.item_by_ref(namespace, ref_name);
+                assert_eq!(
+                    found.len(),
+                    *count,
+                    "{lang}: {namespace}/{ref_name} (by ref)"
+                );
+                assert!(
+                    found.iter().all(|base| base.ref_name == *ref_name),
+                    "{lang}: {namespace}/{ref_name} returned a different ref"
+                );
+            }
+        }
     }
 }
