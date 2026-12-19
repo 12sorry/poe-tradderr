@@ -11,15 +11,9 @@ on:
     - cron: "0 6 * * *"
 
 env:
-  # Pinned commits of the Awakened PoE Trade (`SnosMe/awakened-poe-trade`) and
-  # Exiled Exchange 2 (`Kvan7/Exiled-Exchange-2`) data snapshots downloaded by
-  # `cargo data-sync`. Bumping either is a one-line change and invalidates the
-  # data cache.
-  DATA_REV_POE1: 038ff623408d164779df060ea067bf66323ef439
-  DATA_REV_POE2: a025aebee21c7cda8076186806df482bba791204
-  # The parser and query tests read the snapshot. Without it they finish in
-  # 0,00 s and assert nothing, so a skip is a failure here; the guard lives in
-  # the test helpers they share.
+  # The parser and query tests read the snapshot pinned in `data.lock`. Without
+  # it they finish in 0,00 s and assert nothing, so a skip is a failure here;
+  # the guard lives in the test helpers they share.
   PT_REQUIRE_DATA: "1"
 
 jobs:
@@ -42,11 +36,9 @@ jobs:
         id: game-data
         with:
           path: data
-          key: pt-data-${{ env.DATA_REV_POE1 }}-${{ env.DATA_REV_POE2 }}
+          key: pt-data-${{ hashFiles('data.lock') }}
       - if: steps.game-data.outputs.cache-hit != 'true'
-        run: |
-          cargo data-sync --game poe1 --rev "$DATA_REV_POE1"
-          cargo data-sync --game poe2 --rev "$DATA_REV_POE2"
+        run: cargo data-sync
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

@@ -287,7 +287,7 @@ Known gaps:
   upstream's `app_i18n.json` supplying the shared words; `cmn-Hant` and `ko` still read English chrome. Stat text and
   CLI diagnostics stay as the client printed them.
 - **M5 — other widgets**: regex, map mods, chat commands, etc.
-- **M6 — packaging**: format not decided yet.
+- **M6 — packaging**: `packaging/install.sh` (install, `--link`, `--dev`, `--uninstall`) and `.github/workflows/release.yml` tarball releases pinned to `data.lock`.
 
 ## Global hotkeys
 

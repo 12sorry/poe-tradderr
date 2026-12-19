@@ -1,0 +1,10 @@
+# Pinned upstream game-data snapshots used by `cargo data-sync` and CI.
+# Run `cargo data-sync --game poe1 --rev <sha> --update-lock` to bump a pin.
+
+[poe1]
+repo = "SnosMe/awakened-poe-trade"
+rev = "038ff623408d164779df060ea067bf66323ef439"
+
+[poe2]
+repo = "Kvan7/Exiled-Exchange-2"
+rev = "a025aebee21c7cda8076186806df482bba791204"

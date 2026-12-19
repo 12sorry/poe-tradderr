@@ -1,10 +1,10 @@
 //! The real trade site, on demand.
 //!
-//! Everything here is skipped unless `PT_LIVE` is set, because these tests need the network and
-//! the player's own rate limit:
+//! Everything here is `#[ignore]`d by default because these tests need the network and the
+//! player's own rate limit:
 //!
 //! ```shell
-//! PT_LIVE=1 cargo test -p pt-trade --test live
+//! cargo test -p pt-trade --test live -- --ignored
 //! ```
 //!
 //! They check the part a fixture cannot: that the site accepts the request this crate builds, and
@@ -15,10 +15,6 @@ use std::sync::OnceLock;
 
 use pt_data::{Data, Game, snapshot_dir};
 use pt_trade::{Client, build_exchange_request, build_query, build_query_full};
-
-fn live() -> bool {
-    std::env::var_os("PT_LIVE").is_some()
-}
 
 /// The tests run in parallel, and the site's limit is per IP, not per client: a fresh [`Client`]
 /// per test would give every test a fresh budget and walk straight into a `429`. One shared client
@@ -76,10 +72,8 @@ fn parsed_poe2_fixture(name: &str) -> Option<(Data, pt_item::Item)> {
 }
 
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn the_site_accepts_the_query_we_build() {
-    if !live() {
-        return;
-    }
     let Some((data, item)) = parsed_fixture("rare_ring.txt") else {
         return;
     };
@@ -103,10 +97,8 @@ fn the_site_accepts_the_query_we_build() {
 /// Crafted and fractured ids are a different family from explicit ones; only an advanced copy
 /// produces them, so this is the test that the site knows what to do with them.
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn the_site_accepts_crafted_and_fractured_ids() {
-    if !live() {
-        return;
-    }
     let Some((_data, item)) = parsed_fixture("rare_ring_advanced.txt") else {
         return;
     };
@@ -138,10 +130,8 @@ fn the_site_accepts_crafted_and_fractured_ids() {
 /// A divination card is searched by its name as the `type`, with the price filter every stackable
 /// gets. This is the query the panel will send, not a hand-written one.
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn the_site_accepts_a_divination_card_search() {
-    if !live() {
-        return;
-    }
     let Some((data, item)) = parsed_fixture("divination_card.txt") else {
         return;
     };
@@ -158,10 +148,8 @@ fn the_site_accepts_a_divination_card_search() {
 /// The exchange endpoint speaks the same budget machinery as search and fetch, and the answer has
 /// to split into the buckets the panel draws.
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn the_site_answers_a_bulk_exchange() {
-    if !live() {
-        return;
-    }
     let Some((_data, item)) = parsed_fixture("currency.txt") else {
         return;
     };
@@ -193,10 +181,8 @@ fn the_site_answers_a_bulk_exchange() {
 
 /// The rate the panel converts medians with: chaos paid for one divine, from the exchange.
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn the_exchange_quotes_a_divine_in_chaos() {
-    if !live() {
-        return;
-    }
     let client = client();
     let league = league();
     let rate = client
@@ -209,10 +195,8 @@ fn the_exchange_quotes_a_divine_in_chaos() {
 }
 
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn a_league_is_picked_from_the_live_list() {
-    if !live() {
-        return;
-    }
     let client = Client::new();
     let league = client.default_league().expect("a league is available");
     assert!(!league.is_empty());
@@ -221,10 +205,8 @@ fn a_league_is_picked_from_the_live_list() {
 }
 
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn poe2_trade2_accepts_league_lookup_and_search() {
-    if !live() {
-        return;
-    }
     let Some((data, item)) = parsed_poe2_fixture("unique_belt.txt") else {
         return;
     };
@@ -244,10 +226,8 @@ fn poe2_trade2_accepts_league_lookup_and_search() {
 }
 
 #[test]
+#[ignore = "hits live pathofexile.com / poe.ninja; run with cargo test -p pt-trade --test live -- --ignored"]
 fn poe2_ninja_returns_currency_rates_and_quotes() {
-    if !live() {
-        return;
-    }
     let client = client();
     let league = client
         .default_league_for(Game::Poe2)

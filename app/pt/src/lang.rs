@@ -67,7 +67,7 @@ pub fn cached_for(game: Game, tag: &str) -> Lang {
     if let Some(lang) = cache.get(&key) {
         return lang.clone();
     }
-    let lang = Lang::load_for(&crate::data_root(), game, tag);
+    let lang = Lang::load_for(&crate::cache::data_root(), game, tag);
     cache.insert(key, lang.clone());
     lang
 }

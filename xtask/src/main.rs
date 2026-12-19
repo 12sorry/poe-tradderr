@@ -1,9 +1,9 @@
 //! Build and data tasks. Run through `cargo xtask <task>` (or the shorter `cargo xt <task>`).
 //!
 //! Tasks:
-//! - `data-sync [--game poe1|poe2|all] [--rev <git-ref>] [--repo <owner/name>] [--lang <lang>]` —
+//! - `data-sync [--game poe1|poe2|all] [--rev <git-ref>] [--repo <owner/name>] [--lang <lang>] [--update-lock]` —
 //!   download the game data files (item base types, stat matchers, translations) into
-//!   `data/<game>/<lang>/`.
+//!   `data/<game>/<lang>/`. Defaults come from `data.lock`.
 //! - `dev [--debug] [-- <app args>...]` — build the overlay, stop the running copy (a second
 //!   launch would only toggle its panel) and start the fresh one detached. Extra arguments go to
 //!   the app, so `cargo xtask dev -- --preview item.txt ru --game poe2` is the usual way to look
@@ -86,11 +86,134 @@ fn data_dir() -> PathBuf {
     repo_root().join("data")
 }
 
+fn data_lock_path() -> PathBuf {
+    repo_root().join("data.lock")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DataPin {
+    repo: String,
+    rev: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DataLock {
+    poe1: DataPin,
+    poe2: DataPin,
+}
+
+impl DataLock {
+    fn pin(&self, game: GameTarget) -> &DataPin {
+        match game {
+            GameTarget::Poe1 => &self.poe1,
+            GameTarget::Poe2 => &self.poe2,
+        }
+    }
+
+    fn set_pin(&mut self, game: GameTarget, pin: DataPin) {
+        match game {
+            GameTarget::Poe1 => self.poe1 = pin,
+            GameTarget::Poe2 => self.poe2 = pin,
+        }
+    }
+}
+
+fn parse_data_lock(text: &str) -> anyhow::Result<DataLock> {
+    let mut section: Option<GameTarget> = None;
+    let mut poe1_repo = None;
+    let mut poe1_rev = None;
+    let mut poe2_repo = None;
+    let mut poe2_rev = None;
+
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "[poe1]" => {
+                section = Some(GameTarget::Poe1);
+                continue;
+            }
+            "[poe2]" => {
+                section = Some(GameTarget::Poe2);
+                continue;
+            }
+            _ if line.starts_with('[') && line.ends_with(']') => {
+                bail!("data.lock:{}: unknown section {line}", line_no + 1);
+            }
+            _ => {}
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            bail!("data.lock:{}: expected key = \"value\"", line_no + 1);
+        };
+        let key = key.trim();
+        let value = value.trim();
+        let Some(unquoted) = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        else {
+            bail!(
+                "data.lock:{}: value for {key:?} must be double-quoted",
+                line_no + 1
+            );
+        };
+        if unquoted.is_empty() {
+            bail!("data.lock:{}: value for {key:?} is empty", line_no + 1);
+        }
+        match (section, key) {
+            (Some(GameTarget::Poe1), "repo") => poe1_repo = Some(unquoted.to_owned()),
+            (Some(GameTarget::Poe1), "rev") => poe1_rev = Some(unquoted.to_owned()),
+            (Some(GameTarget::Poe2), "repo") => poe2_repo = Some(unquoted.to_owned()),
+            (Some(GameTarget::Poe2), "rev") => poe2_rev = Some(unquoted.to_owned()),
+            (Some(_), other) => bail!("data.lock:{}: unknown key {other:?}", line_no + 1),
+            (None, other) => bail!("data.lock:{}: key {other:?} outside section", line_no + 1),
+        }
+    }
+
+    Ok(DataLock {
+        poe1: DataPin {
+            repo: poe1_repo.context("data.lock: missing [poe1] repo")?,
+            rev: poe1_rev.context("data.lock: missing [poe1] rev")?,
+        },
+        poe2: DataPin {
+            repo: poe2_repo.context("data.lock: missing [poe2] repo")?,
+            rev: poe2_rev.context("data.lock: missing [poe2] rev")?,
+        },
+    })
+}
+
+fn render_data_lock(lock: &DataLock) -> String {
+    format!(
+        "# Pinned upstream game-data snapshots used by `cargo data-sync` and CI.\n\
+         # Run `cargo data-sync --game poe1 --rev <sha> --update-lock` to bump a pin.\n\
+         \n\
+         [poe1]\n\
+         repo = \"{}\"\n\
+         rev = \"{}\"\n\
+         \n\
+         [poe2]\n\
+         repo = \"{}\"\n\
+         rev = \"{}\"\n",
+        lock.poe1.repo, lock.poe1.rev, lock.poe2.repo, lock.poe2.rev
+    )
+}
+
+fn read_data_lock() -> anyhow::Result<Option<DataLock>> {
+    let path = data_lock_path();
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    parse_data_lock(&text).map(Some)
+}
+
 struct SyncOptions {
     games: Vec<GameTarget>,
     repo: Option<String>,
     rev: Option<String>,
     languages: Vec<&'static str>,
+    update_lock: bool,
 }
 
 impl SyncOptions {
@@ -100,6 +223,7 @@ impl SyncOptions {
             repo: None,
             rev: None,
             languages: Vec::new(),
+            update_lock: false,
         };
 
         let mut args = args.into_iter();
@@ -126,6 +250,7 @@ impl SyncOptions {
                         })?;
                     options.languages.push(known);
                 }
+                "--update-lock" => options.update_lock = true,
                 other => bail!("unknown flag {other:?}"),
             }
         }
@@ -158,13 +283,37 @@ fn data_sync(args: Vec<String>) -> anyhow::Result<()> {
     let options = SyncOptions::parse(args)?;
     let root = data_dir();
     fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let mut lock = read_data_lock()?;
 
     for &game in &options.games {
-        let (pinned_repo, pinned_rev) = read_pin(game)
+        let locked = lock
+            .as_ref()
+            .map(|l| l.pin(game))
+            .map(|pin| (pin.repo.clone(), pin.rev.clone()));
+        let (pinned_repo, pinned_rev) = locked
+            .or_else(|| read_pin(game))
             .unwrap_or_else(|| (game.default_repo().to_owned(), DEFAULT_REV.to_owned()));
         let repo = options.repo.as_deref().unwrap_or(&pinned_repo);
         let rev = options.rev.as_deref().unwrap_or(&pinned_rev);
         sync_one_game(&root, game, repo, rev, &options.languages)?;
+        if options.update_lock {
+            let entry = DataPin {
+                repo: repo.to_owned(),
+                rev: rev.to_owned(),
+            };
+            if let Some(existing) = &mut lock {
+                existing.set_pin(game, entry);
+            }
+        }
+    }
+
+    if options.update_lock
+        && let Some(existing) = &lock
+    {
+        let path = data_lock_path();
+        fs::write(&path, render_data_lock(existing))
+            .with_context(|| format!("write {}", path.display()))?;
+        println!("updated {}", path.display());
     }
 
     Ok(())
@@ -494,5 +643,30 @@ fn status(command: &mut Command, what: &str) -> anyhow::Result<()> {
         Ok(())
     } else {
         bail!("{what} failed ({status})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_data_lock_parses_and_round_trips() {
+        let raw = include_str!("../../data.lock");
+        let lock = parse_data_lock(raw).expect("committed data.lock is valid");
+        assert_eq!(lock.poe1.repo, POE1_REPO);
+        assert_eq!(lock.poe2.repo, POE2_REPO);
+        assert!(!lock.poe1.rev.is_empty());
+        assert!(!lock.poe2.rev.is_empty());
+
+        let rendered = render_data_lock(&lock);
+        assert_eq!(parse_data_lock(&rendered).unwrap(), lock);
+    }
+
+    #[test]
+    fn data_lock_rejects_malformed_input() {
+        assert!(parse_data_lock("[poe1]\nrepo = \"a/b\"\n").is_err());
+        assert!(parse_data_lock("[unknown]\nrepo = \"a/b\"\n").is_err());
+        assert!(parse_data_lock("[poe1]\nrepo = a/b\nrev = \"c\"\n").is_err());
     }
 }

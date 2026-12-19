@@ -110,7 +110,7 @@ Use **Reload config** in the tray menu to re-read `config.toml` without restarti
 
 Supported client item-data languages are `en`, `ru`, `ko`, and `cmn-Hant`. Items copied from other client languages display an explicit unsupported-language message instead of a generic load failure.
 
-Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` for both PoE 1 (`data/poe1/`) and PoE 2 (`data/poe2/`).
+Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` for both PoE 1 (`data/poe1/`) and PoE 2 (`data/poe2/`) from the commits pinned in `data.lock`.
 Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides the location; otherwise `./data`, `data/` next to the executable,
 `<prefix>/share/poe-tradderr/data` and `~/.local/share/poe-tradderr/data` are tried, in that order. `PT_GAME=poe2` sets the default game for CLI subcommands.
 
@@ -120,6 +120,7 @@ Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides th
 packaging/install.sh                    # binary + icon + desktop entry in ~/.local, data copied
 packaging/install.sh --link             # the same, but data is a symlink to this checkout
 packaging/install.sh --dev              # the same, but the binary links to target/release
+packaging/install.sh --uninstall        # remove installed binary, data, icon and desktop entry
 sudo PREFIX=/usr/local packaging/install.sh --no-build   # system-wide
 ```
 
@@ -138,7 +139,7 @@ pulls a new league. `--dev` goes one step further and links the binary itself: f
 whatever `cargo build --release` last produced, so a fixed panel cannot hide behind an old copy in `~/.local/bin`.
 
 A launcher click starts the app without a terminal, so its output goes to a log instead:
-`~/.local/state/poe-tradderr/poetradderr.log` (the previous run is kept as `.log.1`). `PT_LOG=<path>` writes
+`~/.local/state/poe-tradderr/poetradderr.log` (up to 3 rotated backups at 5 MiB each, `.log.1`â€“`.log.3`). `PT_LOG=<path>` writes
 somewhere else and `PT_LOG=off` turns the file off; `RUST_LOG` sets the level. Launching a second copy does not
 start a second overlay: it toggles the panel of the running one.
 
@@ -192,9 +193,9 @@ keycode 41 with `Cyrillic_a`) and then `hotkey_probe` and `xtest_probe` again â€
 Game data (`items.ndjson`, `stats.ndjson`, translations) is not committed. Fetch it from the upstream data repository:
 
 ```shell
-cargo data-sync                       # refreshes data/poe1/ and data/poe2/ (and SHA256SUMS)
-cargo data-sync --game poe1 --rev <git-rev>
-cargo data-sync --game poe2 --rev <git-rev>
+cargo data-sync                       # refreshes data/poe1/ and data/poe2/ from data.lock
+cargo data-sync --game poe1 --rev <git-rev> --update-lock
+cargo data-sync --game poe2 --rev <git-rev> --update-lock
 ```
 
 ## Layout
@@ -233,8 +234,8 @@ handy when the panel should stay up while the log is tailed.
 ## Tests
 
 ```shell
-cargo test --workspace                              # no network
-PT_LIVE=1 cargo test -p pt-trade --test live        # against the real trade site
+cargo test --workspace                                   # no network
+cargo test -p pt-trade --test live -- --ignored          # against the real trade site
 ```
 
 ## License

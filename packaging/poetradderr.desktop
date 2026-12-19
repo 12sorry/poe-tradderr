@@ -2,11 +2,11 @@
 Type=Application
 Name=Poe Traderr
 GenericName=Path of Exile Price Checker
-Comment=Price check Path of Exile items with a native Wayland overlay
+Comment=Price check Path of Exile 1 & 2 items with a native Wayland overlay
 Exec=poetradderr
 Icon=poetradderr
 Terminal=false
 Categories=Game;
-Keywords=path of exile;poe;trade;price;overlay;awakened;
+Keywords=path of exile;path of exile 2;poe;poe2;trade;price;overlay;awakened;
 StartupNotify=false
 StartupWMClass=poetradderr

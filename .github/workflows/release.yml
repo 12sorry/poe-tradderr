@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev
+      - name: Fetch pinned game data
+        run: cargo data-sync
+      - name: Build release binary
+        run: cargo build --release -p poetradderr
+      - name: Package tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          strip target/release/poetradderr
+          pkg="poetradderr-${TAG}-linux-x86_64"
+          stage="dist/${pkg}"
+          mkdir -p "$stage"
+          cp target/release/poetradderr "$stage/"
+          cp -R data packaging README.md LICENSE "$stage/"
+          tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+          (cd dist && sha256sum "${pkg}.tar.gz" > SHA256SUMS)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/poetradderr-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS
