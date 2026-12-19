@@ -27,21 +27,39 @@ pub(crate) fn loosened(min: f64) -> f64 {
     ((min - 0.2 * min.abs()) * 100.0).round() / 100.0
 }
 
-/// A printed modifier starts with its own roll ("+35% to Fire Resistance"); the chip already shows
-/// the bound, so the roll and the filler words in front of the name are dropped.
+/// A printed modifier starts with its own roll ("+35% to Fire Resistance") and optionally a tier
+/// prefix ("[T1] "); the chip already shows the bound, so the roll and filler words are dropped
+/// while keeping the tier marker concise ("T1 Fire Resistance").
 pub(crate) fn stat_name(printed: &str) -> String {
-    let name = printed.trim_start_matches(|c: char| {
+    let (tier, body) = if let Some(rest) = printed.strip_prefix("[T")
+        && let Some((digits, after)) = rest.split_once("] ")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        (Some(digits), after)
+    } else {
+        (None, printed)
+    };
+    let name = body.trim_start_matches(|c: char| {
         c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | '%' | ' ')
     });
     let name = ["increased ", "reduced ", "more ", "less "]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
         .unwrap_or(name);
-    let name = name.trim_start_matches("to ").trim();
+    let name = name
+        .strip_prefix("to ")
+        .or_else(|| name.strip_prefix("к "))
+        .unwrap_or(name)
+        .trim();
     if name.is_empty() {
         return printed.to_owned();
     }
-    sentence_case(name)
+    let formatted = sentence_case(name);
+    match tier {
+        Some(digits) => format!("T{digits} {formatted}"),
+        None => formatted,
+    }
 }
 
 /// `energy shield` -> `Energy shield`: the property labels are written lowercase so they read as a
@@ -312,5 +330,12 @@ mod tests {
             median_with_sellers_text(&Lang::english(), &outcome, None),
             "~12 chaos median · 2 sellers"
         );
+    }
+
+    #[test]
+    fn stat_name_preserves_tier_prefix_and_strips_filler_words() {
+        assert_eq!(stat_name("[T1] +72 to maximum Life"), "T1 Maximum Life");
+        assert_eq!(stat_name("[T2] +40 к уклонению"), "T2 Уклонению");
+        assert_eq!(stat_name("+35% to Fire Resistance"), "Fire Resistance");
     }
 }

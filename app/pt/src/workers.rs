@@ -62,32 +62,50 @@ pub(crate) fn watchdog_stream() -> impl iced::futures::Stream<Item = Message> {
 /// The signature is dictated by `Subscription::run_with`, which hands the stream builder a reference to
 /// the key it was registered with.
 pub(crate) fn hotkey_stream(
-    key: &(String, Combo),
+    key: &(String, Combo, Combo),
 ) -> impl iced::futures::Stream<Item = Message> + use<> {
-    let (x_display, combo) = key.clone();
-    tracing::info!(%x_display, %combo, "starting the hotkey listener");
+    let (x_display, capture_combo, settings_combo) = key.clone();
+    tracing::info!(
+        %x_display,
+        capture = %capture_combo,
+        settings = %settings_combo,
+        "starting the hotkey listener"
+    );
     iced::stream::channel(
         16,
         move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
-            let combos = [combo];
-            std::thread::spawn(move || match Hotkeys::spawn(&x_display, &combos) {
+            let mut combos = vec![capture_combo];
+            if settings_combo != capture_combo {
+                combos.push(settings_combo);
+            }
+            let (guard_tx, guard_rx) = iced::futures::channel::oneshot::channel();
+            let mut fwd_out = output.clone();
+            std::thread::spawn(move || match Hotkeys::spawn_for_game(&x_display, &combos) {
                 Ok(hotkeys) => {
-                    let _ = output.try_send(Message::HotkeyReady);
-                    for combo in hotkeys.into_receiver() {
-                        if output.try_send(Message::Hotkey(combo)).is_err() {
+                    let (guard, receiver) = hotkeys.into_parts();
+                    if guard_tx.send(guard).is_err() {
+                        // Subscription was dropped before spawn completed; dropping `guard`
+                        // releases the grabs immediately.
+                        return;
+                    }
+                    let _ = fwd_out.try_send(Message::HotkeyReady);
+                    for press in receiver {
+                        if fwd_out.try_send(Message::Hotkey(press)).is_err() {
                             return;
                         }
                     }
-                    let _ = output.try_send(Message::HotkeyError(String::from(
+                    let _ = fwd_out.try_send(Message::HotkeyError(String::from(
                         "hotkey listener stopped",
                     )));
                 }
                 Err(error) => {
-                    tracing::error!(%error, %combo, "global hotkeys are unavailable");
+                    tracing::error!(%error, capture = %capture_combo, settings = %settings_combo, "global hotkeys are unavailable");
                     let _ = output.try_send(Message::HotkeyError(error.to_string()));
                 }
             });
-            // The listener lives in its own thread; this stream only forwards its events.
+            // Keep `HotkeysGuard` alive for the lifetime of this subscription so saving new hotkeys
+            // in Settings drops the guard and ungrabs the old keys cleanly.
+            let _guard = guard_rx.await.ok();
             std::future::pending::<()>().await;
         },
     )

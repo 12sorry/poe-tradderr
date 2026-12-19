@@ -118,6 +118,13 @@ impl ksni::Tray for Tray {
             }
             .into(),
             StandardItem {
+                label: lang.text("pt.settings"),
+                icon_name: String::from("preferences-system"),
+                activate: Box::new(|tray: &mut Self| tray.send(Message::OpenSettings)),
+                ..StandardItem::default()
+            }
+            .into(),
+            StandardItem {
                 label: lang.text("pt.reload_config"),
                 icon_name: String::from("view-refresh"),
                 activate: Box::new(|tray: &mut Self| tray.send(Message::ReloadConfig)),

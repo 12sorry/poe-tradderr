@@ -57,7 +57,7 @@ States are explicit and never leave stale data on screen looking fresh:
 
 | State | Price block | Listings |
 |---|---|---|
-| idle (nothing captured) | "hover an item and press Ctrl+F" | none |
+| idle (nothing captured) | "hover an item and press Ctrl+D" | none |
 | searching | the previous numbers, plus a spinner and a dim "searching" | the previous rows |
 | ready | the median of the returned prices, the count and the league | up to five rows, age coloured by freshness |
 | empty result | "No price" and the reason | one line saying how to widen the search |
@@ -291,33 +291,30 @@ Known gaps:
 
 ## Global hotkeys
 
-Upstream registers OS-level shortcuts. The implemented approach is **XInput2 raw key events**
-(`pt_host::hotkey`), which beat the two obvious alternatives:
+The implemented approach (`pt_host::hotkey`) is a **hybrid `XGrabKey` (`GrabMode::SYNC`) + XInput2 raw-event fallback**:
 
 | Approach | Result |
 |---|---|
-| Passive `XGrabKey` on the root window | Fires only while our own window has the X focus. With the game focused it never fires: Wine keeps an *active* keyboard grab, and an active grab beats every passive one (measured with `grab_probe`). |
-| Compositor bindings (niri `binds`, Hyprland `bind`) | Works, but the hotkey moves into the user's config and needs an IPC client to talk back to the app. Kept as a documented fallback. |
-| **XInput2 raw key events** (used) | Delivered from the device, below grabs and focus, and they do not consume the key. The game still receives its own `Ctrl+C`; the app only observes. Measured with `rawkey_probe` and `hotkey_probe`. |
+| **`XGrabKey` (`GrabMode::SYNC`)** (primary) | Passive root-window grabs (for all 4 `CapsLock`/`NumLock` variants) intercept and *consume* hotkey chords (`Ctrl+F`, `Ctrl+D`, `Shift+Space`, etc.) before Path of Exile sees them in borderless XWayland. When PoE is focused, `AllowEvents(AsyncKeyboard)` swallows the press and keeps the grab active until physical `KeyRelease` so X11 sends `FocusIn(NotifyUngrab)` + `KeymapNotify` with the trigger bit already cleared (preventing Wine/PoE 2 WASD movement on `Ctrl+D`). When another X11 window is focused, `AllowEvents(ReplayKeyboard)` forwards the keystroke transparently. |
+| **XInput2 raw key events** (fallback) | Used automatically if `XGrabKey` fails (e.g. `BadAccess` when another overlay holds the chord) or if an exclusive-fullscreen client preempts the passive grab. Observes without consuming. |
+| Compositor bindings (niri `binds`, Hyprland `bind`) | Works, but moves the hotkey into the user's config and needs an IPC client. |
 
 Details of the listener:
 
-- One mask element per device, with `RAW_KEY_PRESS | RAW_KEY_RELEASE` **or-ed**: the protocol counts mask
-  elements, not words, so a two-element list is serialized too short and the server answers `BadValue`.
-- Raw events carry a keycode only, so modifier state (`Shift`/`Control`/`Alt`/`Super`, both sides) is tracked by hand.
-- Auto-repeat and the duplicate event the server sends for the master and the slave device are collapsed by a 250 ms
-  guard per combination.
-- `MappingNotify` re-resolves the keycodes, so a layout switch does not silently break the hotkey.
-- Bound combination: `Ctrl+F` only. `Ctrl+C` is deliberately unbound, because it is the key the
-  game copies with; binding it would start a price check on every manual copy and re-inject its own `Ctrl+C`.
-- A hotkey pressed while the panel is hidden reveals the panel before capturing, otherwise the result would be
-  rendered into a surface that draws nothing.
-- Keys are resolved by **physical position** first: the XKB key names `AB03` (`C`) and `AC04` (`F`) are looked up in
-  the keymap, and the US keysym (`c`, `d`) is only a fallback. A layout may have no Latin group at all — a pure
-  Russian layout has no `d` keysym anywhere — and the game, being a Windows build, wants the physical key; the symbol
-  lookup used to leave `Ctrl+F` dead there. `MappingNotify` re-resolves after a layout switch.
-- Modifiers already held when the listener starts are not in its state (it only sees presses that happen while it
-  runs); releasing and pressing `Ctrl` again fixes that one missed press.
+- Bound combinations come from `config.toml` (`hotkey`, default `Ctrl+D`; `settings_hotkey`, default `Shift+Space`).
+  `Ctrl+C` is rejected because it is the key the game copies with; bare `Space`/`Tab` without a modifier are also rejected.
+  Standalone keys such as `F1`–`F12`, `` ` `` (`~`/`ё`, physical `TLDE`), and punctuation keys are supported.
+- `game::focused_game` performs an O(1) focus check (`_NET_ACTIVE_WINDOW`, then up to 8 ancestors of `GetInputFocus`)
+  while the keyboard is briefly frozen in `GrabMode::SYNC`.
+- Clean shutdown via `HotkeysGuard` wakes `wait_for_event` with a `ClientMessage` and joins the thread so old grabs are
+  released immediately when hotkeys change in Settings.
+- `clean_state_mask` strips `CapsLock`, `NumLock`, pointer buttons, and XKB layout group bits (e.g. Russian `0x2000`).
+- Auto-repeat and duplicate master/slave events are collapsed by a 250 ms guard per combination.
+- `MappingNotify` ungrabs, re-resolves physical keycodes (`AB03` = `C`, `AC04` = `F`, `SPCE` = `Space`, `TAB` = `Tab`),
+  and re-grabs after a layout switch.
+- Before injecting `Ctrl+C` / `Ctrl+Alt+C`, the capture path always waits up to 200 ms for the trigger key to be
+  released so X11 terminates any passive `XGrabKey` cleanly (with the trigger bit cleared in `KeymapNotify`) and
+  the game never receives `Ctrl+<trigger>+C`.
 
 ## Host layer
 

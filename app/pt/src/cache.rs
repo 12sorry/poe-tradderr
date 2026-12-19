@@ -147,6 +147,12 @@ impl CachedLeague {
 /// for that game stays in use.
 static TRADE_LEAGUE: OnceLock<Mutex<HashMap<Game, CachedLeague>>> = OnceLock::new();
 
+pub(crate) fn clear_league_cache() {
+    if let Some(cache) = TRADE_LEAGUE.get() {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+}
+
 pub(crate) fn search_league(
     client: &pt_trade::Client,
     game: Game,

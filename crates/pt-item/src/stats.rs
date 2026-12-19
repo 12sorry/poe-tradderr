@@ -114,28 +114,44 @@ pub struct MatchedStat {
     pub option: Option<i64>,
     /// Exact printed text kept for option stats (e.g. `Allocates Void`).
     pub text: Option<String>,
+    /// Client-localized matcher template (e.g. Russian text from `ru/stats.ndjson`).
+    pub localized: Option<String>,
 }
 
 impl MatchedStat {
-    /// The stat as the game prints it, with the matched roll put back in. Stats with more than one
-    /// number (which are stored as one averaged value) keep their `#`s, so nothing is invented.
+    /// The canonical stat reference name with the matched roll put back in. Stats with more than
+    /// one number (which are stored as one averaged value) keep their `#`s, so nothing is invented.
     pub fn display(&self) -> String {
         if let Some(text) = &self.text {
             return text.clone();
         }
-        let Some(roll) = self.roll else {
-            return self.stat.clone();
-        };
-        if self.stat.matches('#').count() != 1 {
-            return self.stat.clone();
-        }
-        let value = if roll.dp {
-            format!("{:.1}", roll.value)
-        } else {
-            format!("{}", roll.value)
-        };
-        self.stat.replacen('#', &value, 1)
+        format_stat_template(&self.stat, self.roll)
     }
+
+    /// The stat formatted using the client-localized matcher template when available, falling back
+    /// to [`Self::display`].
+    pub fn display_localized(&self) -> String {
+        if let Some(text) = &self.text {
+            return text.clone();
+        }
+        let template = self.localized.as_deref().unwrap_or(&self.stat);
+        format_stat_template(template, self.roll)
+    }
+}
+
+fn format_stat_template(template: &str, roll: Option<Roll>) -> String {
+    let Some(roll) = roll else {
+        return template.to_owned();
+    };
+    if template.matches('#').count() != 1 {
+        return template.to_owned();
+    }
+    let value = if roll.dp {
+        format!("{:.1}", roll.value)
+    } else {
+        format!("{}", roll.value)
+    };
+    template.replacen('#', &value, 1)
 }
 
 /// A group of lines that share one modifier type.
@@ -493,6 +509,7 @@ pub fn try_parse_with(
             roll,
             option,
             text,
+            localized: Some(matcher.string.clone()),
         });
     }
 

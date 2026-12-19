@@ -72,6 +72,19 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
         0x0038 => Some("AE08"), // 8
         0x0039 => Some("AE09"), // 9
         0x0030 => Some("AE10"), // 0
+        0x0060 => Some("TLDE"), // ` / ~ / ё
+        0x002d => Some("AE11"), // -
+        0x003d => Some("AE12"), // =
+        0x005b => Some("AD11"), // [
+        0x005d => Some("AD12"), // ]
+        0x005c => Some("BKSL"), // \
+        0x003b => Some("AC10"), // ;
+        0x0027 => Some("AC11"), // '
+        0x002c => Some("AB08"), // ,
+        0x002e => Some("AB09"), // .
+        0x002f => Some("AB10"), // /
+        0x0020 => Some("SPCE"), // Space
+        0xff09 => Some("TAB"),  // Tab
         0xffbe => Some("FK01"), // F1
         0xffbf => Some("FK02"), // F2
         0xffc0 => Some("FK03"), // F3
@@ -124,13 +137,15 @@ pub(crate) fn is_key_down(keymap: &[u8; 32], keycode: u8) -> bool {
     keymap[byte] & bit != 0
 }
 
-/// Waits briefly until `keysym` (the hotkey trigger, e.g. `F` for `Ctrl+F`) is physically released
-/// so the game does not see `Ctrl+F+C` and drop the injected copy.
+/// Waits briefly until `keysym` (the hotkey trigger, e.g. `D` or `F`) is physically released so
+/// X11 terminates the passive `XGrabKey` cleanly (with the trigger bit cleared in `KeymapNotify`)
+/// and the game does not see `Ctrl+<trigger>+C` when we inject the copy chord.
 pub fn wait_key_released(conn: &RustConnection, keysym: u32, max_wait: Duration) {
     let Ok(keycode) = game_keycode(conn, keysym) else {
         return;
     };
     let deadline = std::time::Instant::now() + max_wait;
+    let mut waited = false;
     loop {
         let Ok(cookie) = conn.query_keymap() else {
             return;
@@ -138,10 +153,19 @@ pub fn wait_key_released(conn: &RustConnection, keysym: u32, max_wait: Duration)
         let Ok(reply) = cookie.reply() else {
             return;
         };
-        if !is_key_down(&reply.keys, keycode) || std::time::Instant::now() >= deadline {
+        if !is_key_down(&reply.keys, keycode) {
+            if waited {
+                // Give Wine a moment to process `FocusIn(NotifyUngrab)` + `KeymapNotify` before
+                // XTest injects `Ctrl+Alt+C`.
+                std::thread::sleep(Duration::from_millis(6));
+            }
             return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        waited = true;
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 
@@ -327,6 +351,8 @@ mod tests {
         assert_eq!(key_name_of(0x0066), Some(KEY_F));
         assert_eq!(key_name_of(0x0031), Some("AE01"));
         assert_eq!(key_name_of(0x0030), Some("AE10"));
+        assert_eq!(key_name_of(0x0060), Some("TLDE"));
+        assert_eq!(key_name_of(0x0020), Some("SPCE"));
         assert_eq!(key_name_of(0xffbe), Some("FK01"));
         assert_eq!(key_name_of(0xffc9), Some("FK12"));
         // Control is looked up by symbol: every layout carries it, and it is not a letter.

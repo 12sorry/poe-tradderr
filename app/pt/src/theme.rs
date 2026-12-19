@@ -1,7 +1,7 @@
 //! Visual palette, typography, and iced widget styles for the overlay panel.
 
 use iced::font::Weight;
-use iced::widget::{button, checkbox, container, text_input};
+use iced::widget::{button, checkbox, container, scrollable, text_input};
 use iced::{Border, Color, Font};
 
 /// The panel's colour scale: the dark surface the game shows through, three text levels and the
@@ -189,4 +189,36 @@ pub(crate) fn input_style(
             selection: ACCENT_SOFT,
         }
     }
+}
+
+/// Slim rounded vertical scrollbar sitting cleanly on a transparent rail.
+pub(crate) fn scrollable_style(
+    theme: &iced::Theme,
+    status: scrollable::Status,
+) -> scrollable::Style {
+    let mut style = scrollable::default(theme, status);
+    let scroller_color = match status {
+        scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged: true,
+            ..
+        } => ACCENT,
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered: true,
+            ..
+        } => MUTED,
+        _ => BORDER,
+    };
+    style.vertical_rail = scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: scroller_color.into(),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 3.0.into(),
+            },
+        },
+    };
+    style
 }

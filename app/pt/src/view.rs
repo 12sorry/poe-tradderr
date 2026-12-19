@@ -4,7 +4,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{
     Row, button, checkbox, column, container, row, scrollable, space, text, text_input,
 };
-use iced::{Color, Element, Length};
+use iced::{Color, Element, Length, Padding};
 use pt_data::Game;
 use pt_trade::{BulkOutcome, ListingAge};
 
@@ -14,6 +14,7 @@ use crate::lang::Lang;
 use crate::theme::{
     ACCENT, DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, age_color, button_chip, button_plain,
     button_primary, button_secondary, card_style, checkbox_style, input_style, panel_style,
+    scrollable_style,
 };
 use crate::{
     ACTIONS_HEIGHT, App, BULK_LISTINGS_SHOWN, CONTENT_WIDTH, FILTER_SCROLL_HEIGHT, FilterRow,
@@ -28,37 +29,41 @@ impl App {
 
         let mut content = column![self.title_view()];
 
-        if let Some(error) = &self.hotkey_error {
-            content = content.push(
-                text(self.lang.f2("pt.hotkey_error", self.config.hotkey, error))
-                    .size(10)
-                    .color(DANGER)
-                    .wrapping(Wrapping::Word),
-            );
-        }
-
-        if let Some(error) = &self.capture_error {
-            content = content.push(
-                text(error.clone())
-                    .size(10)
-                    .color(DANGER)
-                    .wrapping(Wrapping::Word),
-            );
-        }
-
-        if self.parsed.as_ref().is_some_and(Result::is_ok) {
-            content = content.push(self.price_view());
-            if let Some(listings) = self.listings_view() {
-                content = content.push(listings);
-            }
-            if !self.filters.is_empty() {
-                content = content.push(self.filters_view());
-            }
+        if self.settings_open {
+            content = content.push(self.settings_view());
         } else {
-            content = content.push(self.empty_view());
-        }
+            if let Some(error) = &self.hotkey_error {
+                content = content.push(
+                    text(self.lang.f2("pt.hotkey_error", self.config.hotkey, error))
+                        .size(10)
+                        .color(DANGER)
+                        .wrapping(Wrapping::Word),
+                );
+            }
 
-        content = content.push(self.actions_view());
+            if let Some(error) = &self.capture_error {
+                content = content.push(
+                    text(error.clone())
+                        .size(10)
+                        .color(DANGER)
+                        .wrapping(Wrapping::Word),
+                );
+            }
+
+            if self.parsed.as_ref().is_some_and(Result::is_ok) {
+                content = content.push(self.price_view());
+                if let Some(listings) = self.listings_view() {
+                    content = content.push(listings);
+                }
+                if !self.filters.is_empty() {
+                    content = content.push(self.filters_view());
+                }
+            } else {
+                content = content.push(self.empty_view());
+            }
+
+            content = content.push(self.actions_view());
+        }
 
         if let Some(notice) = &self.notice {
             content = content.push(
@@ -70,9 +75,12 @@ impl App {
         }
 
         content = content.push(
-            text(self.lang.f1("pt.hint", self.config.hotkey))
-                .size(10)
-                .color(DIM),
+            text(
+                self.lang
+                    .f2("pt.hint", self.config.hotkey, self.config.settings_hotkey),
+            )
+            .size(10)
+            .color(DIM),
         );
 
         container(content.spacing(SPACING as f32))
@@ -93,6 +101,9 @@ impl App {
     }
 
     pub(crate) fn content_height(&self) -> i32 {
+        if self.settings_open {
+            return 560;
+        }
         let mut height = PADDING * 2;
         height += self.title_height();
 
@@ -216,30 +227,51 @@ impl App {
     }
 
     fn title_view(&self) -> Element<'_, Message> {
-        let (name, subtitle) = match &self.parsed {
-            Some(Ok(item)) => {
-                let hint = self
-                    .lang
-                    .category_hint(item.rarity, item.category.as_deref());
-                let subtitle = match &item.base_type {
-                    Some(base) if base != &item.name => format!("{hint} · {base}"),
-                    _ => hint,
-                };
-                (item.name.clone(), subtitle)
+        let (name, subtitle) = if self.settings_open {
+            let path = crate::config::config_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default();
+            (self.lang.text("pt.settings"), path)
+        } else {
+            match &self.parsed {
+                Some(Ok(item)) => {
+                    let hint = self
+                        .lang
+                        .category_hint(item.rarity, item.category.as_deref());
+                    let subtitle = match &item.base_type {
+                        Some(base) if base != &item.name => format!("{hint} · {base}"),
+                        _ => hint,
+                    };
+                    (item.name.clone(), subtitle)
+                }
+                Some(Err(_)) => (
+                    self.lang.text("pt.unreadable"),
+                    self.lang.text("pt.unreadable_hint"),
+                ),
+                None => (
+                    self.lang.text("pt.no_item"),
+                    if self.connection_error.is_some() {
+                        self.lang.text("pt.no_window")
+                    } else {
+                        self.lang.f1("pt.hover_hint", self.config.hotkey)
+                    },
+                ),
             }
-            Some(Err(_)) => (
-                self.lang.text("pt.unreadable"),
-                self.lang.text("pt.unreadable_hint"),
-            ),
-            None => (
-                self.lang.text("pt.no_item"),
-                if self.connection_error.is_some() {
-                    self.lang.text("pt.no_window")
-                } else {
-                    self.lang.f1("pt.hover_hint", self.config.hotkey)
-                },
-            ),
         };
+
+        let settings_btn =
+            button(
+                text("⚙")
+                    .size(12)
+                    .color(if self.settings_open { ACCENT } else { MUTED }),
+            )
+            .padding([3, 7])
+            .style(if self.settings_open {
+                button_chip
+            } else {
+                button_secondary
+            })
+            .on_press(Message::ToggleSettings);
 
         row![
             column![
@@ -257,9 +289,14 @@ impl App {
             ]
             .spacing(3)
             .width(Length::Fill),
-            text(format!("Poe Traderr · {}", self.game.label()))
-                .size(9)
-                .color(DIM),
+            row![
+                text(format!("Poe Traderr · {}", self.game.label()))
+                    .size(9)
+                    .color(DIM),
+                settings_btn,
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Start)
@@ -485,7 +522,7 @@ impl App {
                         .size(12)
                         .color(MUTED),
                     text(self.lang.text("pt.widen_hint")).size(10).color(DIM),
-                    button(text(self.lang.text("pt.widen")))
+                    button(text(self.lang.text("pt.widen")).size(11))
                         .padding([5, 10])
                         .style(button_secondary)
                         .on_press(Message::LoosenFilters),
@@ -495,19 +532,21 @@ impl App {
         } else {
             for listing in outcome.listings.iter().take(LISTINGS_SHOWN) {
                 block = block.push(
-                    row![
-                        text(listing.price().unwrap_or_else(|| String::from("—")))
-                            .size(12)
-                            .font(MONO)
-                            .color(TEXT)
-                            .width(Length::Fixed(150.0)),
-                        text(self.lang.age(listing.age_seconds()))
-                            .size(10)
-                            .color(age_color(listing.age_seconds())),
-                        space().width(Length::Fill),
-                    ]
-                    .align_y(iced::Alignment::Center)
-                    .height(Length::Fixed(24.0)),
+                    container(
+                        row![
+                            text(listing.price().unwrap_or_else(|| String::from("—")))
+                                .size(12)
+                                .font(MONO)
+                                .color(TEXT),
+                            space().width(Length::Fill),
+                            text(self.lang.age(listing.age_seconds()))
+                                .size(10)
+                                .color(age_color(listing.age_seconds())),
+                        ]
+                        .align_y(iced::Alignment::Center)
+                        .height(Length::Fixed(24.0)),
+                    )
+                    .padding([0, 4]),
                 );
             }
         }
@@ -661,8 +700,18 @@ impl App {
             for (index, row) in self.filters.iter().enumerate() {
                 rows = rows.push(filter_row(index, row, &self.lang));
             }
-            scrollable(rows)
+            let padded = container(rows).padding(Padding {
+                top: 2.0,
+                right: 14.0,
+                bottom: 2.0,
+                left: 0.0,
+            });
+            scrollable(padded)
                 .height(Length::Fixed(self.filters_scroll_height()))
+                .direction(scrollable::Direction::Vertical(
+                    scrollable::Scrollbar::new().width(6).scroller_width(6),
+                ))
+                .style(scrollable_style)
                 .into()
         } else {
             let chips: Vec<Element<'_, Message>> = self
@@ -717,19 +766,19 @@ impl App {
                 })
                 .size(12)
             )
-            .padding([8, 16])
+            .padding([7, 14])
             .style(button_primary)
             .on_press_maybe(can_capture.then_some(Message::Capture)),
-            button(text(self.lang.text("Refresh")))
+            button(text(self.lang.text("Refresh")).size(12))
                 .padding([7, 12])
                 .style(button_secondary)
                 .on_press_maybe(can_search.then_some(Message::Refresh)),
-            button(text(self.lang.text("pt.open_browser")))
+            button(text(self.lang.text("pt.open_browser")).size(12))
                 .padding([7, 12])
                 .style(button_secondary)
                 .on_press_maybe(can_open.then_some(Message::OpenSearch)),
             space().width(Length::Fill),
-            button(text(self.lang.text("pt.copy_text")))
+            button(text(self.lang.text("pt.copy_text")).size(12))
                 .padding([7, 12])
                 .style(button_secondary)
                 .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured)),
@@ -766,7 +815,7 @@ impl App {
                     );
                 }
                 card = card.push(
-                    button(text(self.lang.text("pt.try_again")))
+                    button(text(self.lang.text("pt.try_again")).size(11))
                         .padding([5, 10])
                         .style(button_secondary)
                         .on_press(Message::Reconnect),
@@ -857,7 +906,7 @@ fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'
             text_input("", &row.min)
                 .size(11)
                 .padding([4, 6])
-                .width(Length::Fixed(66.0))
+                .width(Length::Fixed(58.0))
                 .style(input_style(valid_min))
                 .on_input(move |text| Message::BoundChanged(index, false, text))
                 .on_submit(Message::ApplyFilters),
@@ -865,7 +914,7 @@ fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'
             text_input("", &row.max)
                 .size(11)
                 .padding([4, 6])
-                .width(Length::Fixed(66.0))
+                .width(Length::Fixed(58.0))
                 .style(input_style(valid_max))
                 .on_input(move |text| Message::BoundChanged(index, true, text))
                 .on_submit(Message::ApplyFilters),
@@ -893,7 +942,7 @@ fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'
 
 /// Whether a row's label and bounds fit on one line of the expanded editor.
 fn row_inline(row: &FilterRow) -> bool {
-    row.label.chars().count() <= 34
+    row.label.chars().count() <= 30
 }
 
 fn filter_row_height(row: &FilterRow) -> f32 {

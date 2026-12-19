@@ -341,6 +341,64 @@ pub fn pointer_side(
     Ok(side_for_pointer(i32::from(reply.root_x), game.geometry))
 }
 
+/// Cached atoms used by [`focused_game`] to avoid interning round-trips while the keyboard is
+/// briefly frozen in `GrabMode::SYNC`.
+pub struct FocusAtoms(Atoms);
+
+impl FocusAtoms {
+    pub fn new(conn: &RustConnection) -> Result<Self> {
+        Ok(Self(Atoms::new(conn)?))
+    }
+}
+
+fn window_game(conn: &RustConnection, window: Window, atoms: &Atoms) -> Option<GameKind> {
+    let class = window_class(conn, window).ok().flatten();
+    if let Some(game) = detect_game("", class.as_deref()) {
+        return Some(game);
+    }
+    let title = window_title(conn, window, atoms)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    detect_game(&title, class.as_deref())
+}
+
+/// Fast O(1) check returning the Path of Exile game owning keyboard focus, if any.
+///
+/// Checks `_NET_ACTIVE_WINDOW` first, then walks at most 8 ancestors of `GetInputFocus` (stopping
+/// at `NONE` or `root`). Never scans `query_tree(root)`.
+pub fn focused_game(conn: &RustConnection, root: Window, atoms: &FocusAtoms) -> Option<GameKind> {
+    let atoms = &atoms.0;
+    if let Ok(cookie) =
+        conn.get_property(false, root, atoms.net_active_window, AtomEnum::WINDOW, 0, 1)
+        && let Ok(reply) = cookie.reply()
+        && reply.format == 32
+        && let Some(active) = reply.value32().and_then(|mut values| values.next())
+        && active != x11rb::NONE
+        && let Some(game) = window_game(conn, active, atoms)
+    {
+        return Some(game);
+    }
+
+    let mut candidate = conn.get_input_focus().ok()?.reply().ok()?.focus;
+    for _ in 0..8 {
+        if candidate == x11rb::NONE || candidate == root {
+            return None;
+        }
+        if let Some(game) = window_game(conn, candidate, atoms) {
+            return Some(game);
+        }
+        let Ok(cookie) = conn.query_tree(candidate) else {
+            return None;
+        };
+        let Ok(tree) = cookie.reply() else {
+            return None;
+        };
+        candidate = tree.parent;
+    }
+    None
+}
+
 /// Reads the current keyboard focus window. Exposed for diagnostics in the UI.
 pub fn input_focus(conn: &RustConnection) -> Result<Window> {
     Ok(conn.get_input_focus()?.reply()?.focus)

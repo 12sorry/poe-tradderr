@@ -356,6 +356,23 @@ fn magic_item_base_type_from_name_russian() {
         .map(|stat| stat.display())
         .collect();
     assert_eq!(stats, ["+173 to maximum Life", "+35% to Chaos Resistance"]);
+
+    let localized: Vec<String> = item
+        .mods
+        .iter()
+        .flat_map(|modifier| &modifier.stats)
+        .map(|stat| stat.display_localized())
+        .collect();
+    assert!(
+        localized[0].contains("173") && localized[0] != stats[0],
+        "expected localized Russian life stat, got {:?}",
+        localized[0]
+    );
+    assert!(
+        localized[1].contains("35") && localized[1] != stats[1],
+        "expected localized Russian chaos res stat, got {:?}",
+        localized[1]
+    );
 }
 
 /// The game separates some magic item names and some modifier words with a non-breaking space and

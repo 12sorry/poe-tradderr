@@ -23,6 +23,7 @@ pub enum CopyMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub hotkey: Combo,
+    pub settings_hotkey: Combo,
     pub copy_mode: CopyMode,
     pub listing_age: ListingAge,
     pub league: Option<String>,
@@ -39,7 +40,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: Combo::CTRL_F,
+            hotkey: Combo::CTRL_D,
+            settings_hotkey: Combo::SHIFT_SPACE,
             copy_mode: CopyMode::Advanced,
             listing_age: ListingAge::Any,
             league: None,
@@ -112,6 +114,15 @@ impl Config {
                     },
                     Err(error) => {
                         warnings.push(format!("config line {line_no}: hotkey {error}"))
+                    }
+                },
+                ("", "settings_hotkey") => match parse_string(raw_value) {
+                    Ok(spec) => match Combo::parse(&spec) {
+                        Ok(combo) => config.settings_hotkey = combo,
+                        Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: settings_hotkey {error}"))
                     }
                 },
                 ("", "copy_mode") => match parse_string(raw_value) {
@@ -250,6 +261,93 @@ impl Config {
         }
         self.poesessid.clone()
     }
+
+    /// Serializes this configuration as a clean, commented TOML file.
+    pub fn to_toml(&self) -> String {
+        let mut out = String::from("# Poe Traderr configuration\n\n");
+        out.push_str(&format!(
+            "hotkey = {}\n",
+            toml_quote(&self.hotkey.to_string())
+        ));
+        out.push_str(&format!(
+            "settings_hotkey = {}\n",
+            toml_quote(&self.settings_hotkey.to_string())
+        ));
+        let copy_mode = match self.copy_mode {
+            CopyMode::Advanced => "advanced",
+            CopyMode::Plain => "plain",
+        };
+        out.push_str(&format!("copy_mode = {copy_mode:?}\n"));
+        let age = self.listing_age.as_option().unwrap_or("any");
+        out.push_str(&format!("listing_age = {age:?}\n"));
+        let lang = self.language.as_deref().unwrap_or("auto");
+        out.push_str(&format!("language = {}\n", toml_quote(lang)));
+        if let Some(league) = &self.league {
+            out.push_str(&format!("league = {}\n", toml_quote(league)));
+        }
+        if let Some(league) = &self.poe1_league {
+            out.push_str(&format!("poe1_league = {}\n", toml_quote(league)));
+        }
+        if let Some(league) = &self.poe2_league {
+            out.push_str(&format!("poe2_league = {}\n", toml_quote(league)));
+        }
+        let status = if self.poe2_instant_buyout {
+            "securable"
+        } else {
+            "available"
+        };
+        out.push_str(&format!("poe2_status = {status:?}\n"));
+        if let Some(poesessid) = &self.poesessid {
+            out.push_str(&format!("poesessid = {}\n", toml_quote(poesessid)));
+        }
+
+        out.push_str("\n[panel]\n");
+        let anchor = match self.panel.anchor {
+            PanelAnchor::Auto => "auto",
+            PanelAnchor::Left => "left",
+            PanelAnchor::Right => "right",
+        };
+        out.push_str(&format!("anchor = {anchor:?}\n"));
+        let output = match &self.panel.output {
+            PanelOutput::Active => "active",
+            PanelOutput::Named(name) => name.as_str(),
+        };
+        out.push_str(&format!("output = {}\n", toml_quote(output)));
+
+        out.push_str("\n[clipboard]\n");
+        out.push_str(&format!("restore = {}\n", self.clipboard.restore));
+        out
+    }
+
+    /// Atomically saves this configuration to [`config_path`].
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let path = config_path().ok_or_else(|| String::from("cannot determine config path"))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, self.to_toml()).map_err(|error| error.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|error| error.to_string())?;
+        Ok(path)
+    }
+}
+
+fn toml_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -405,7 +503,8 @@ mod tests {
     fn defaults_match_existing_behavior() {
         let (cfg, warnings) = Config::parse("");
         assert!(warnings.is_empty());
-        assert_eq!(cfg.hotkey, Combo::CTRL_F);
+        assert_eq!(cfg.hotkey, Combo::CTRL_D);
+        assert_eq!(cfg.settings_hotkey, Combo::SHIFT_SPACE);
         assert_eq!(cfg.league, None);
         assert_eq!(cfg.poe1_league, None);
         assert_eq!(cfg.poe2_league, None);
@@ -475,7 +574,7 @@ mod tests {
             restore = "maybe"
         "#;
         let (cfg, warnings) = Config::parse(src);
-        assert_eq!(cfg.hotkey, Combo::CTRL_F);
+        assert_eq!(cfg.hotkey, Combo::CTRL_D);
         assert_eq!(cfg.panel.anchor, PanelAnchor::Auto);
         assert!(cfg.clipboard.restore);
         assert_eq!(warnings.len(), 4);
@@ -556,5 +655,37 @@ mod tests {
         assert_eq!(defaults.copy_mode, CopyMode::Advanced);
         assert_eq!(defaults.listing_age, ListingAge::Any);
         assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn settings_hotkey_parses_and_config_round_trips_through_toml() {
+        let original = Config {
+            hotkey: Combo::parse("Ctrl+D").unwrap(),
+            settings_hotkey: Combo::parse("Ctrl+Tab").unwrap(),
+            copy_mode: CopyMode::Plain,
+            listing_age: ListingAge::Week1,
+            league: None,
+            poe1_league: Some(String::from("Standard")),
+            poe2_league: Some(String::from("Dawn \"Quoted\"")),
+            language: Some(String::from("ru")),
+            poe2_instant_buyout: true,
+            poesessid: Some(String::from("sess_123")),
+            panel: PanelConfig {
+                anchor: PanelAnchor::Right,
+                output: PanelOutput::Named(String::from("DP-1")),
+            },
+            clipboard: ClipboardConfig { restore: false },
+        };
+        let toml = original.to_toml();
+        let (parsed, warnings) = Config::parse(&toml);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed, original);
+
+        let (backtick_cfg, warnings) = Config::parse("hotkey = \"`\"\n");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(backtick_cfg.hotkey, Combo::new(0, 0x0060));
+        let (round_tripped, warnings) = Config::parse(&backtick_cfg.to_toml());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(round_tripped.hotkey, Combo::new(0, 0x0060));
     }
 }

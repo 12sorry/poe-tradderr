@@ -1,6 +1,6 @@
 //! Native Linux overlay for Path of Exile.
 //!
-//! A layer-shell panel on top of the game: `Ctrl+F` (or the button) sends `Ctrl+C` / `Ctrl+Alt+C`
+//! A layer-shell panel on top of the game: `Ctrl+D` (or the button) sends `Ctrl+C` / `Ctrl+Alt+C`
 //! to the game, reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
 mod cache;
@@ -10,6 +10,7 @@ mod format;
 mod instance;
 mod lang;
 mod logging;
+mod settings;
 mod theme;
 mod tray;
 mod view;
@@ -26,7 +27,7 @@ use iced_exwlshell::reexport::{
 use iced_exwlshell::settings::{LayerShellSettings, StartMode};
 use iced_exwlshell::to_exwlshell_message;
 use pt_data::Game;
-use pt_host::hotkey::Combo;
+use pt_host::hotkey::HotkeyPress;
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host};
 use pt_item::Item;
 use pt_trade::{
@@ -242,6 +243,10 @@ pub(crate) struct App {
     reveal_after_capture: bool,
     /// A check of the game window is already in flight.
     probing: bool,
+    /// Whether the in-overlay Settings screen is currently shown.
+    pub(crate) settings_open: bool,
+    /// Editable draft of `config` while Settings is open.
+    pub(crate) settings_draft: settings::SettingsDraft,
 }
 
 /// What a filter row edits: a printed modifier line, a total the site computes from several lines,
@@ -360,11 +365,29 @@ pub(crate) enum Message {
     /// Nothing matched: lower every switched-on minimum by 20 % and search again.
     LoosenFilters,
     /// A global hotkey fired while the game had the focus.
-    Hotkey(Combo),
+    Hotkey(HotkeyPress),
     /// Sent by the tray icon's left click.
     TogglePanel,
     ShowPanel,
     HidePanel,
+    EscapePressed,
+    ToggleSettings,
+    OpenSettings,
+    CloseSettings,
+    SaveSettings,
+    ResetSettings,
+    SettingsHotkeyChanged(String),
+    SettingsOpenHotkeyChanged(String),
+    SettingsLanguageChanged(Option<String>),
+    SettingsPoe1LeagueChanged(String),
+    SettingsPoe2LeagueChanged(String),
+    SettingsCopyModeChanged(config::CopyMode),
+    SettingsInstantBuyoutChanged(bool),
+    SettingsListingAgeChanged(ListingAge),
+    SettingsPoesessidChanged(String),
+    SettingsAnchorChanged(config::PanelAnchor),
+    SettingsOutputChanged(String),
+    SettingsRestoreClipboardChanged(bool),
     Quit,
 }
 
@@ -437,6 +460,8 @@ impl App {
             live: preview.is_none(),
             reveal_after_capture: false,
             probing: false,
+            settings_open: false,
+            settings_draft: settings::SettingsDraft::from_config(&config),
             lang,
             lang_forced: forced.is_some() || config.language.is_some(),
             config,
@@ -487,7 +512,7 @@ impl App {
             };
             match key.as_ref() {
                 iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
-                    Some(Message::HidePanel)
+                    Some(Message::EscapePressed)
                 }
                 iced::keyboard::Key::Character("q" | "Q") if modifiers.command() => {
                     Some(Message::Quit)
@@ -497,9 +522,14 @@ impl App {
         });
 
         let hotkeys = match &self.display {
-            Some(display) => {
-                Subscription::run_with((display.clone(), self.config.hotkey), hotkey_stream)
-            }
+            Some(display) => Subscription::run_with(
+                (
+                    display.clone(),
+                    self.config.hotkey,
+                    self.config.settings_hotkey,
+                ),
+                hotkey_stream,
+            ),
             None => Subscription::none(),
         };
 
@@ -864,14 +894,33 @@ impl App {
                 self.listing_age = self.listing_age.next_preset();
                 self.start_search()
             }
-            Message::Hotkey(combo) => {
-                tracing::info!(?combo, "hotkey triggered a capture");
+            Message::Hotkey(press) => {
+                let combo = press.combo;
+                if combo == self.config.settings_hotkey {
+                    tracing::info!(?combo, consumed = press.consumed, "hotkey toggled settings");
+                    if self.is_visible() && self.settings_open {
+                        self.settings_open = false;
+                        return Task::none();
+                    }
+                    self.settings_draft = settings::SettingsDraft::from_config(&self.config);
+                    self.settings_open = true;
+                    return self.show();
+                }
+                tracing::info!(
+                    ?combo,
+                    consumed = press.consumed,
+                    "hotkey triggered a capture"
+                );
+                self.settings_open = false;
                 // Defer opening the panel until capture completes when hidden so mapping a new
                 // `OnDemand` overlay surface cannot race with XTest `Ctrl+C` or jump corners after
                 // `pointer_side` arrives.
                 if !self.is_visible() {
                     self.reveal_after_capture = true;
                 }
+                // Always wait for the trigger key to be released before XTest injects `Ctrl+Alt+C`:
+                // for consumed `XGrabKey` chords this also lets X11 end the passive grab cleanly
+                // with the trigger bit cleared in `KeymapNotify` (preventing WASD drift on `Ctrl+D`).
                 self.start_capture(Some(combo.keysym))
             }
             Message::CopyCaptured => {
@@ -1128,6 +1177,149 @@ impl App {
             }
             Message::ShowPanel => self.show(),
             Message::HidePanel => self.hide(),
+            Message::EscapePressed => {
+                if self.settings_open {
+                    self.settings_open = false;
+                    Task::none()
+                } else {
+                    self.hide()
+                }
+            }
+            Message::ToggleSettings => {
+                if self.settings_open {
+                    self.settings_open = false;
+                    Task::none()
+                } else {
+                    self.settings_draft = settings::SettingsDraft::from_config(&self.config);
+                    self.settings_open = true;
+                    self.show()
+                }
+            }
+            Message::OpenSettings => {
+                self.settings_draft = settings::SettingsDraft::from_config(&self.config);
+                self.settings_open = true;
+                self.show()
+            }
+            Message::CloseSettings => {
+                self.settings_open = false;
+                Task::none()
+            }
+            Message::ResetSettings => {
+                self.settings_draft = settings::SettingsDraft::defaults();
+                Task::none()
+            }
+            Message::SettingsHotkeyChanged(value) => {
+                self.settings_draft.hotkey = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsOpenHotkeyChanged(value) => {
+                self.settings_draft.settings_hotkey = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsLanguageChanged(value) => {
+                self.settings_draft.language = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsPoe1LeagueChanged(value) => {
+                self.settings_draft.poe1_league = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsPoe2LeagueChanged(value) => {
+                self.settings_draft.poe2_league = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsCopyModeChanged(value) => {
+                self.settings_draft.copy_mode = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsInstantBuyoutChanged(value) => {
+                self.settings_draft.poe2_instant_buyout = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsListingAgeChanged(value) => {
+                self.settings_draft.listing_age = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsPoesessidChanged(value) => {
+                self.settings_draft.poesessid = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsAnchorChanged(value) => {
+                self.settings_draft.anchor = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsOutputChanged(value) => {
+                self.settings_draft.output = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsRestoreClipboardChanged(value) => {
+                self.settings_draft.restore_clipboard = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SaveSettings => {
+                let new_config = match self.settings_draft.build_config(&self.lang) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.settings_draft.error = Some(error);
+                        return Task::none();
+                    }
+                };
+                let league_changed = self.config.league_override(Game::Poe1)
+                    != new_config.league_override(Game::Poe1)
+                    || self.config.league_override(Game::Poe2)
+                        != new_config.league_override(Game::Poe2);
+                let search_changed = league_changed
+                    || self.config.poe2_instant_buyout != new_config.poe2_instant_buyout
+                    || self.config.listing_age != new_config.listing_age;
+
+                let save_result = new_config.save();
+                self.instant_buyout = new_config.poe2_instant_buyout;
+                self.listing_age = new_config.listing_age;
+                self.active_anchor = new_config.panel.anchor_for(None, self.active_anchor);
+                let env_lang = lang::forced();
+                self.lang_forced = env_lang.is_some() || new_config.language.is_some();
+                if let Some(tag) = env_lang.or_else(|| new_config.language.clone()) {
+                    let lang = lang::cached_for(self.game, &tag);
+                    lang::set_current(lang.clone());
+                    self.lang = lang;
+                }
+                self.client.set_poesessid(new_config.effective_poesessid());
+                self.config = new_config;
+                if league_changed {
+                    cache::clear_league_cache();
+                }
+                self.settings_open = false;
+                self.notice_is_wait = false;
+                match save_result {
+                    Ok(path) => {
+                        tracing::info!(path = %path.display(), "saved settings");
+                        self.notice = Some(self.lang.text("pt.settings.saved"));
+                        self.notice_is_error = false;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not save settings");
+                        self.notice = Some(self.lang.f1("pt.settings.save_failed", error));
+                        self.notice_is_error = true;
+                    }
+                }
+                if search_changed && self.parsed.as_ref().is_some_and(Result::is_ok) {
+                    self.start_search()
+                } else {
+                    Task::none()
+                }
+            }
             Message::Quit => iced::exit(),
             // Layer-shell actions (input regions, activation tokens, ...) are consumed by the
             // runtime; they never reach the application.
@@ -1236,8 +1428,8 @@ fn filter_rows(
         let modifier = &item.mods[choice.modifier];
         let stat = &modifier.stats[choice.stat];
         let label = match modifier.tier {
-            Some(tier) => format!("[T{tier}] {}", stat.display()),
-            None => stat.display(),
+            Some(tier) => format!("[T{tier}] {}", stat.display_localized()),
+            None => stat.display_localized(),
         };
         FilterRow {
             kind: RowKind::Stat {

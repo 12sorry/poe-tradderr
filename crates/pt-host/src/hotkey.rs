@@ -1,17 +1,22 @@
-//! Global hotkeys through XInput2 raw key events.
+//! Global hotkeys using a hybrid `XGrabKey` (`GrabMode::SYNC`) + XInput2 raw-event fallback.
 //!
-//! The usual approach is a passive `XGrabKey` on the root window, but that does not work here: the
-//! game (Wine under Proton) keeps an *active* keyboard grab for as long as it is focused, and an
-//! active grab takes precedence over every passive one. Raw XInput2 events are delivered straight
-//! from the device, below grabs and focus, and they do not consume the key — the game still gets its
-//! own `Ctrl+C`, which is exactly what a price check wants.
+//! When Path of Exile runs borderless under XWayland (e.g. `niri` + `xwayland-satellite`), passive
+//! `XGrabKey` grabs on the root window intercept and *consume* hotkey chords (like `Shift+Space` or
+//! `Ctrl+F`) before the game sees them — so the character does not dodge-roll or trigger in-game
+//! binds. Using `GrabMode::SYNC` lets us check whether a PoE window is focused:
 //!
-//! Modifier state is tracked by hand because raw key events carry only a keycode.
+//! - Game focused: `AllowEvents(AsyncKeyboard)` swallows the key press while keeping the passive
+//!   grab active until physical `KeyRelease`. Only then does X11 end the grab and send
+//!   `FocusIn(NotifyUngrab)` + `KeymapNotify` with the trigger key bit already cleared (calling
+//!   `ungrab_keyboard` while `D`/`W`/`A`/`S` is still held causes Wine's `winex11.drv` to sync
+//!   `GetAsyncKeyState` from `KeymapNotify` and move the character in PoE 2 WASD mode).
+//! - Another X11 window focused: `AllowEvents(ReplayKeyboard)` forwards the keystroke transparently.
+//! - Native Wayland windows: unaffected by X11 grabs.
 //!
-//! A modifier that was already held when the listener started is not in that state: the listener
-//! only sees presses that happen while it runs, so a `Ctrl+F` typed with `Ctrl` held from before
-//! the launch is missed once. Releasing and pressing the modifier again fixes it.
+//! If `XGrabKey` fails (e.g. `BadAccess` because another overlay already owns the chord) or an
+//! exclusive-fullscreen client holds an active grab, XInput2 `XI_RawKeyPress` acts as a fallback.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -21,10 +26,13 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xinput::{ConnectionExt as _, EventMask, XIEventMask};
-use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{
+    self, Allow, Atom, ClientMessageEvent, ConnectionExt as _, GrabMode, KeyButMask, ModMask,
+    Window,
+};
 use x11rb::rust_connection::RustConnection;
 
-use crate::{Error, Result, input};
+use crate::{Error, Result, clipboard, game, input};
 
 /// A key combination to watch for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,6 +60,8 @@ impl Combo {
     pub const CTRL_F: Self = Self::new(Self::CONTROL, 0x0066);
     /// `Ctrl+C`, the key the game itself uses to copy an item.
     pub const CTRL_C: Self = Self::new(Self::CONTROL, 0x0063);
+    /// `Shift+Space`, the default hotkey for opening the settings panel.
+    pub const SHIFT_SPACE: Self = Self::new(Self::SHIFT, 0x0020);
 
     /// Parses a human-readable hotkey specification such as `"Ctrl+F"`, `"Ctrl+Shift+D"`, or
     /// `"F5"`. Rejects `Ctrl+C`, which is reserved for the game's own item copy.
@@ -79,21 +89,57 @@ impl Combo {
             }
         }
 
-        let key_lower = key_part.to_ascii_lowercase();
-        let keysym = if key_lower.len() == 1 {
-            let byte = key_lower.as_bytes()[0];
-            if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
-                u32::from(byte)
-            } else {
-                return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}"));
+        let key_lower = key_part.to_lowercase();
+        let keysym = match key_lower.as_str() {
+            "`" | "~" | "ё" | "grave" | "backtick" | "tilde" => 0x0060,
+            "-" | "minus" => 0x002d,
+            "=" | "equal" => 0x003d,
+            "[" => 0x005b,
+            "]" => 0x005d,
+            "\\" => 0x005c,
+            ";" => 0x003b,
+            "'" => 0x0027,
+            "," => 0x002c,
+            "." => 0x002e,
+            "/" => 0x002f,
+            "space" => {
+                if modifiers == 0 {
+                    return Err(format!(
+                        "invalid hotkey {spec:?}: Space requires a modifier (e.g. Shift+Space)"
+                    ));
+                }
+                0x0020
             }
-        } else if let Some(rest) = key_lower.strip_prefix('f') {
-            match rest.parse::<u32>() {
-                Ok(num @ 1..=12) => 0xffbe + (num - 1),
-                _ => return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}")),
+            "tab" => {
+                if modifiers == 0 {
+                    return Err(format!(
+                        "invalid hotkey {spec:?}: Tab requires a modifier (e.g. Ctrl+Tab)"
+                    ));
+                }
+                0xff09
             }
-        } else {
-            return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}"));
+            other if other.len() == 1 => {
+                let byte = other.as_bytes()[0];
+                if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+                    u32::from(byte)
+                } else {
+                    return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}"));
+                }
+            }
+            other => {
+                if let Some(rest) = other.strip_prefix('f') {
+                    match rest.parse::<u32>() {
+                        Ok(num @ 1..=12) => 0xffbe + (num - 1),
+                        _ => {
+                            return Err(format!(
+                                "invalid hotkey {spec:?}: unknown key {key_part:?}"
+                            ));
+                        }
+                    }
+                } else {
+                    return Err(format!("invalid hotkey {spec:?}: unknown key {key_part:?}"));
+                }
+            }
         };
 
         let combo = Self::new(modifiers, keysym);
@@ -118,6 +164,11 @@ impl std::fmt::Display for Combo {
             f.write_str("Shift+")?;
         }
         match self.keysym {
+            0x0020 => f.write_str("Space"),
+            0xff09 => f.write_str("Tab"),
+            0x0060 => f.write_str("`"),
+            0x002d | 0x003d | 0x005b | 0x005d | 0x005c | 0x003b | 0x0027 | 0x002c | 0x002e
+            | 0x002f => write!(f, "{}", char::from(self.keysym as u8)),
             0x0061..=0x007a => write!(
                 f,
                 "{}",
@@ -130,7 +181,19 @@ impl std::fmt::Display for Combo {
     }
 }
 
-/// Keysyms of the modifier keys we track.
+/// Event emitted when a registered hotkey fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyPress {
+    pub combo: Combo,
+    /// `true` when `XGrabKey` intercepted and swallowed the press before the game received it.
+    pub consumed: bool,
+}
+
+/// Modifiers we compare when matching grabbed `KeyPress` events (ignoring CapsLock, NumLock,
+/// pointer buttons, and XKB layout group bits such as Russian `0x2000`).
+const TRACKED_MOD_MASK: u16 = Combo::SHIFT | Combo::CONTROL | Combo::ALT | 0x40;
+
+/// Keysyms of the modifier keys we track for the raw-event fallback.
 const MODIFIER_KEYSYMS: [(u32, u16); 8] = [
     (0xffe1, Combo::SHIFT),   // Shift_L
     (0xffe2, Combo::SHIFT),   // Shift_R
@@ -146,45 +209,160 @@ const MODIFIER_KEYSYMS: [(u32, u16); 8] = [
 /// and the slave device.
 const REPEAT_GUARD: Duration = Duration::from_millis(250);
 
-/// How long to wait for the first raw event before saying that the session is not delivering them.
-///
-/// This exists because the failure is invisible: the listener sits in `wait_for_event` looking
-/// perfectly healthy while the player presses `Ctrl+F` and nothing happens. One line in the log is
-/// the difference between "the hotkey never arrived" and "the hotkey fired and the capture failed".
-/// It stays at `debug`: a session where nobody pressed a key in the first 20 seconds is normal, and
-/// an `info` line there would look like a failure on every launch.
+/// Dedup window between an `XGrabKey` event and its sibling `XI_RawKeyPress`.
+const GRAB_DEDUP_WINDOW: Duration = Duration::from_millis(100);
+
+/// How long to wait for the first raw event before logging a debug hint.
 const DELIVERY_GRACE: Duration = Duration::from_secs(20);
 
-/// Listens for key combinations while the game has the focus.
+const ATOM_WAKE: &str = "PT_HOTKEYS_WAKE";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrabScope {
+    /// Intercept on every X11 window (used by probes such as `hotkey_probe` on `Xvfb`).
+    AllWindows,
+    /// Intercept only when Path of Exile 1 / 2 is focused; replay keys to other X11 windows.
+    GameOnly,
+}
+
+/// Stops the hotkey listener and releases all `XGrabKey` registrations on drop.
+pub struct HotkeysGuard {
+    stopped: Arc<AtomicBool>,
+    conn: Arc<RustConnection>,
+    wake_window: Window,
+    wake_atom: Atom,
+    join: Option<thread::JoinHandle<()>>,
+    detached: bool,
+}
+
+impl HotkeysGuard {
+    fn detach(mut self) {
+        self.detached = true;
+    }
+}
+
+impl Drop for HotkeysGuard {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        self.stopped.store(true, Ordering::SeqCst);
+        let msg = ClientMessageEvent::new(32, self.wake_window, self.wake_atom, [0u32; 5]);
+        let _ = self
+            .conn
+            .send_event(false, self.wake_window, xproto::EventMask::NO_EVENT, msg);
+        let _ = self.conn.flush();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Listens for global key combinations, preferring `XGrabKey` (`GrabMode::SYNC`) with an XInput2
+/// raw-event fallback.
 pub struct Hotkeys {
-    events: Receiver<Combo>,
+    guard: HotkeysGuard,
+    events: Receiver<HotkeyPress>,
+}
+
+struct ReadyInfo {
+    conn: Arc<RustConnection>,
+    wake_window: Window,
+    wake_atom: Atom,
 }
 
 impl Hotkeys {
-    /// Starts listening on `display`. The listener thread stops when the receiver is dropped.
+    /// Starts listening on `display`, consuming matching chords on all X11 windows.
     pub fn spawn(display: &str, combos: &[Combo]) -> Result<Self> {
+        Self::spawn_scoped(display, combos, GrabScope::AllWindows)
+    }
+
+    /// Starts listening on `display`, consuming matching chords only when PoE 1 / 2 has focus and
+    /// replaying them transparently to other X11 windows.
+    pub fn spawn_for_game(display: &str, combos: &[Combo]) -> Result<Self> {
+        Self::spawn_scoped(display, combos, GrabScope::GameOnly)
+    }
+
+    fn spawn_scoped(display: &str, combos: &[Combo], scope: GrabScope) -> Result<Self> {
         let (sender, events) = mpsc::channel();
         let (ready, ready_rx) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_worker = Arc::clone(&stopped);
 
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("pt-hotkeys".to_owned())
             .spawn({
                 let display = display.to_owned();
                 let combos = combos.to_vec();
-                move || listen(&display, &combos, sender, ready)
+                move || listen(&display, &combos, scope, stopped_worker, sender, ready)
             })?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self { events }),
+            Ok(Ok(info)) => Ok(Self {
+                guard: HotkeysGuard {
+                    stopped,
+                    conn: info.conn,
+                    wake_window: info.wake_window,
+                    wake_atom: info.wake_atom,
+                    join: Some(handle),
+                    detached: false,
+                },
+                events,
+            }),
             Ok(Err(message)) => Err(Error::Hotkeys(message)),
             Err(_) => Err(Error::Hotkeys("timed out while connecting".to_owned())),
         }
     }
 
-    /// Hands the event stream to a forwarding thread.
-    pub fn into_receiver(self) -> Receiver<Combo> {
-        self.events
+    /// Splits into a lifecycle guard (ungrabs on drop) and the `HotkeyPress` stream.
+    pub fn into_parts(self) -> (HotkeysGuard, Receiver<HotkeyPress>) {
+        (self.guard, self.events)
     }
+
+    /// Hands the `Combo` stream to a forwarding thread while keeping the listener alive.
+    pub fn into_receiver(self) -> Receiver<Combo> {
+        let (guard, events) = self.into_parts();
+        guard.detach();
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("pt-hotkeys-fwd".to_owned())
+            .spawn(move || {
+                for press in events {
+                    if tx.send(press.combo).is_err() {
+                        return;
+                    }
+                }
+            });
+        rx
+    }
+}
+
+fn base_mod_mask(modifiers: u16) -> ModMask {
+    let mut mask = ModMask::default();
+    if modifiers & Combo::SHIFT != 0 {
+        mask |= ModMask::SHIFT;
+    }
+    if modifiers & Combo::CONTROL != 0 {
+        mask |= ModMask::CONTROL;
+    }
+    if modifiers & Combo::ALT != 0 {
+        mask |= ModMask::M1;
+    }
+    mask
+}
+
+fn grab_mod_variants(modifiers: u16) -> [ModMask; 4] {
+    let base = base_mod_mask(modifiers);
+    [
+        base,
+        base | ModMask::LOCK,
+        base | ModMask::M2,
+        base | ModMask::LOCK | ModMask::M2,
+    ]
+}
+
+fn clean_state_mask(state: KeyButMask) -> u16 {
+    u16::from(state) & TRACKED_MOD_MASK
 }
 
 /// Tracks each physically pressed modifier keycode so releasing one side (e.g. `Control_R`) never
@@ -227,49 +405,160 @@ impl ModifierState {
     }
 }
 
+struct ComboEntry {
+    combo: Combo,
+    keycode: u8,
+    grabbed: bool,
+}
+
 struct Keys {
-    combos: Vec<(Combo, u32)>,
+    combos: Vec<ComboEntry>,
     modifiers: Vec<(u32, u16)>,
+}
+
+struct ListenerState<'a> {
+    conn: &'a RustConnection,
+    root: Window,
+    scope: GrabScope,
+    focus_atoms: &'a game::FocusAtoms,
+    events: &'a mpsc::Sender<HotkeyPress>,
+    last_emit: Option<(usize, Instant)>,
+    last_grab_action: Option<(usize, Instant)>,
+}
+
+impl ListenerState<'_> {
+    /// Handles a synchronous passive `XGrabKey` press.
+    ///
+    /// INVARIANT: every path MUST unfreeze the keyboard with `allow_events` + `flush`.
+    fn handle_grab_press(&mut self, keys: &Keys, event: xproto::KeyPressEvent) -> bool {
+        if input::is_injecting() {
+            let _ = self.conn.allow_events(Allow::REPLAY_KEYBOARD, event.time);
+            let _ = self.conn.flush();
+            return true;
+        }
+
+        let state_mask = clean_state_mask(event.state);
+        let Some((index, entry)) = keys.combos.iter().enumerate().find(|(_, entry)| {
+            entry.keycode == event.detail && entry.combo.modifiers == state_mask
+        }) else {
+            let _ = self.conn.allow_events(Allow::REPLAY_KEYBOARD, event.time);
+            let _ = self.conn.flush();
+            return true;
+        };
+
+        self.last_grab_action = Some((index, Instant::now()));
+        let should_consume = match self.scope {
+            GrabScope::AllWindows => true,
+            GrabScope::GameOnly => {
+                game::focused_game(self.conn, self.root, self.focus_atoms).is_some()
+            }
+        };
+
+        if should_consume {
+            // Keep the passive grab active until the user physically releases the trigger key;
+            // calling `ungrab_keyboard` while the key is still down sends `FocusIn(NotifyUngrab)`
+            // + `KeymapNotify` with the key bit set, which makes Wine/PoE 2 WASD move the player.
+            let _ = self.conn.allow_events(Allow::ASYNC_KEYBOARD, event.time);
+            let _ = self.conn.flush();
+
+            if self
+                .last_emit
+                .is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD)
+            {
+                return true;
+            }
+            self.last_emit = Some((index, Instant::now()));
+            tracing::debug!(combo = ?entry.combo, consumed = true, "hotkey pressed");
+            if self
+                .events
+                .send(HotkeyPress {
+                    combo: entry.combo,
+                    consumed: true,
+                })
+                .is_err()
+            {
+                return false;
+            }
+        } else {
+            let _ = self.conn.allow_events(Allow::REPLAY_KEYBOARD, event.time);
+            let _ = self.conn.flush();
+        }
+        true
+    }
 }
 
 fn listen(
     display: &str,
     combos: &[Combo],
-    events: mpsc::Sender<Combo>,
-    ready: mpsc::Sender<std::result::Result<(), String>>,
+    scope: GrabScope,
+    stopped: Arc<AtomicBool>,
+    events: mpsc::Sender<HotkeyPress>,
+    ready: mpsc::Sender<std::result::Result<ReadyInfo, String>>,
 ) {
-    let conn = match init(display) {
-        Ok(conn) => conn,
+    let (conn, root, wake_window, wake_atom, focus_atoms) = match init(display) {
+        Ok(parts) => parts,
         Err(message) => {
             let _ = ready.send(Err(message));
             return;
         }
     };
+    let conn = Arc::new(conn);
 
     let mut keys = match resolve(&conn, combos) {
         Ok(keys) => keys,
         Err(message) => {
+            let _ = conn.destroy_window(wake_window);
+            let _ = conn.flush();
             let _ = ready.send(Err(message));
             return;
         }
     };
-    let _ = ready.send(Ok(()));
+    grab_all(&conn, root, &mut keys);
+
+    let _ = ready.send(Ok(ReadyInfo {
+        conn: Arc::clone(&conn),
+        wake_window,
+        wake_atom,
+    }));
     let heard = Arc::new(AtomicBool::new(false));
     watch_delivery(Arc::clone(&heard));
 
     let mut modifiers = ModifierState::default();
-    let mut last: Option<(usize, Instant)> = None;
+    let mut pending: VecDeque<Event> = VecDeque::new();
+    let mut state = ListenerState {
+        conn: &conn,
+        root,
+        scope,
+        focus_atoms: &focus_atoms,
+        events: &events,
+        last_emit: None,
+        last_grab_action: None,
+    };
 
     loop {
-        let event = match conn.wait_for_event() {
-            Ok(event) => event,
-            Err(error) => {
-                tracing::warn!(%error, "hotkey listener stopped");
-                return;
-            }
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        let event = match pending.pop_front() {
+            Some(event) => event,
+            None => match conn.wait_for_event() {
+                Ok(event) => event,
+                Err(error) => {
+                    tracing::warn!(%error, "hotkey listener stopped");
+                    break;
+                }
+            },
         };
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
 
         match event {
+            Event::KeyPress(event) => {
+                if !state.handle_grab_press(&keys, event) {
+                    break;
+                }
+            }
             Event::XinputRawKeyPress(event) => {
                 if !heard.swap(true, Ordering::Relaxed) {
                     tracing::debug!("raw key events are arriving");
@@ -284,11 +573,12 @@ fn listen(
                     continue;
                 }
 
-                let Some((index, (combo, _))) = keys
+                let Some((index, matched_combo, grabbed)) = keys
                     .combos
                     .iter()
                     .enumerate()
-                    .find(|(_, (_, code))| *code == keycode)
+                    .find(|(_, entry)| u32::from(entry.keycode) == keycode)
+                    .map(|(index, entry)| (index, entry.combo, entry.grabbed))
                 else {
                     continue;
                 };
@@ -301,17 +591,65 @@ fn listen(
                 {
                     modifiers.sync_from_keymap(&reply.keys, &keys.modifiers);
                 }
-                if modifiers.mask() != combo.modifiers {
+                if modifiers.mask() != matched_combo.modifiers {
                     continue;
                 }
-                if last.is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD) {
+                if state
+                    .last_grab_action
+                    .is_some_and(|(other, at)| other == index && at.elapsed() < GRAB_DEDUP_WINDOW)
+                {
                     continue;
                 }
-                last = Some((index, Instant::now()));
-                tracing::debug!(?combo, "hotkey pressed");
 
-                if events.send(*combo).is_err() {
-                    return;
+                if grabbed {
+                    // Zero-sleep sync barrier so any matching passive `KeyPress` is queued before
+                    // we decide whether `XGrabKey` was preempted by an active grab.
+                    if let Ok(cookie) = conn.get_input_focus() {
+                        let _ = cookie.reply();
+                    }
+                    let mut keep_running = true;
+                    while let Ok(Some(queued)) = conn.poll_for_event() {
+                        match queued {
+                            Event::KeyPress(press) => {
+                                if !state.handle_grab_press(&keys, press) {
+                                    keep_running = false;
+                                    break;
+                                }
+                            }
+                            other => pending.push_back(other),
+                        }
+                    }
+                    if !keep_running {
+                        break;
+                    }
+                    if state.last_grab_action.is_some_and(|(other, at)| {
+                        other == index && at.elapsed() < GRAB_DEDUP_WINDOW
+                    }) {
+                        continue;
+                    }
+                }
+
+                if scope == GrabScope::GameOnly
+                    && game::focused_game(&conn, root, &focus_atoms).is_none()
+                {
+                    continue;
+                }
+                if state
+                    .last_emit
+                    .is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD)
+                {
+                    continue;
+                }
+                state.last_emit = Some((index, Instant::now()));
+                tracing::debug!(combo = ?matched_combo, consumed = false, "hotkey pressed (raw fallback)");
+                if events
+                    .send(HotkeyPress {
+                        combo: matched_combo,
+                        consumed: false,
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
             Event::XinputRawKeyRelease(event) => {
@@ -323,15 +661,84 @@ fn listen(
             }
             Event::MappingNotify(_) => {
                 // The keymap changed (layout switch), so the cached keycodes mean other keys now.
-                if let Ok(updated) = resolve(&conn, combos) {
+                ungrab_all(&conn, root, &keys);
+                if let Ok(mut updated) = resolve(&conn, combos) {
+                    grab_all(&conn, root, &mut updated);
                     keys = updated;
-                    tracing::debug!("keymap changed, re-read the keycodes");
+                    tracing::debug!("keymap changed, re-read the keycodes and re-grabbed");
+                }
+            }
+            Event::ClientMessage(msg) if msg.window == wake_window => {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
                 }
             }
             Event::Error(error) => tracing::warn!(?error, "X11 error in the hotkey listener"),
             _ => {}
         }
     }
+
+    ungrab_all(&conn, root, &keys);
+    let _ = conn.destroy_window(wake_window);
+    let _ = conn.flush();
+}
+
+fn grab_all(conn: &RustConnection, root: Window, keys: &mut Keys) {
+    for entry in &mut keys.combos {
+        let variants = grab_mod_variants(entry.combo.modifiers);
+        let mut acquired = Vec::with_capacity(variants.len());
+        let mut failed = false;
+        for variant in variants {
+            let ok = conn
+                .grab_key(
+                    false,
+                    root,
+                    variant,
+                    entry.keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::SYNC,
+                )
+                .ok()
+                .and_then(|cookie| cookie.check().ok())
+                .is_some();
+            if ok {
+                acquired.push(variant);
+            } else {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            for variant in acquired {
+                let _ = conn.ungrab_key(entry.keycode, root, variant);
+            }
+            entry.grabbed = false;
+            tracing::info!(
+                combo = %entry.combo,
+                "XGrabKey unavailable; falling back to XInput2 raw events"
+            );
+        } else {
+            entry.grabbed = true;
+            tracing::info!(
+                combo = %entry.combo,
+                keycode = entry.keycode,
+                "XGrabKey registered (sync intercept)"
+            );
+        }
+    }
+    let _ = conn.flush();
+}
+
+fn ungrab_all(conn: &RustConnection, root: Window, keys: &Keys) {
+    for entry in &keys.combos {
+        if !entry.grabbed {
+            continue;
+        }
+        for variant in grab_mod_variants(entry.combo.modifiers) {
+            let _ = conn.ungrab_key(entry.keycode, root, variant);
+        }
+    }
+    let _ = conn.flush();
 }
 
 /// Warns when no raw key has arrived at all, which is the one failure the listener cannot report
@@ -354,7 +761,9 @@ fn watch_delivery(heard: Arc<AtomicBool>) {
     }
 }
 
-fn init(display: &str) -> std::result::Result<RustConnection, String> {
+fn init(
+    display: &str,
+) -> std::result::Result<(RustConnection, Window, Window, Atom, game::FocusAtoms), String> {
     let (conn, screen_num) = RustConnection::connect(Some(display)).map_err(|e| e.to_string())?;
     let root: Window = conn.setup().roots[screen_num].root;
 
@@ -375,16 +784,29 @@ fn init(display: &str) -> std::result::Result<RustConnection, String> {
     .map_err(|e| e.to_string())?
     .check()
     .map_err(|e| e.to_string())?;
+
+    let wake_window = clipboard::create_helper_window(&conn, root).map_err(|e| e.to_string())?;
+    let wake_atom = conn
+        .intern_atom(false, ATOM_WAKE.as_bytes())
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map_err(|e| e.to_string())?
+        .atom;
+    let focus_atoms = game::FocusAtoms::new(&conn).map_err(|e| e.to_string())?;
     conn.flush().map_err(|e| e.to_string())?;
 
-    Ok(conn)
+    Ok((conn, root, wake_window, wake_atom, focus_atoms))
 }
 
 fn resolve(conn: &RustConnection, combos: &[Combo]) -> std::result::Result<Keys, String> {
     let mut resolved = Vec::with_capacity(combos.len());
     for combo in combos {
         let keycode = input::game_keycode(conn, combo.keysym).map_err(|e| e.to_string())?;
-        resolved.push((*combo, u32::from(keycode)));
+        resolved.push(ComboEntry {
+            combo: *combo,
+            keycode,
+            grabbed: false,
+        });
     }
 
     let mut modifiers = Vec::with_capacity(MODIFIER_KEYSYMS.len());
@@ -419,6 +841,62 @@ mod tests {
     }
 
     #[test]
+    fn grab_mod_variants_include_capslock_and_numlock() {
+        assert_eq!(
+            grab_mod_variants(0),
+            [
+                ModMask::default(),
+                ModMask::LOCK,
+                ModMask::M2,
+                ModMask::LOCK | ModMask::M2,
+            ]
+        );
+        assert_eq!(
+            grab_mod_variants(Combo::SHIFT),
+            [
+                ModMask::SHIFT,
+                ModMask::SHIFT | ModMask::LOCK,
+                ModMask::SHIFT | ModMask::M2,
+                ModMask::SHIFT | ModMask::LOCK | ModMask::M2,
+            ]
+        );
+        assert_eq!(
+            grab_mod_variants(Combo::CONTROL),
+            [
+                ModMask::CONTROL,
+                ModMask::CONTROL | ModMask::LOCK,
+                ModMask::CONTROL | ModMask::M2,
+                ModMask::CONTROL | ModMask::LOCK | ModMask::M2,
+            ]
+        );
+        let all = ModMask::SHIFT | ModMask::CONTROL | ModMask::M1;
+        assert_eq!(
+            grab_mod_variants(Combo::CONTROL | Combo::ALT | Combo::SHIFT),
+            [
+                all,
+                all | ModMask::LOCK,
+                all | ModMask::M2,
+                all | ModMask::LOCK | ModMask::M2,
+            ]
+        );
+    }
+
+    #[test]
+    fn clean_state_mask_ignores_lock_buttons_and_xkb_group_bits() {
+        // Control (0x04) + CapsLock (0x02) + NumLock (0x10) + Button1 (0x100) + Russian group (0x2000)
+        let dirty = KeyButMask::from(0x2116u16);
+        assert_eq!(clean_state_mask(dirty), Combo::CONTROL);
+
+        // Shift (0x01) + NumLock (0x10) + group 1 (0x2000)
+        let shift_ru = KeyButMask::from(0x2011u16);
+        assert_eq!(clean_state_mask(shift_ru), Combo::SHIFT);
+
+        // Alt (0x08) + CapsLock (0x02)
+        let alt_caps = KeyButMask::from(0x000au16);
+        assert_eq!(clean_state_mask(alt_caps), Combo::ALT);
+    }
+
+    #[test]
     fn combo_parses_and_displays_valid_specs_and_rejects_ctrl_c() {
         assert_eq!(Combo::parse("Ctrl+F").unwrap(), Combo::CTRL_F);
         assert_eq!(Combo::parse("control + d").unwrap(), Combo::CTRL_D);
@@ -437,12 +915,32 @@ mod tests {
         let digit = Combo::parse("Ctrl+0").unwrap();
         assert_eq!(digit.to_string(), "Ctrl+0");
 
+        let shift_space = Combo::parse("Shift+Space").unwrap();
+        assert_eq!(shift_space, Combo::SHIFT_SPACE);
+        assert_eq!(shift_space.to_string(), "Shift+Space");
+        assert_eq!(
+            Combo::parse("Ctrl+Space").unwrap().to_string(),
+            "Ctrl+Space"
+        );
+        assert_eq!(Combo::parse("Ctrl+Tab").unwrap().to_string(), "Ctrl+Tab");
+
+        let backtick = Combo::parse("`").unwrap();
+        assert_eq!(backtick, Combo::new(0, 0x0060));
+        assert_eq!(backtick.to_string(), "`");
+        assert_eq!(Combo::parse("ё").unwrap(), backtick);
+        assert_eq!(Combo::parse("Ё").unwrap(), backtick);
+        assert_eq!(Combo::parse("grave").unwrap(), backtick);
+        assert_eq!(Combo::parse("~").unwrap(), backtick);
+        assert_eq!(Combo::parse("Ctrl+`").unwrap().to_string(), "Ctrl+`");
+        assert_eq!(Combo::parse("-").unwrap().to_string(), "-");
+
         let err = Combo::parse("Ctrl+C").unwrap_err();
         assert!(err.contains("reserved"));
         assert!(Combo::parse("").is_err());
         assert!(Combo::parse("Ctrl+").is_err());
         assert!(Combo::parse("Super+F").is_err());
         assert!(Combo::parse("Ctrl+F13").is_err());
-        assert!(Combo::parse("Ctrl+Space").is_err());
+        assert!(Combo::parse("Space").is_err());
+        assert!(Combo::parse("Tab").is_err());
     }
 }

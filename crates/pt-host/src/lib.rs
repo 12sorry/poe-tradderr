@@ -27,9 +27,10 @@ const RETRY_SAME_MODE_AFTER: Duration = Duration::from_millis(160);
 /// If the clipboard is still empty after this long, fall back to plain `Ctrl+C` so an item or UI
 /// state that ignores `Ctrl+Alt+C` still captures instead of timing out.
 const RETRY_PLAIN_AFTER: Duration = Duration::from_millis(340);
-/// How long to wait for the hotkey trigger key (e.g. `F` in `Ctrl+F`) to be released before
-/// injecting `C`, so the game does not see `Ctrl+F+C` and drop the copy.
-const TRIGGER_RELEASE_WAIT: Duration = Duration::from_millis(70);
+/// How long to wait for the hotkey trigger key (e.g. `D` or `F`) to be released before injecting
+/// `C`, so X11 ends the passive grab with the trigger bit cleared and the game does not see
+/// `Ctrl+<trigger>+C`.
+const TRIGGER_RELEASE_WAIT: Duration = Duration::from_millis(200);
 /// How often to probe `UTF8_STRING` when the previous owner held non-text data and has not
 /// changed (covers Wine / clipboard bridges that reuse a single owner window across copies).
 const NON_TEXT_PROBE_INTERVAL: Duration = Duration::from_millis(40);
