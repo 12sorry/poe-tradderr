@@ -595,6 +595,52 @@ impl Client {
         outcome.median_rate().ok_or(Error::NoRate)
     }
 
+    /// Fetches a `poe.ninja` PoE 2 exchange overview (`Currency`, `Runes`, `Essences`, …).
+    ///
+    /// This hits `poe.ninja` rather than GGG, so it does not consume the trade site's rate-limit
+    /// budget.
+    pub fn poe2_overview(
+        &self,
+        league: &str,
+        overview_type: &str,
+    ) -> Result<crate::ninja::Poe2Overview, Error> {
+        self.poe2_overview_from(crate::ninja::NINJA_BASE, league, overview_type)
+    }
+
+    /// Like [`Client::poe2_overview`], against a custom base URL (used by tests).
+    pub fn poe2_overview_from(
+        &self,
+        base: &str,
+        league: &str,
+        overview_type: &str,
+    ) -> Result<crate::ninja::Poe2Overview, Error> {
+        let url = format!(
+            "{base}/poe2/api/economy/exchange/current/overview?league={}&type={}",
+            encode_segment(league),
+            encode_segment(overview_type)
+        );
+        let mut response = self.agent.get(&url).call()?;
+        let status = response.status().as_u16();
+        let text = response.body_mut().read_to_string()?;
+        if !(200..300).contains(&status) {
+            return Err(Error::Api {
+                code: status,
+                message: api_message(&text),
+            });
+        }
+        crate::ninja::Poe2Overview::parse_json(league, overview_type, &text).map_err(Error::Decode)
+    }
+
+    /// Today's PoE 2 exalted/chaos per divine rates from `poe.ninja`.
+    pub fn poe2_rates(&self, league: &str) -> Result<crate::ninja::Poe2Rates, Error> {
+        let overview = self.poe2_overview(league, "Currency")?;
+        if overview.rates.is_valid() {
+            Ok(overview.rates)
+        } else {
+            Err(Error::NoRate)
+        }
+    }
+
     /// The exchange page that asks the same question, for "Open in browser".
     pub fn exchange_url(&self, league: &str, request: &ExchangeRequest) -> String {
         format!(
@@ -859,6 +905,20 @@ impl SearchOutcome {
                     "divine" => Some(amount * chaos_per_divine),
                     _ => None,
                 }
+            })
+            .collect();
+        median(amounts)
+    }
+
+    /// The median of PoE 2 `exalted`, `chaos`, and `divine` listings converted into exalted orbs.
+    pub fn median_exalted(&self, rates: &crate::ninja::Poe2Rates) -> Option<f64> {
+        let amounts: Vec<f64> = self
+            .listings
+            .iter()
+            .filter_map(|listing| {
+                let amount = listing.amount?;
+                let currency = listing.currency.as_deref()?;
+                rates.to_exalted(amount, currency)
             })
             .collect();
         median(amounts)
@@ -1471,5 +1531,56 @@ mod tests {
             client.search_url_for(Game::Poe1, "Covens", "xyz"),
             "https://www.pathofexile.com/trade/search/Covens/xyz"
         );
+    }
+
+    #[test]
+    fn a_poe2_median_pools_exalted_chaos_and_divine() {
+        let outcome = SearchOutcome {
+            league: String::from("Conquerors of Wraeclast"),
+            query_id: String::new(),
+            total: 3,
+            url: String::new(),
+            listings: vec![
+                Pricing {
+                    amount: Some(100.0),
+                    currency: Some(String::from("exalted")),
+                    account: String::new(),
+                    character: None,
+                    status: AccountStatus::Online,
+                    item_level: None,
+                    stack_size: None,
+                    corrupted: false,
+                    indexed: String::new(),
+                },
+                Pricing {
+                    amount: Some(20.0),
+                    currency: Some(String::from("chaos")),
+                    account: String::new(),
+                    character: None,
+                    status: AccountStatus::Online,
+                    item_level: None,
+                    stack_size: None,
+                    corrupted: false,
+                    indexed: String::new(),
+                },
+                Pricing {
+                    amount: Some(1.0),
+                    currency: Some(String::from("divine")),
+                    account: String::new(),
+                    character: None,
+                    status: AccountStatus::Online,
+                    item_level: None,
+                    stack_size: None,
+                    corrupted: false,
+                    indexed: String::new(),
+                },
+            ],
+        };
+        let rates = crate::ninja::Poe2Rates {
+            exalted_per_divine: 200.0,
+            chaos_per_divine: 20.0,
+        };
+        // 100 ex, 20 c (= 200 ex), 1 div (= 200 ex) -> median 200 ex.
+        assert_eq!(outcome.median_exalted(&rates), Some(200.0));
     }
 }

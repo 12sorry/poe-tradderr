@@ -78,8 +78,9 @@ the request body it sends and then the listings, which is the fastest way to see
 it neither listens for the hotkey nor connects to the game, and `PT_FILTERS_OPEN=1` starts it with the filter editor
 open.
 
-The league is picked automatically (the current challenge league, currently `Covens`); set `PT_LEAGUE` to search
-another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`.
+The league is picked automatically (the current challenge league for each game); set `PT_LEAGUE` to search
+another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`. In PoE 2, currency/stackables and the
+Exalted/Chaos/Divine conversion rates used for pooled medians are fetched from `poe.ninja`'s public exchange API.
 
 Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` for both PoE 1 (`data/poe1/`) and PoE 2 (`data/poe2/`).
 Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides the location; otherwise `./data`, `data/` next to the executable,

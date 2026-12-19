@@ -242,3 +242,31 @@ fn poe2_trade2_accepts_league_lookup_and_search() {
     assert!(!outcome.query_id.is_empty());
     assert!(outcome.url.contains("/trade2/search/poe2/"));
 }
+
+#[test]
+fn poe2_ninja_returns_currency_rates_and_quotes() {
+    if !live() {
+        return;
+    }
+    let client = client();
+    let league = client
+        .default_league_for(Game::Poe2)
+        .expect("a poe2 league is available");
+    let overview = client
+        .poe2_overview(&league, "Currency")
+        .expect("poe.ninja answers for PoE 2 Currency");
+    assert!(
+        overview.rates.is_valid(),
+        "invalid PoE 2 rates: {:?}",
+        overview.rates
+    );
+    assert!(overview.rates.chaos_per_divine > 0.0);
+    let divine = overview
+        .lookup(Some("divine"), "Divine Orb")
+        .expect("Divine Orb quote synthesized");
+    assert_eq!(divine.divine, 1.0);
+    assert!(
+        overview.lookup(Some("alch"), "Orb of Alchemy").is_some(),
+        "Orb of Alchemy quote present"
+    );
+}

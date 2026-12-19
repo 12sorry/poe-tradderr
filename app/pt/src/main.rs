@@ -32,7 +32,8 @@ use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host};
 use pt_item::Item;
 use pt_trade::{
-    BulkOutcome, PropertyChoice, PropertyKind, PseudoChoice, SearchOutcome, StatChoice,
+    BulkOutcome, NinjaQuote, Poe2Overview, Poe2Rates, PropertyChoice, PropertyKind, PseudoChoice,
+    SearchOutcome, StatChoice,
 };
 
 const GAME_TITLE: &str = "Path of Exile";
@@ -312,6 +313,23 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // In PoE 2, currency/stackables are quoted from poe.ninja (the in-game exchange leaves
+    // `/api/trade2/exchange` empty).
+    if game == Game::Poe2
+        && let Some(overview_type) = pt_trade::ninja::overview_type_for(&item)
+        && let Ok(quote) = ninja_quote_for(&client, &league, overview_type, &item)
+    {
+        println!("--- poe.ninja ({}) ---", quote.league);
+        println!("divine     {}", rate_text(quote.divine));
+        println!("exalted    {}", rate_text(quote.exalted));
+        println!("chaos      {}", rate_text(quote.chaos));
+        if quote.volume_divine > 0.0 {
+            println!("24h vol    {} div", amount_text(quote.volume_divine));
+        }
+        println!("{}", quote.url);
+        return Ok(());
+    }
+
     let data = game_data(game, lang).map_err(anyhow::Error::msg)?;
     let request = pt_trade::build_query(&item, &league, &data);
     println!("--- query ---");
@@ -336,7 +354,7 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
                 println!("rate       {} chaos per divine", amount_text(rate));
                 println!(
                     "median     {}",
-                    median_text(&Lang::english(), &outcome, Some(rate))
+                    median_text(&Lang::english(), &outcome, Some(MarketRate::Poe1(rate)))
                 );
             }
             Err(error) => {
@@ -348,10 +366,26 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
             }
         }
     } else {
-        println!(
-            "median     {}",
-            median_text(&Lang::english(), &outcome, None)
-        );
+        match client.poe2_rates(&league) {
+            Ok(rates) => {
+                println!(
+                    "rate       {} exalted / {} chaos per divine",
+                    amount_text(rates.exalted_per_divine),
+                    amount_text(rates.chaos_per_divine)
+                );
+                println!(
+                    "median     {}",
+                    median_text(&Lang::english(), &outcome, Some(MarketRate::Poe2(rates)))
+                );
+            }
+            Err(error) => {
+                println!("rate       unavailable: {error}");
+                println!(
+                    "median     {}",
+                    median_text(&Lang::english(), &outcome, None)
+                );
+            }
+        }
     }
     println!("{}", outcome.url);
     Ok(())
@@ -598,6 +632,102 @@ fn cached_divine_rate(league: &str) -> Option<f64> {
         .map(|rate| rate.chaos_per_divine)
 }
 
+#[derive(Debug, Clone)]
+struct CachedOverview {
+    overview: Arc<Poe2Overview>,
+    at: Instant,
+}
+
+impl CachedOverview {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < RATE_TTL
+    }
+}
+
+type NinjaCache = HashMap<(String, String), CachedOverview>;
+
+fn ninja_cache() -> &'static Mutex<NinjaCache> {
+    static POE2_NINJA: OnceLock<Mutex<NinjaCache>> = OnceLock::new();
+    POE2_NINJA.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Loads a `poe.ninja` PoE 2 exchange overview with a 15-minute cache, keeping the last snapshot
+/// if a refresh fails.
+fn poe2_overview_cached(
+    client: &pt_trade::Client,
+    league: &str,
+    overview_type: &str,
+) -> Result<Arc<Poe2Overview>, String> {
+    let key = (league.to_owned(), overview_type.to_owned());
+    let last = {
+        let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        cache.get(&key).cloned()
+    };
+    if let Some(entry) = &last
+        && entry.fresh()
+    {
+        return Ok(Arc::clone(&entry.overview));
+    }
+
+    match client.poe2_overview(league, overview_type) {
+        Ok(overview) => {
+            let overview = Arc::new(overview);
+            let mut cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
+            cache.insert(
+                key,
+                CachedOverview {
+                    overview: Arc::clone(&overview),
+                    at: Instant::now(),
+                },
+            );
+            Ok(overview)
+        }
+        Err(error) => {
+            tracing::warn!(%error, league, overview_type, "poe.ninja refresh failed");
+            last.map(|entry| entry.overview)
+                .ok_or_else(|| error.to_string())
+        }
+    }
+}
+
+/// Cached PoE 2 exalted/chaos per divine rates for `league`, without touching the network.
+fn cached_poe2_rates(league: &str) -> Option<Poe2Rates> {
+    let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (league.to_owned(), String::from("Currency"));
+    cache
+        .get(&key)
+        .map(|entry| entry.overview.rates)
+        .filter(Poe2Rates::is_valid)
+}
+
+/// Looks up a PoE 2 stackable quote in `poe.ninja`, falling back to `Currency` if a more specific
+/// overview type did not list it.
+fn ninja_quote_for(
+    client: &pt_trade::Client,
+    league: &str,
+    overview_type: &str,
+    item: &Item,
+) -> Result<NinjaQuote, String> {
+    let overview = poe2_overview_cached(client, league, overview_type)?;
+    if let Some(quote) = overview.lookup(item.info.trade_tag.as_deref(), &item.info.ref_name) {
+        return Ok(quote.clone());
+    }
+    if overview_type != "Currency" {
+        let currency = poe2_overview_cached(client, league, "Currency")?;
+        if let Some(quote) = currency.lookup(item.info.trade_tag.as_deref(), &item.info.ref_name) {
+            return Ok(quote.clone());
+        }
+    }
+    Err(format!("{} is not listed on poe.ninja", item.info.ref_name))
+}
+
+/// Market conversion rate for pooling mixed listing currencies into one median.
+#[derive(Debug, Clone, Copy)]
+enum MarketRate {
+    Poe1(f64),
+    Poe2(Poe2Rates),
+}
+
 /// The panel's colour scale: the dark surface the game shows through, three text levels and the
 /// violet accent. The four text levels are the whole hierarchy — a value is either the answer, a
 /// supporting fact, a label, or a highlight.
@@ -722,6 +852,8 @@ enum TradeState {
     Ready(Box<SearchOutcome>),
     /// A stackable, priced by the bulk exchange instead of a listing search.
     Bulk(Box<BulkOutcome>),
+    /// A PoE 2 stackable, priced by `poe.ninja` because `/api/trade2/exchange` is empty.
+    Ninja(Box<NinjaQuote>),
     /// The item cannot be searched, or the site answered with an error.
     Failed(String),
 }
@@ -749,6 +881,8 @@ enum Message {
     Searched(u64, Result<SearchOutcome, String>),
     /// A bulk exchange finished; the number is the capture it belongs to.
     Exchanged(u64, Result<BulkOutcome, String>),
+    /// A PoE 2 `poe.ninja` quote finished (or missed, triggering a `trade2` fallback).
+    NinjaQuoted(u64, Result<NinjaQuote, String>),
     /// Today's divine rate arrived after the answer, so the median line can be re-read.
     Rate,
     /// The trade site made the running search wait, so the panel can say why it is slow.
@@ -930,6 +1064,20 @@ impl App {
             self.searching = false;
             return Task::none();
         };
+        // In PoE 2, currency/stackables live on `poe.ninja` instead of `/api/trade2/exchange`.
+        if item.game == Game::Poe2
+            && let Some(overview_type) = pt_trade::ninja::overview_type_for(item)
+        {
+            self.filter_revision += 1;
+            self.search += 1;
+            self.searching = true;
+            let search = self.search;
+            let client = self.client.clone();
+            let item = item.clone();
+            return Task::perform(ninja_check(client, item, overview_type), move |result| {
+                Message::NinjaQuoted(search, result)
+            });
+        }
         // A stackable is priced where it is actually traded: every exchange offer names what the
         // seller pays and what they want, so there is no query body to edit.
         if let Some(exchange) = pt_trade::build_exchange_request(item) {
@@ -949,6 +1097,15 @@ impl App {
             }));
         }
 
+        self.start_trade_search()
+    }
+
+    fn start_trade_search(&mut self) -> Task<Message> {
+        let Some(Ok(item)) = self.parsed.as_ref() else {
+            self.trade = TradeState::Idle;
+            self.searching = false;
+            return Task::none();
+        };
         let (choices, properties, pseudo) =
             match choices_of(&self.filters, &self.pseudo, &self.lang) {
                 Ok(choices) => choices,
@@ -981,11 +1138,14 @@ impl App {
             // so a slow or refused exchange must not hold the price back.
             let league = result.as_ref().ok().map(|outcome| outcome.league.clone());
             let _ = output.send(Message::Searched(search, result)).await;
-            if item_game == Game::Poe1
-                && let Some(league) = league
-                && rate_check(rate_client, league).await.is_some()
-            {
-                let _ = output.send(Message::Rate).await;
+            if let Some(league) = league {
+                let got_rate = match item_game {
+                    Game::Poe1 => rate_check(rate_client, league).await.is_some(),
+                    Game::Poe2 => poe2_rate_check(rate_client, league).await.is_some(),
+                };
+                if got_rate {
+                    let _ = output.send(Message::Rate).await;
+                }
             }
         }))
     }
@@ -1261,6 +1421,18 @@ impl App {
                     result.map(|outcome| TradeState::Bulk(Box::new(outcome))),
                 )
             }
+            Message::NinjaQuoted(search, result) => {
+                if search != self.search {
+                    return Task::none();
+                }
+                match result {
+                    Ok(quote) => self.answer(search, Ok(TradeState::Ninja(Box::new(quote)))),
+                    Err(error) => {
+                        tracing::debug!(%error, "poe.ninja missed; falling back to trade2 search");
+                        self.start_trade_search()
+                    }
+                }
+            }
             // No state of its own: the view reads the rate out of its cache, so landing it is
             // enough to redraw the median line.
             Message::Rate => Task::none(),
@@ -1278,6 +1450,7 @@ impl App {
                 let url = match &self.trade {
                     TradeState::Ready(outcome) => Some(outcome.url.as_str()),
                     TradeState::Bulk(outcome) => Some(outcome.url.as_str()),
+                    TradeState::Ninja(quote) => Some(quote.url.as_str()),
                     _ => None,
                 };
                 if let Some(url) = url {
@@ -1712,9 +1885,57 @@ impl App {
                 .spacing(2)
                 .into()
             }
+            TradeState::Ninja(quote) => {
+                let (headline, secondary) = if quote.divine >= 1.0 {
+                    (
+                        format!("{} divine", rate_text(quote.divine)),
+                        format!(
+                            "~{} exalted · ~{} chaos",
+                            rate_text(quote.exalted),
+                            rate_text(quote.chaos)
+                        ),
+                    )
+                } else {
+                    (
+                        format!("{} exalted", rate_text(quote.exalted)),
+                        format!(
+                            "~{} divine · ~{} chaos",
+                            rate_text(quote.divine),
+                            rate_text(quote.chaos)
+                        ),
+                    )
+                };
+                let footer = if quote.volume_divine > 0.0 {
+                    format!(
+                        "{} · {}",
+                        self.lang.f1("pt.ninja_footer", &quote.league),
+                        self.lang
+                            .f1("pt.ninja_volume", amount_text(quote.volume_divine))
+                    )
+                } else {
+                    self.lang.f1("pt.ninja_footer", &quote.league)
+                };
+
+                column![
+                    row![
+                        text(headline).size(30).font(MONO).color(TEXT),
+                        space().width(Length::Fill),
+                        self.loading_badge(),
+                    ]
+                    .align_y(iced::Alignment::Center),
+                    text(secondary).size(11).color(MUTED),
+                    text(footer).size(10).color(DIM).wrapping(Wrapping::Word),
+                ]
+                .spacing(2)
+                .into()
+            }
             TradeState::Ready(outcome) => {
                 let cheapest = outcome.listings.iter().find_map(|listing| listing.price());
-                let median = median_text(&self.lang, outcome, cached_divine_rate(&outcome.league));
+                let rate = match self.game {
+                    Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
+                    Game::Poe2 => cached_poe2_rates(&outcome.league).map(MarketRate::Poe2),
+                };
+                let median = median_text(&self.lang, outcome, rate);
 
                 column![
                     row![
@@ -1946,7 +2167,10 @@ impl App {
     fn actions_view(&self) -> Element<'_, Message> {
         let can_capture = !self.busy;
         let can_search = self.parsed.as_ref().is_some_and(Result::is_ok) && !self.searching;
-        let can_open = matches!(self.trade, TradeState::Ready(_) | TradeState::Bulk(_));
+        let can_open = matches!(
+            self.trade,
+            TradeState::Ready(_) | TradeState::Bulk(_) | TradeState::Ninja(_)
+        );
 
         row![
             button(
@@ -2377,21 +2601,37 @@ fn shorten(text: &str, limit: usize) -> String {
 /// market readable. The number is quoted in chaos so items priced in different currencies can be
 /// compared, and a divine equivalent is added once it reaches one divine, because "2 divine" reads
 /// better than "360 chaos".
-fn median_text(lang: &Lang, outcome: &SearchOutcome, rate: Option<f64>) -> String {
-    if let Some(rate) = rate
-        && rate.is_finite()
-        && rate > 0.0
-        && let Some(chaos) = outcome.median_chaos(rate)
-    {
-        return if chaos >= rate {
-            lang.f2(
-                "pt.median_chaos_divine",
-                amount_text(chaos),
-                amount_text(chaos / rate),
-            )
-        } else {
-            lang.f1("pt.median_chaos", amount_text(chaos))
-        };
+fn median_text(lang: &Lang, outcome: &SearchOutcome, rate: Option<MarketRate>) -> String {
+    match rate {
+        Some(MarketRate::Poe1(chaos_per_divine))
+            if chaos_per_divine.is_finite() && chaos_per_divine > 0.0 =>
+        {
+            if let Some(chaos) = outcome.median_chaos(chaos_per_divine) {
+                return if chaos >= chaos_per_divine {
+                    lang.f2(
+                        "pt.median_chaos_divine",
+                        amount_text(chaos),
+                        amount_text(chaos / chaos_per_divine),
+                    )
+                } else {
+                    lang.f1("pt.median_chaos", amount_text(chaos))
+                };
+            }
+        }
+        Some(MarketRate::Poe2(rates)) if rates.is_valid() => {
+            if let Some(exalted) = outcome.median_exalted(&rates) {
+                return if exalted >= rates.exalted_per_divine {
+                    lang.f2(
+                        "pt.median_exalted_divine",
+                        amount_text(exalted),
+                        amount_text(exalted / rates.exalted_per_divine),
+                    )
+                } else {
+                    lang.f1("pt.median_exalted", amount_text(exalted))
+                };
+            }
+        }
+        _ => {}
     }
 
     match outcome.median_price() {
@@ -2682,6 +2922,31 @@ async fn rate_check(client: pt_trade::Client, league: String) -> Option<f64> {
         .flatten()
 }
 
+async fn poe2_rate_check(client: pt_trade::Client, league: String) -> Option<Poe2Rates> {
+    run_blocking(move || {
+        poe2_overview_cached(&client, &league, "Currency")
+            .ok()
+            .map(|overview| overview.rates)
+            .filter(Poe2Rates::is_valid)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn ninja_check(
+    client: pt_trade::Client,
+    item: Item,
+    overview_type: &'static str,
+) -> Result<NinjaQuote, String> {
+    run_blocking(move || {
+        let league = search_league(&client, Game::Poe2)?;
+        ninja_quote_for(&client, &league, overview_type, &item)
+    })
+    .await
+    .and_then(|result| result)
+}
+
 /// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
 /// answer whose wait time matters, so it is spelled out instead of being retried silently.
 fn error_text(error: &pt_trade::Error, lang: &Lang) -> String {
@@ -2765,7 +3030,7 @@ mod tests {
             priced(1.0, "divine"),
         ]);
         assert_eq!(
-            median_text(&Lang::english(), &mixed, Some(180.0)),
+            median_text(&Lang::english(), &mixed, Some(MarketRate::Poe1(180.0))),
             "~180 chaos median (1 divine)"
         );
 
@@ -2783,8 +3048,22 @@ mod tests {
             "~2 divine median"
         );
         assert_eq!(
-            median_text(&Lang::english(), &divines, Some(180.0)),
+            median_text(&Lang::english(), &divines, Some(MarketRate::Poe1(180.0))),
             "~360 chaos median (2 divine)"
+        );
+
+        let poe2 = market(vec![
+            priced(100.0, "exalted"),
+            priced(20.0, "chaos"),
+            priced(1.0, "divine"),
+        ]);
+        let rates = Poe2Rates {
+            exalted_per_divine: 200.0,
+            chaos_per_divine: 20.0,
+        };
+        assert_eq!(
+            median_text(&Lang::english(), &poe2, Some(MarketRate::Poe2(rates))),
+            "~200 exalted median (1 divine)"
         );
     }
 
@@ -2796,7 +3075,10 @@ mod tests {
             priced(12.0, "chaos"),
         ]);
         // Only two listings are in a currency the rate converts, which is not a market.
-        assert_eq!(median_text(&Lang::english(), &thin, Some(180.0)), "");
+        assert_eq!(
+            median_text(&Lang::english(), &thin, Some(MarketRate::Poe1(180.0))),
+            ""
+        );
 
         let alchemy = market(vec![
             priced(10.0, "chaos"),
@@ -2806,11 +3088,11 @@ mod tests {
         ]);
         // A zero or nonsensical rate must not produce a division by zero or a fake median.
         assert_eq!(
-            median_text(&Lang::english(), &alchemy, Some(0.0)),
+            median_text(&Lang::english(), &alchemy, Some(MarketRate::Poe1(0.0))),
             "~12 chaos median"
         );
         assert_eq!(
-            median_text(&Lang::english(), &alchemy, Some(f64::NAN)),
+            median_text(&Lang::english(), &alchemy, Some(MarketRate::Poe1(f64::NAN))),
             "~12 chaos median"
         );
     }
