@@ -16,7 +16,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::Window;
 use x11rb::rust_connection::RustConnection;
 
-pub use game::{GameWindow, WindowGeometry};
+pub use game::{GameKind, GameWindow, WindowGeometry};
 
 /// How long to wait for the game to put the item text into the clipboard.
 const POLL_DELAY: Duration = Duration::from_millis(48);
@@ -59,6 +59,8 @@ pub struct CapturedItem {
     pub text: String,
     /// Client language detected from the first line.
     pub language: &'static str,
+    /// Which game window supplied the item.
+    pub game: GameKind,
 }
 
 /// First lines of the item text, per client language.
@@ -179,6 +181,10 @@ impl Host {
         &self.title
     }
 
+    pub fn game_kind(&self) -> Option<GameKind> {
+        self.game.as_ref().map(|game| game.game)
+    }
+
     /// Re-reads the geometry of the game window and finds it again if it was recreated.
     pub fn game(&mut self) -> Result<&GameWindow> {
         let known_alive = match &self.game {
@@ -226,11 +232,33 @@ impl Host {
     /// and KDE's "prevent empty clipboard" feature can otherwise hand back the previous content
     /// instead of the item text.
     pub fn capture_item_text(&mut self, options: &CaptureOptions) -> Result<CapturedItem> {
-        let game_id = self.game()?.id;
-
-        if !game::is_focused(&self.conn, self.root, game_id)? {
-            return Err(Error::GameNotFocused);
+        let mut active = None;
+        if let Some(current) = &self.game
+            && game::exists(&self.conn, current.id).unwrap_or(false)
+            && game::is_focused(&self.conn, self.root, current.id).unwrap_or(false)
+        {
+            active = Some(current.clone());
         }
+        // Re-scan if the remembered window is gone or unfocused so switching between PoE 1 and
+        // PoE 2 works without restarting the overlay.
+        if active.is_none() {
+            let windows = game::find_all(&self.conn, self.root)?;
+            if let Some(focused) = windows
+                .into_iter()
+                .find(|window| game::is_focused(&self.conn, self.root, window.id).unwrap_or(false))
+            {
+                self.game = Some(focused.clone());
+                active = Some(focused);
+            }
+        }
+        let active = active.ok_or_else(|| {
+            if self.game.is_some() {
+                Error::GameNotFocused
+            } else {
+                Error::GameWindowGone
+            }
+        })?;
+        let game_kind = active.game;
 
         let previous = self.read_clipboard().unwrap_or(None);
         let placeholder = format!("__PT_FORCE_EMPTY_{}", now_millis());
@@ -244,7 +272,11 @@ impl Host {
 
             let text = self.read_clipboard().unwrap_or(None).unwrap_or_default();
             if let Some(language) = detect_language(&text) {
-                break Some(CapturedItem { text, language });
+                break Some(CapturedItem {
+                    text,
+                    language,
+                    game: game_kind,
+                });
             }
 
             if std::time::Instant::now() >= deadline {

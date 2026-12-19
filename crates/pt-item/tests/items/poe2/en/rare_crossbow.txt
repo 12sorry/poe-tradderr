@@ -1,0 +1,18 @@
+Item Class: Crossbows
+Rarity: Rare
+Grim Volley
+Makeshift Crossbow
+--------
+Quality: +20% (augmented)
+Physical Damage: 40-80 (augmented)
+Fire Damage: 12-28 (augmented)
+Cold Damage: 10-20 (augmented)
+Critical Hit Chance: 6.50%
+Attacks per Second: 1.60
+Reload Time: 0.75
+--------
+Sockets: S S
+--------
+Item Level: 79
+--------
++18% to Fire Resistance

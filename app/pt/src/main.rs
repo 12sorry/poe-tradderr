@@ -27,9 +27,9 @@ use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize};
 use iced_exwlshell::settings::LayerShellSettings;
 use iced_exwlshell::to_layer_message;
 use lang::Lang;
-use pt_data::Data;
+use pt_data::{Data, Game};
 use pt_host::hotkey::{Combo, Hotkeys};
-use pt_host::{CaptureOptions, CapturedItem, Host};
+use pt_host::{CaptureOptions, CapturedItem, GameKind, Host};
 use pt_item::Item;
 use pt_trade::{
     BulkOutcome, PropertyChoice, PropertyKind, PseudoChoice, SearchOutcome, StatChoice,
@@ -87,9 +87,42 @@ fn panel_extent(visible: bool, height: i32) -> PanelExtent {
     }
 }
 
+fn host_game_to_data(game: GameKind) -> Game {
+    match game {
+        GameKind::Poe1 => Game::Poe1,
+        GameKind::Poe2 => Game::Poe2,
+    }
+}
+
+/// Parses optional `--game poe1|poe2` anywhere after the subcommand flag, returning the remaining
+/// positional arguments and the selected game (defaulting to `PT_GAME` or PoE 1).
+fn parse_game_flag(args: &[String]) -> anyhow::Result<(Game, Vec<String>)> {
+    let mut game = match std::env::var("PT_GAME") {
+        Ok(value) if !value.trim().is_empty() => Game::parse_str(&value)
+            .ok_or_else(|| anyhow::anyhow!("unknown PT_GAME {value:?}; expected poe1 or poe2"))?,
+        _ => Game::Poe1,
+    };
+    let mut rest = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--game" {
+            let value = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("--game needs a value (poe1 or poe2)"))?;
+            game = Game::parse_str(value).ok_or_else(|| {
+                anyhow::anyhow!("unknown --game {value:?}; expected poe1 or poe2")
+            })?;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((game, rest))
+}
+
 /// `--preview` hands the panel an item from a file and the language it was written in.
 #[derive(Clone)]
 struct Preview {
+    game: Game,
     data: Arc<Data>,
     item: Item,
     lang: String,
@@ -159,19 +192,22 @@ fn main() -> anyhow::Result<()> {
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-/// `--preview <file> [lang]`: the panel with the item from a file, without the game.
+/// `--preview <file> [lang] [--game poe1|poe2]`: the panel with the item from a file, without the
+/// game.
 ///
 /// This is the layout workbench: it shows the filters, the wrapping and the trade listings for a
 /// real capture without needing the game focused, and it runs next to a normal copy.
 fn preview_item(args: &[String]) -> anyhow::Result<Preview> {
-    let Some(path) = args.get(1) else {
-        anyhow::bail!("usage: poetradderr --preview <item.txt> [lang]");
+    let (game, rest) = parse_game_flag(&args[1..])?;
+    let Some(path) = rest.first() else {
+        anyhow::bail!("usage: poetradderr --preview <item.txt> [lang] [--game poe1|poe2]");
     };
-    let lang = args.get(2).map(String::as_str).unwrap_or("en");
+    let lang = rest.get(1).map(String::as_str).unwrap_or("en");
     let text = std::fs::read_to_string(path)?;
-    let data = game_data(lang).map_err(anyhow::Error::msg)?;
+    let data = game_data(game, lang).map_err(anyhow::Error::msg)?;
     let item = pt_item::parse(&text, &data).map_err(anyhow::Error::msg)?;
     Ok(Preview {
+        game,
         data,
         item,
         lang: lang.to_owned(),
@@ -202,12 +238,14 @@ fn run_headless(args: &[String]) -> anyhow::Result<()> {
     }
 
     let captured = host.capture_item_text(&CaptureOptions::default())?;
+    let game = host_game_to_data(captured.game);
     println!(
-        "captured {} bytes, client language {}",
+        "captured {} bytes, game {}, client language {}",
         captured.text.len(),
+        game.label(),
         captured.language
     );
-    match parse_item(&captured.text, captured.language) {
+    match parse_item(game, &captured.text, captured.language) {
         Ok(item) => print_item(&item),
         Err(error) => println!("parsed: {error}"),
     }
@@ -216,33 +254,37 @@ fn run_headless(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--parse <file> [lang]`: parses item text from disk, no game and no X11 needed.
+/// `--parse <file> [lang] [--game poe1|poe2]`: parses item text from disk, no game and no X11
+/// needed.
 fn run_parse(args: &[String]) -> anyhow::Result<()> {
-    let Some(path) = args.get(1) else {
-        anyhow::bail!("usage: poetradderr --parse <item.txt> [lang]");
+    let (game, rest) = parse_game_flag(&args[1..])?;
+    let Some(path) = rest.first() else {
+        anyhow::bail!("usage: poetradderr --parse <item.txt> [lang] [--game poe1|poe2]");
     };
-    let lang = args.get(2).map(String::as_str).unwrap_or("en");
+    let lang = rest.get(1).map(String::as_str).unwrap_or("en");
     let text = std::fs::read_to_string(path)?;
-    let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
+    let item = parse_item(game, &text, lang).map_err(anyhow::Error::msg)?;
     print_item(&item);
     Ok(())
 }
 
-/// `--price <file> [lang]`: parses item text from disk and runs a real trade search.
+/// `--price <file> [lang] [--game poe1|poe2]`: parses item text from disk and runs a real trade
+/// search.
 ///
 /// This is the whole price check without the overlay, which makes it the fastest way to see the
 /// query the panel would send and what the trade site answers.
 fn run_price(args: &[String]) -> anyhow::Result<()> {
-    let Some(path) = args.get(1) else {
-        anyhow::bail!("usage: poetradderr --price <item.txt> [lang]");
+    let (game, rest) = parse_game_flag(&args[1..])?;
+    let Some(path) = rest.first() else {
+        anyhow::bail!("usage: poetradderr --price <item.txt> [lang] [--game poe1|poe2]");
     };
-    let lang = args.get(2).map(String::as_str).unwrap_or("en");
+    let lang = rest.get(1).map(String::as_str).unwrap_or("en");
     let text = std::fs::read_to_string(path)?;
-    let item = parse_item(&text, lang).map_err(anyhow::Error::msg)?;
+    let item = parse_item(game, &text, lang).map_err(anyhow::Error::msg)?;
     print_item(&item);
 
     let client = pt_trade::Client::new();
-    let league = search_league(&client).map_err(anyhow::Error::msg)?;
+    let league = search_league(&client, game).map_err(anyhow::Error::msg)?;
 
     // A stackable is answered by the exchange, where a listing has two sides instead of a price.
     if let Some(exchange) = pt_trade::build_exchange_request(&item) {
@@ -270,15 +312,15 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let data = game_data(lang).map_err(anyhow::Error::msg)?;
+    let data = game_data(game, lang).map_err(anyhow::Error::msg)?;
     let request = pt_trade::build_query(&item, &league, &data);
     println!("--- query ---");
     println!("{}", request.to_pretty_json()?);
 
     let outcome = client
-        .price_check(&league, &request)
+        .price_check_for(game, &league, &request)
         .map_err(anyhow::Error::msg)?;
-    println!("--- {} ---", outcome.league);
+    println!("--- {} ({}) ---", outcome.league, game.label());
     for (index, listing) in outcome.listings.iter().enumerate() {
         println!(
             "{:>2}. {:<16} {}",
@@ -288,27 +330,35 @@ fn run_price(args: &[String]) -> anyhow::Result<()> {
         );
     }
     println!("{} listings of {}", outcome.listings.len(), outcome.total);
-    match client.chaos_per_divine(&league) {
-        Ok(rate) => {
-            println!("rate       {} chaos per divine", amount_text(rate));
-            println!(
-                "median     {}",
-                median_text(&Lang::english(), &outcome, Some(rate))
-            );
+    if game == Game::Poe1 {
+        match client.chaos_per_divine(&league) {
+            Ok(rate) => {
+                println!("rate       {} chaos per divine", amount_text(rate));
+                println!(
+                    "median     {}",
+                    median_text(&Lang::english(), &outcome, Some(rate))
+                );
+            }
+            Err(error) => {
+                println!("rate       unavailable: {error}");
+                println!(
+                    "median     {}",
+                    median_text(&Lang::english(), &outcome, None)
+                );
+            }
         }
-        Err(error) => {
-            println!("rate       unavailable: {error}");
-            println!(
-                "median     {}",
-                median_text(&Lang::english(), &outcome, None)
-            );
-        }
+    } else {
+        println!(
+            "median     {}",
+            median_text(&Lang::english(), &outcome, None)
+        );
     }
     println!("{}", outcome.url);
     Ok(())
 }
 
 fn print_item(item: &Item) {
+    println!("game       {}", item.game.label());
     println!("name       {}", item.name);
     println!("base       {}", item.base_type.as_deref().unwrap_or("-"));
     println!("rarity     {:?}", item.rarity);
@@ -341,28 +391,34 @@ fn print_item(item: &Item) {
     }
 }
 
-/// The game data is loaded once per client language, because the player can switch languages.
-static GAME_DATA: OnceLock<Mutex<HashMap<String, Arc<Data>>>> = OnceLock::new();
+type DataCache = HashMap<(Game, String), Arc<Data>>;
 
-/// Parses item text in the client language it was copied in.
-fn parse_item(text: &str, lang: &str) -> Result<Item, String> {
-    let data = game_data(lang)?;
+/// The game data is loaded once per `(game, client language)`.
+static GAME_DATA: OnceLock<Mutex<DataCache>> = OnceLock::new();
+
+/// Parses item text for `game` in the client language it was copied in.
+fn parse_item(game: Game, text: &str, lang: &str) -> Result<Item, String> {
+    let data = game_data(game, lang)?;
     pt_item::parse(text, &data).map_err(|error| error.to_string())
 }
 
-fn game_data(lang: &str) -> Result<Arc<Data>, String> {
+fn game_data(game: Game, lang: &str) -> Result<Arc<Data>, String> {
     let cache = GAME_DATA.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(data) = cache.get(lang) {
+    let key = (game, lang.to_owned());
+    if let Some(data) = cache.get(&key) {
         return Ok(Arc::clone(data));
     }
 
     let root = data_root();
-    let data = Arc::new(
-        Data::load(&root, lang)
-            .map_err(|error| format!("cannot load game data from {}: {error}", root.display()))?,
-    );
-    cache.insert(lang.to_owned(), Arc::clone(&data));
+    let data = Arc::new(Data::load_for(&root, game, lang).map_err(|error| {
+        format!(
+            "cannot load {} data from {}: {error}",
+            game.label(),
+            root.display()
+        )
+    })?);
+    cache.insert(key, Arc::clone(&data));
     Ok(data)
 }
 
@@ -427,17 +483,19 @@ fn xdg_data_home() -> Option<PathBuf> {
 }
 
 fn has_snapshot(dir: &Path) -> bool {
-    dir.join("en/items.ndjson").exists()
+    dir.join("poe1/en/items.ndjson").exists()
+        || dir.join("poe2/en/items.ndjson").exists()
+        || dir.join("en/items.ndjson").exists()
 }
 
-/// The league every price check searches: `PT_LEAGUE` if the player set it, otherwise the current
-/// challenge league, looked up once per run and then kept.
+/// The league every price check searches per game: `PT_LEAGUE` if the player set it, otherwise the
+/// current challenge league, looked up once per run and then kept.
 ///
 /// The trade site organizes listings per league and a league only changes when a new one launches,
-/// so re-reading `/api/leagues` before every price check would buy nothing.
-static TRADE_LEAGUE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// so re-reading the league list before every price check would buy nothing.
+static TRADE_LEAGUE: OnceLock<Mutex<HashMap<Game, String>>> = OnceLock::new();
 
-fn search_league(client: &pt_trade::Client) -> Result<String, String> {
+fn search_league(client: &pt_trade::Client, game: Game) -> Result<String, String> {
     if let Some(league) = std::env::var_os("PT_LEAGUE") {
         let league = league.to_string_lossy().trim().to_owned();
         if !league.is_empty() {
@@ -445,15 +503,17 @@ fn search_league(client: &pt_trade::Client) -> Result<String, String> {
         }
     }
 
-    let cache = TRADE_LEAGUE.get_or_init(|| Mutex::new(None));
+    let cache = TRADE_LEAGUE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(league) = cache.as_ref() {
+    if let Some(league) = cache.get(&game) {
         return Ok(league.clone());
     }
 
-    let league = client.default_league().map_err(|error| error.to_string())?;
-    tracing::info!(%league, "price checks search this league");
-    *cache = Some(league.clone());
+    let league = client
+        .default_league_for(game)
+        .map_err(|error| error.to_string())?;
+    tracing::info!(game = %game.label(), %league, "price checks search this league");
+    cache.insert(game, league.clone());
     Ok(league)
 }
 
@@ -561,6 +621,7 @@ const SEMIBOLD: Font = Font {
 const MONO: Font = Font::MONOSPACE;
 
 struct App {
+    game: Game,
     host: Option<Arc<Mutex<Host>>>,
     /// X display the hotkey listener watches. It is primed from `$DISPLAY`/the X sockets at start,
     /// before the game is found, because raw XInput2 events do not need the game window: waiting
@@ -725,9 +786,10 @@ impl App {
             (None, Some(preview)) => &preview.lang,
             (None, None) => "en",
         };
-        let lang = lang::cached(tag);
+        let initial_game = preview.as_ref().map(|p| p.game).unwrap_or(Game::Poe1);
+        let lang = lang::cached_for(initial_game, tag);
         lang::set_current(lang.clone());
-        tracing::info!(language = %tag, "panel language");
+        tracing::info!(game = %initial_game.label(), language = %tag, "panel language");
         // The hotkey listener is started before the game is found: it only needs an X display, and
         // starting it late is what left `Ctrl+D` dead when the overlay came up first (P0-3).
         let display = if preview.is_none() {
@@ -736,6 +798,7 @@ impl App {
             None
         };
         let mut app = Self {
+            game: initial_game,
             host: None,
             display,
             connection_error: None,
@@ -912,12 +975,14 @@ impl App {
                 let _ = reports.try_send(Message::TradeNotice(search, notice));
             };
             let rate_client = client.clone();
+            let item_game = item.game;
             let result = price_check(client, item, choices, properties, pseudo, lang, notice).await;
             // The answer goes to the panel first: the rate only changes how the median line reads,
             // so a slow or refused exchange must not hold the price back.
             let league = result.as_ref().ok().map(|outcome| outcome.league.clone());
             let _ = output.send(Message::Searched(search, result)).await;
-            if let Some(league) = league
+            if item_game == Game::Poe1
+                && let Some(league) = league
                 && rate_check(rate_client, league).await.is_some()
             {
                 let _ = output.send(Message::Rate).await;
@@ -1063,6 +1128,9 @@ impl App {
                 match result {
                     Ok(host) => {
                         self.display = Some(host.display().to_owned());
+                        if let Some(kind) = host.game_kind() {
+                            self.game = host_game_to_data(kind);
+                        }
                         self.connection_error = None;
                         // This message is the only owner of the connection.
                         let host =
@@ -1093,13 +1161,16 @@ impl App {
                 self.busy = false;
                 match result {
                     Ok(captured) => {
+                        let game = host_game_to_data(captured.item.game);
+                        let game_changed = self.game != game;
+                        self.game = game;
                         let language = captured.item.language;
                         // The item text names the client language, so the panel's chrome can speak
                         // it too — unless the player pinned a language with `PT_LANG`.
                         if !self.lang_forced {
-                            let lang = lang::cached(language);
-                            if lang.code() != self.lang.code() {
-                                tracing::info!(language, "panel follows the client language");
+                            let lang = lang::cached_for(game, language);
+                            if game_changed || lang.code() != self.lang.code() {
+                                tracing::info!(game = %game.label(), language, "panel follows the client language");
                                 self.lang = lang;
                                 lang::set_current(self.lang.clone());
                             }
@@ -1110,7 +1181,7 @@ impl App {
                             Err(error) => Some(error.clone()),
                         };
                         if let Ok(item) = &parsed
-                            && let Ok(data) = game_data(language)
+                            && let Ok(data) = game_data(game, language)
                         {
                             let (stats, pseudo) = pt_trade::default_choices(item, &data);
                             self.filters = filter_rows(item, stats, &pseudo, &self.lang);
@@ -1539,7 +1610,9 @@ impl App {
             ]
             .spacing(3)
             .width(Length::Fill),
-            text("Poe Traderr").size(9).color(DIM),
+            text(format!("Poe Traderr · {}", self.game.label()))
+                .size(9)
+                .color(DIM),
         ]
         .spacing(10)
         .align_y(iced::Alignment::Start)
@@ -2533,7 +2606,8 @@ async fn capture(host: Arc<Mutex<Host>>) -> Result<CaptureResult, String> {
         let item = lock(&host)
             .capture_item_text(&CaptureOptions::default())
             .map_err(|error| error.to_string())?;
-        let parsed = parse_item_caught(&item.text, item.language);
+        let game = host_game_to_data(item.game);
+        let parsed = parse_item_caught(game, &item.text, item.language);
         Ok(CaptureResult { item, parsed })
     })
     .await
@@ -2545,9 +2619,11 @@ async fn capture(host: Arc<Mutex<Host>>) -> Result<CaptureResult, String> {
 /// The parser reads a string that came from the outside world, so it must not panic (and its tests
 /// cover that). `catch_unwind` is the cheap second line: a panic here kills the whole overlay,
 /// while an error only shows as "could not parse" in the panel.
-fn parse_item_caught(text: &str, lang: &str) -> Result<Item, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_item(text, lang)))
-        .unwrap_or_else(|_| Err(String::from("the item text could not be parsed")))
+fn parse_item_caught(game: Game, text: &str, lang: &str) -> Result<Item, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        parse_item(game, text, lang)
+    }))
+    .unwrap_or_else(|_| Err(String::from("the item text could not be parsed")))
 }
 
 /// Says whether the connected host still sees the game window, off the UI thread.
@@ -2568,10 +2644,11 @@ async fn price_check(
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
-        let league = search_league(&client)?;
+        let game = item.game;
+        let league = search_league(&client, game)?;
         let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo);
         client
-            .price_check_notified(&league, &request, &mut notice)
+            .price_check_notified_for(game, &league, &request, &mut notice)
             .map_err(|error| error_text(&error, &lang))
     })
     .await
@@ -2586,7 +2663,7 @@ async fn bulk_check(
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<BulkOutcome, String> {
     run_blocking(move || {
-        let league = search_league(&client)?;
+        let league = search_league(&client, Game::Poe1)?;
         client
             .exchange_notified(&league, &request, &mut notice)
             .map_err(|error| error_text(&error, &lang))

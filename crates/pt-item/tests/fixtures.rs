@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pt_data::Data;
+use pt_data::{Data, Game, snapshot_dir};
 use pt_item::{Corruption, Influence, Item, ModifierType, ParseError, Rarity, Sockets, StackSize};
 
 fn data_root() -> PathBuf {
@@ -33,21 +33,39 @@ fn data_is_required() -> bool {
     std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some()
 }
 
-/// Loads the game data for `lang`, skipping the test when the gitignored snapshot is absent.
-fn data(lang: &str) -> Option<Data> {
+/// Loads the game data for `game` and `lang`, skipping the test when the gitignored snapshot is
+/// absent.
+fn data_for(game: Game, lang: &str) -> Option<Data> {
     let root = data_root();
-    if !root.join(lang).join("items.ndjson").exists() {
+    let dir = snapshot_dir(&root, game, lang);
+    if !dir.join("items.ndjson").exists() {
         if data_is_required() {
             panic!(
-                "the game data for {lang} is missing under {}; run `cargo data-sync` \
+                "the {game} game data for {lang} is missing under {}; run `cargo data-sync` \
                  (PT_REQUIRE_DATA is set, so a skip is a failure)",
                 root.display()
             );
         }
-        eprintln!("SKIPPED: no game data for {lang}, run `cargo data-sync`");
+        eprintln!("SKIPPED: no {game} game data for {lang}, run `cargo data-sync`");
         return None;
     }
-    Some(Data::load(root, lang).expect("the snapshot loads"))
+    Some(Data::load_for(root, game, lang).expect("the snapshot loads"))
+}
+
+fn parse_poe2(lang: &str, name: &str) -> Option<Item> {
+    let data = data_for(Game::Poe2, lang)?;
+    let path = items_root().join("poe2").join(lang).join(name);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("cannot read {}: {error}", path.display());
+    });
+    Some(pt_item::parse(&text, &data).unwrap_or_else(|error| {
+        panic!("{} does not parse: {error}", path.display());
+    }))
+}
+
+/// Loads the game data for `lang`, skipping the test when the gitignored snapshot is absent.
+fn data(lang: &str) -> Option<Data> {
+    data_for(Game::Poe1, lang)
 }
 
 fn parse(lang: &str, name: &str) -> Option<Item> {
@@ -414,4 +432,104 @@ fn armour_and_weapon_properties_are_parsed() {
     assert_eq!(axe.properties.attack_speed, Some(1.5));
     assert_eq!(axe.properties.crit_chance, Some(5.0));
     assert_eq!(axe.properties.armour, None);
+}
+
+#[test]
+fn poe2_rare_armour_reads_rune_fractured_desecrated_and_spirit() {
+    let Some(item) = parse_poe2("en", "rare_armour.txt") else {
+        return;
+    };
+    assert_eq!(item.game, Game::Poe2);
+    assert_eq!(item.rarity, Some(Rarity::Rare));
+    assert_eq!(item.base_type.as_deref(), Some("Chain Vestments"));
+    assert_eq!(item.category.as_deref(), Some("Body Armour"));
+    assert_eq!(item.properties.armour, Some(420.0));
+    assert_eq!(item.properties.energy_shield, Some(120.0));
+    assert_eq!(item.properties.spirit, Some(45.0));
+    assert_eq!(item.rune_sockets, Some(2));
+    assert_eq!(item.item_level, Some(82));
+    assert_eq!(item.quality, Some(20));
+
+    let kinds: Vec<(ModifierType, &str)> = item
+        .mods
+        .iter()
+        .flat_map(|m| m.stats.iter().map(move |s| (m.kind, s.stat.as_str())))
+        .collect();
+    assert!(
+        kinds.contains(&(
+            ModifierType::Rune,
+            "#% increased Armour, Evasion and Energy Shield"
+        )),
+        "rune mod missing: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(ModifierType::Fractured, "# to maximum Life")),
+        "fractured mod missing: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(ModifierType::Desecrated, "#% to Fire Resistance")),
+        "desecrated mod missing: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(ModifierType::Explicit, "#% to Cold Resistance")),
+        "explicit cold res missing: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(ModifierType::Explicit, "#% to Lightning Resistance")),
+        "explicit lightning res missing: {kinds:?}"
+    );
+}
+
+#[test]
+fn poe2_crossbow_sums_separate_elemental_damage_lines_and_reload_time() {
+    let Some(item) = parse_poe2("en", "rare_crossbow.txt") else {
+        return;
+    };
+    assert_eq!(item.game, Game::Poe2);
+    assert_eq!(item.category.as_deref(), Some("Crossbow"));
+    // 40-80 averages to 60; 12-28 (20) + 10-20 (15) = 35 elemental damage.
+    assert_eq!(item.properties.physical_damage, Some(60.0));
+    assert_eq!(item.properties.elemental_damage, Some(35.0));
+    assert_eq!(item.properties.attack_speed, Some(1.6));
+    assert_eq!(item.properties.crit_chance, Some(6.5));
+    assert_eq!(item.properties.reload_time, Some(0.75));
+    assert_eq!(item.rune_sockets, Some(2));
+}
+
+#[test]
+fn poe2_unique_waystone_gem_and_russian_ring() {
+    let Some(belt) = parse_poe2("en", "unique_belt.txt") else {
+        return;
+    };
+    assert_eq!(belt.rarity, Some(Rarity::Unique));
+    assert_eq!(belt.info.ref_name, "Headhunter");
+    assert_eq!(belt.category.as_deref(), Some("Belt"));
+    assert_eq!(belt.charm_slots, Some(3));
+
+    let Some(waystone) = parse_poe2("en", "waystone.txt") else {
+        return;
+    };
+    assert_eq!(waystone.waystone_tier, Some(15));
+    assert_eq!(waystone.category.as_deref(), Some("Map"));
+
+    let Some(gem) = parse_poe2("en", "skill_gem.txt") else {
+        return;
+    };
+    assert_eq!(gem.category.as_deref(), Some("Active Skill Gem"));
+    assert_eq!(gem.gem_level, Some(20));
+    assert_eq!(gem.quality, Some(20));
+    assert_eq!(gem.gem_sockets, Some(5));
+
+    let Some(ru_ring) = parse_poe2("ru", "rare_ring.txt") else {
+        return;
+    };
+    assert_eq!(ru_ring.info.ref_name, "Gold Ring");
+    assert_eq!(ru_ring.category.as_deref(), Some("Ring"));
+    let stats: Vec<&str> = ru_ring
+        .mods
+        .iter()
+        .flat_map(|m| m.stats.iter().map(|s| s.stat.as_str()))
+        .collect();
+    assert!(stats.contains(&"# to maximum Life"), "stats: {stats:?}");
+    assert!(stats.contains(&"#% to Fire Resistance"), "stats: {stats:?}");
 }

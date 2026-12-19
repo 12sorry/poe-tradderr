@@ -25,6 +25,10 @@ pub enum ModifierType {
     Scourge,
     Crafted,
     Fractured,
+    Rune,
+    Desecrated,
+    Sanctum,
+    Skill,
     Veiled,
 }
 
@@ -37,6 +41,10 @@ impl ModifierType {
             ModifierType::Scourge => "scourge",
             ModifierType::Crafted => "crafted",
             ModifierType::Fractured => "fractured",
+            ModifierType::Rune => "rune",
+            ModifierType::Desecrated => "desecrated",
+            ModifierType::Sanctum => "sanctum",
+            ModifierType::Skill => "skill",
             // The trade site has no veiled ids; a veiled modifier is searched as an explicit one
             // once it is unveiled, and is skipped while it is still veiled.
             ModifierType::Veiled => "veiled",
@@ -53,6 +61,27 @@ impl ModifierType {
             _ => None,
         }
     }
+}
+
+/// Strips a known client modifier suffix (` (rune)`, ` (desecrated)`, ` (implicit)`, …) from a
+/// single line. Longer suffixes are checked first so ` (added rune)` wins over ` (rune)`.
+pub(crate) fn strip_line_suffix(line: &str) -> (Option<ModifierType>, &str) {
+    const SUFFIXES: [(&str, ModifierType); 8] = [
+        (" (added rune)", ModifierType::Rune),
+        (" (rune)", ModifierType::Rune),
+        (" (desecrated)", ModifierType::Desecrated),
+        (" (fractured)", ModifierType::Fractured),
+        (" (crafted)", ModifierType::Crafted),
+        (" (implicit)", ModifierType::Implicit),
+        (" (enchant)", ModifierType::Enchant),
+        (" (scourge)", ModifierType::Scourge),
+    ];
+    for (suffix, kind) in SUFFIXES {
+        if let Some(stripped) = line.strip_suffix(suffix) {
+            return (Some(kind), stripped);
+        }
+    }
+    (None, line)
 }
 
 /// The numeric reading of a matched line.
@@ -135,12 +164,102 @@ pub fn match_modifiers(
     (kind, stats, unknown)
 }
 
+/// PoE 2 modifier section matching.
+///
+/// Unlike PoE 1, a PoE 2 item can mix `(fractured)`, `(desecrated)`, and explicit lines in the
+/// same section, while `(enchant)`, `(scourge)`, `(rune)`, `(added rune)`, and `Grants Skill:`
+/// apply to the entire section.
+pub fn match_modifiers_poe2(
+    section: &[String],
+    data: &Data,
+    category: Option<&str>,
+    rarity: Option<&str>,
+    ref_name: Option<&str>,
+) -> Vec<Modifier> {
+    let grants_skill = data.strings().text("GRANTS_SKILL").ok();
+    let section_kind = section.iter().find_map(|line| {
+        if line.ends_with(" (enchant)") {
+            Some(ModifierType::Enchant)
+        } else if line.ends_with(" (scourge)") {
+            Some(ModifierType::Scourge)
+        } else if line.ends_with(" (added rune)") || line.ends_with(" (rune)") {
+            Some(ModifierType::Rune)
+        } else if grants_skill.is_some_and(|prefix| line.starts_with(prefix)) {
+            Some(ModifierType::Skill)
+        } else {
+            None
+        }
+    });
+
+    if let Some(kind) = section_kind {
+        let lines: Vec<String> = section
+            .iter()
+            .map(|line| strip_line_suffix(line).1.to_owned())
+            .collect();
+        let (stats, unknown) = match_lines_with(&lines, kind, data, category, rarity, ref_name);
+        if stats.is_empty() {
+            return Vec::new();
+        }
+        return vec![Modifier {
+            kind,
+            stats,
+            unknown,
+        }];
+    }
+
+    let default_kind = if category == Some("Relic") {
+        ModifierType::Sanctum
+    } else {
+        ModifierType::Explicit
+    };
+
+    // Group consecutive lines with the same modifier type so multi-line stats still match across
+    // line breaks while mixed `(fractured)` / `(desecrated)` / explicit lines keep their ids.
+    let mut groups: Vec<(ModifierType, Vec<String>)> = Vec::new();
+    for line in section {
+        let (detected, stripped) = strip_line_suffix(line);
+        let kind = detected.unwrap_or(default_kind);
+        if let Some((last_kind, lines)) = groups.last_mut()
+            && *last_kind == kind
+        {
+            lines.push(stripped.to_owned());
+        } else {
+            groups.push((kind, vec![stripped.to_owned()]));
+        }
+    }
+
+    let mut out = Vec::new();
+    for (kind, lines) in groups {
+        let (stats, unknown) = match_lines_with(&lines, kind, data, category, rarity, ref_name);
+        if !stats.is_empty() {
+            out.push(Modifier {
+                kind,
+                stats,
+                unknown,
+            });
+        }
+    }
+    out
+}
+
 /// Matches lines whose modifier type is already known, which is how an advanced header is read.
 pub fn match_lines(
     lines: &[String],
     kind: ModifierType,
     data: &Data,
     category: Option<&str>,
+) -> (Vec<MatchedStat>, Vec<String>) {
+    match_lines_with(lines, kind, data, category, None, None)
+}
+
+/// Like [`match_lines`], carrying optional item rarity and `refName` for PoE 2 stat resolvers.
+pub fn match_lines_with(
+    lines: &[String],
+    kind: ModifierType,
+    data: &Data,
+    category: Option<&str>,
+    rarity: Option<&str>,
+    ref_name: Option<&str>,
 ) -> (Vec<MatchedStat>, Vec<String>) {
     let mut stats = Vec::new();
     let mut unknown = Vec::new();
@@ -176,7 +295,9 @@ pub fn match_lines(
                 unscalable = true;
             }
 
-            if let Some(found) = try_parse(&text, unscalable, kind, data, category) {
+            if let Some(found) =
+                try_parse_with(&text, unscalable, kind, data, category, rarity, ref_name)
+            {
                 matched = Some((found, end));
                 break;
             }
@@ -244,13 +365,28 @@ pub fn try_parse(
     data: &Data,
     category: Option<&str>,
 ) -> Option<MatchedStat> {
+    try_parse_with(line, unscalable, kind, data, category, None, None)
+}
+
+/// Like [`try_parse`], carrying optional item rarity and `refName` for PoE 2 stat resolvers.
+pub fn try_parse_with(
+    line: &str,
+    unscalable: bool,
+    kind: ModifierType,
+    data: &Data,
+    category: Option<&str>,
+    rarity: Option<&str>,
+    ref_name: Option<&str>,
+) -> Option<MatchedStat> {
     for (candidate, numbers) in placeholders(line) {
         let roll = if numbers.len() == 1 {
             Some(numbers[0].roll)
         } else {
             None
         };
-        let Some(found) = data.resolve(&candidate, kind.as_str(), category, roll) else {
+        let Some(found) =
+            data.resolve_with(&candidate, kind.as_str(), category, rarity, ref_name, roll)
+        else {
             continue;
         };
         if !found.trade.ids.contains_key(kind.as_str()) {

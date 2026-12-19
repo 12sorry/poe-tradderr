@@ -17,7 +17,7 @@ pub mod stats;
 
 use std::fmt;
 
-use pt_data::{BaseType, ClientStrings, Data};
+use pt_data::{BaseType, ClientStrings, Data, Game};
 
 pub use stats::{MatchedStat, Modifier, ModifierType, Roll};
 
@@ -101,6 +101,10 @@ pub struct Properties {
     pub attack_speed: Option<f64>,
     /// Critical strike chance, in percent.
     pub crit_chance: Option<f64>,
+    /// PoE 2 base spirit (sceptres, body armours, amulets, etc.).
+    pub spirit: Option<f64>,
+    /// PoE 2 crossbow reload time, in seconds.
+    pub reload_time: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,8 @@ pub struct StackSize {
 /// A parsed item.
 #[derive(Debug, Clone)]
 pub struct Item {
+    /// Which game snapshot parsed this item (and therefore which trade API prices it).
+    pub game: Game,
     pub rarity: Option<Rarity>,
     /// Trade category, e.g. `Ring` or `Two-Handed Axe`.
     pub category: Option<String>,
@@ -132,6 +138,14 @@ pub struct Item {
     pub gem_level: Option<u32>,
     pub stack_size: Option<StackSize>,
     pub sockets: Option<Sockets>,
+    /// PoE 2 augment/rune sockets (`Sockets: S S`).
+    pub rune_sockets: Option<u8>,
+    /// PoE 2 skill gem support sockets (`Sockets: S S S`).
+    pub gem_sockets: Option<u8>,
+    /// PoE 2 waystone tier (`Waystone Tier: 15`).
+    pub waystone_tier: Option<u32>,
+    /// PoE 2 belt charm slots (`Charm Slots: 3`).
+    pub charm_slots: Option<u32>,
     pub properties: Properties,
     pub influences: Vec<Influence>,
     pub is_unidentified: bool,
@@ -141,6 +155,7 @@ pub struct Item {
     pub is_split: bool,
     pub is_synthesised: bool,
     pub is_fractured: bool,
+    pub is_sanctified: bool,
     pub is_veiled: bool,
     pub is_foil: bool,
     pub talisman_tier: Option<u32>,
@@ -237,6 +252,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
     }
 
     let mut item = Item {
+        game: data.game(),
         rarity: None,
         category: None,
         name: String::new(),
@@ -260,6 +276,10 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         gem_level: None,
         stack_size: None,
         sockets: None,
+        rune_sockets: None,
+        gem_sockets: None,
+        waystone_tier: None,
+        charm_slots: None,
         properties: Properties::default(),
         influences: Vec::new(),
         is_unidentified: false,
@@ -269,6 +289,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         is_split: false,
         is_synthesised: false,
         is_fractured: false,
+        is_sanctified: false,
         is_veiled: false,
         is_foil: false,
         talisman_tier: None,
@@ -299,10 +320,18 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
 
         // An advanced (`Ctrl+Alt+C`) section holds one header per modifier, and the header is the
         // only place that says whether the line is crafted, fractured or plain explicit.
+        let rarity_label = item.rarity.map(Rarity::label);
+        let ref_name = (!item.info.ref_name.is_empty()).then_some(item.info.ref_name.as_str());
         if let Some(groups) = advanced::split_section(section, strings) {
             for group in groups {
-                let (matched, unknown) =
-                    stats::match_lines(&group.lines, group.kind, data, item.category.as_deref());
+                let (matched, unknown) = stats::match_lines_with(
+                    &group.lines,
+                    group.kind,
+                    data,
+                    item.category.as_deref(),
+                    rarity_label,
+                    ref_name,
+                );
                 if matched.is_empty() {
                     // A line that no stat matched is still item text; the header itself is only
                     // metadata and is not shown.
@@ -314,6 +343,22 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
                         unknown,
                     });
                 }
+            }
+            continue;
+        }
+
+        if data.game() == Game::Poe2 {
+            let parsed_mods = stats::match_modifiers_poe2(
+                section,
+                data,
+                item.category.as_deref(),
+                rarity_label,
+                ref_name,
+            );
+            if parsed_mods.is_empty() {
+                leftover.push(section.clone());
+            } else {
+                mods.extend(parsed_mods);
             }
             continue;
         }
@@ -464,14 +509,38 @@ fn strip_markup(line: &str) -> String {
 
 /// Upstream `findInDatabase`: which namespace to look in depends on the item.
 fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
+    // Strip `Superior ` / `Exceptional ` prefixes or suffixes when the raw base is not found.
+    let lookup_item = |name: &str| -> Vec<&BaseType> {
+        let direct = data.item_by_name("ITEM", name);
+        if !direct.is_empty() {
+            return direct;
+        }
+        if let Some(stripped) = strip_quality_affix(name, data.strings()) {
+            let found = data.item_by_name("ITEM", stripped);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        Vec::new()
+    };
+
     let category = item.category.as_deref();
+    let is_gem = category == Some("Gem");
     let candidates: Vec<&BaseType> = match (item.rarity, category) {
         (_, Some("Divination Card")) => data.item_by_name("DIVINATION_CARD", &item.name),
         (_, Some("Captured Beast")) => data.item_by_name(
             "CAPTURED_BEAST",
             item.base_type.as_deref().unwrap_or(&item.name),
         ),
-        (_, Some("Gem")) => data.item_by_name("GEM", &item.name),
+        (_, Some("Gem")) => {
+            let gems = data.item_by_name("GEM", &item.name);
+            if !gems.is_empty() {
+                gems
+            } else {
+                // PoE 2 Uncut Skill/Support/Spirit Gems live in the `ITEM` namespace.
+                lookup_item(&item.name)
+            }
+        }
         (_, Some("Metamorph Sample")) => data.item_by_name("ITEM", &item.name),
         (Some(Rarity::Unique), _) if !item.is_unidentified => {
             data.item_by_name("UNIQUE", &item.name)
@@ -483,9 +552,9 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
                 item.base_type = magic_base_type(&item.name, data);
             }
             let name = item.base_type.clone().unwrap_or_else(|| item.name.clone());
-            data.item_by_name("ITEM", &name)
+            lookup_item(&name)
         }
-        _ => data.item_by_name("ITEM", item.base_type.as_deref().unwrap_or(&item.name)),
+        _ => lookup_item(item.base_type.as_deref().unwrap_or(&item.name)),
     };
 
     let Some(&first) = candidates.first() else {
@@ -502,7 +571,7 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
                 name: item.name.clone(),
             });
         };
-        let Some(base_ref) = data.item_by_name("ITEM", base).first().copied() else {
+        let Some(base_ref) = lookup_item(base).first().copied() else {
             return Err(ParseError::UnknownItem {
                 name: base.to_owned(),
             });
@@ -523,7 +592,12 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
 
     item.info = chosen.clone();
 
-    if item.category.is_none() {
+    if data.game() == Game::Poe2
+        && is_gem
+        && let Some(gem_category) = chosen.category()
+    {
+        item.category = Some(gem_category.to_owned());
+    } else if item.category.is_none() {
         item.category = chosen.category().map(str::to_owned).or_else(|| {
             let base = chosen.unique.as_ref()?.base.as_str();
             let base = data.item_by_ref("ITEM", base).first().copied()?;
@@ -532,6 +606,42 @@ fn resolve_base_type(item: &mut Item, data: &Data) -> Result<(), ParseError> {
     }
 
     Ok(())
+}
+
+/// Strips `ITEM_SUPERIOR` / `ITEM_EXCEPTIONAL` affixes described by `client_strings.js` without
+/// needing a regex engine. Handles both prefix (`/^(?:A|B) (.*)$/`) and suffix (`/^(.*) suffix$/`).
+fn strip_quality_affix<'a>(name: &'a str, strings: &ClientStrings) -> Option<&'a str> {
+    for key in ["ITEM_SUPERIOR", "ITEM_EXCEPTIONAL"] {
+        let Ok((source, _)) = strings.pattern(key) else {
+            continue;
+        };
+        let body = source
+            .strip_prefix('^')
+            .unwrap_or(source)
+            .strip_suffix('$')
+            .unwrap_or(source);
+        if let Some(suffix) = body.strip_prefix("(.*)")
+            && !suffix.is_empty()
+            && let Some(stripped) = name.strip_suffix(suffix)
+        {
+            return Some(stripped.trim());
+        }
+        if let Some(prefix) = body.strip_suffix("(.*)") {
+            let prefix = prefix.trim_end();
+            if let Some(inner) = prefix.strip_prefix("(?:").and_then(|s| s.strip_suffix(')')) {
+                for alt in inner.split('|') {
+                    if let Some(rest) = name.strip_prefix(alt)
+                        && let Some(stripped) = rest.strip_prefix(' ')
+                    {
+                        return Some(stripped.trim());
+                    }
+                }
+            } else if let Some(rest) = name.strip_prefix(prefix) {
+                return Some(rest.trim());
+            }
+        }
+    }
+    None
 }
 
 /// The base type inside a magic item's name.
@@ -605,10 +715,14 @@ fn parse_combat_properties(section: &[String], item: &mut Item, strings: &Client
             item.properties.energy_shield = labelled_number(line, strings, "ENERGY_SHIELD");
         }
         if item.properties.ward.is_none() {
-            item.properties.ward = labelled_number(line, strings, "TAG_WARD");
+            item.properties.ward = labelled_number(line, strings, "TAG_WARD")
+                .or_else(|| labelled_number(line, strings, "RUNIC_WARD"));
         }
         if item.properties.block.is_none() {
             item.properties.block = labelled_number(line, strings, "BLOCK_CHANCE");
+        }
+        if item.properties.spirit.is_none() {
+            item.properties.spirit = labelled_number(line, strings, "BASE_SPIRIT");
         }
         if item.properties.physical_damage.is_none() {
             item.properties.physical_damage = labelled_damage(line, strings, "PHYSICAL_DAMAGE");
@@ -616,11 +730,21 @@ fn parse_combat_properties(section: &[String], item: &mut Item, strings: &Client
         if item.properties.elemental_damage.is_none() {
             item.properties.elemental_damage = labelled_damage(line, strings, "ELEMENTAL_DAMAGE");
         }
+        // PoE 2 prints Fire / Cold / Lightning Damage on separate lines instead of one Elemental line.
+        for key in ["FIRE_DAMAGE", "COLD_DAMAGE", "LIGHTNING_DAMAGE"] {
+            if let Some(damage) = labelled_damage(line, strings, key) {
+                item.properties.elemental_damage =
+                    Some(item.properties.elemental_damage.unwrap_or(0.0) + damage);
+            }
+        }
         if item.properties.attack_speed.is_none() {
             item.properties.attack_speed = labelled_number(line, strings, "ATTACK_SPEED");
         }
         if item.properties.crit_chance.is_none() {
             item.properties.crit_chance = labelled_number(line, strings, "CRIT_CHANCE");
+        }
+        if item.properties.reload_time.is_none() {
+            item.properties.reload_time = labelled_number(line, strings, "RELOAD_SPEED");
         }
     }
 }
@@ -704,6 +828,12 @@ fn parse_property_section(section: &[String], item: &mut Item, strings: &ClientS
     if parse_item_level(section, item, strings) {
         return true;
     }
+    if parse_waystone_tier(section, item, strings) {
+        return true;
+    }
+    if parse_charm_slots(section, item, strings) {
+        return true;
+    }
     if parse_talisman_tier(first, item, strings) {
         return true;
     }
@@ -729,6 +859,32 @@ fn parse_property_section(section: &[String], item: &mut Item, strings: &ClientS
         return true;
     }
 
+    false
+}
+
+fn parse_waystone_tier(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    let Ok(prefix) = strings.text("WAYSTONE_TIER") else {
+        return false;
+    };
+    for line in section {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            item.waystone_tier = rest.trim().parse().ok();
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_charm_slots(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
+    let Ok(prefix) = strings.text("CHARM_SLOTS") else {
+        return false;
+    };
+    for line in section {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            item.charm_slots = rest.trim().parse().ok();
+            return true;
+        }
+    }
     false
 }
 
@@ -764,8 +920,15 @@ fn parse_talisman_tier(first: &str, item: &mut Item, strings: &ClientStrings) ->
     }
 }
 
+fn is_gem_category(category: Option<&str>) -> bool {
+    matches!(
+        category,
+        Some("Gem" | "Active Skill Gem" | "Support Skill Gem" | "MetaSkillGem" | "UncutSkillGem")
+    )
+}
+
 fn parse_gem(section: &[String], item: &mut Item, strings: &ClientStrings) -> bool {
-    if item.category.as_deref() != Some("Gem") {
+    if !is_gem_category(item.category.as_deref()) {
         return false;
     }
 
@@ -825,6 +988,16 @@ fn parse_sockets(first: &str, item: &mut Item, strings: &ClientStrings) -> bool 
     };
 
     let sockets = rest.trim_end();
+    if item.game == Game::Poe2 {
+        let count = sockets.matches('S').count() as u8;
+        if is_gem_category(item.category.as_deref()) {
+            item.gem_sockets = Some(count);
+        } else {
+            item.rune_sockets = Some(count);
+        }
+        return true;
+    }
+
     let white = sockets.matches('W').count();
 
     // The link layout is drawn with spaces and dashes. Everything that is not a space becomes a
@@ -845,7 +1018,11 @@ fn parse_sockets(first: &str, item: &mut Item, strings: &ClientStrings) -> bool 
 }
 
 fn parse_corruption(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
-    if first == text_of(strings, "TWICE_CORRUPTED", "Twice Corrupted") {
+    if first == text_of(strings, "TWICE_CORRUPTED", "Twice Corrupted")
+        || strings
+            .text("DOUBLE_CORRUPTED")
+            .is_ok_and(|text| first == text)
+    {
         item.corruption = Some(Corruption { twice: true });
         return true;
     }
@@ -862,7 +1039,28 @@ fn parse_corruption(first: &str, item: &mut Item, strings: &ClientStrings) -> bo
 }
 
 fn parse_unidentified(first: &str, item: &mut Item, strings: &ClientStrings) -> bool {
-    if first == text_of(strings, "UNIDENTIFIED", "Unidentified") {
+    if let Ok(text) = strings.text("UNIDENTIFIED") {
+        if first == text {
+            item.is_unidentified = true;
+            return true;
+        }
+        return false;
+    }
+    // PoE 2 stores `UNIDENTIFIED` as a regex like `/^Unidentified(?:\s*\(Tier\s*(?<tier>\d+)\))?$/`.
+    if let Ok((source, _)) = strings.pattern("UNIDENTIFIED") {
+        let word = source
+            .strip_prefix('^')
+            .unwrap_or(source)
+            .split("(?")
+            .next()
+            .unwrap_or(source)
+            .trim();
+        if !word.is_empty() && (first == word || first.starts_with(&format!("{word} "))) {
+            item.is_unidentified = true;
+            return true;
+        }
+    }
+    if first == "Unidentified" {
         item.is_unidentified = true;
         return true;
     }
@@ -906,12 +1104,14 @@ fn parse_marker(section: &[String], item: &mut Item, strings: &ClientStrings) ->
     };
     let single_line = section.len() == 1;
 
-    let markers: [(&str, &str); 5] = [
+    let markers: [(&str, &str); 7] = [
         ("MIRRORED", "Mirrored"),
         ("SPLIT", "Split"),
         ("VEILED_PREFIX", "Veiled Prefix"),
         ("VEILED_SUFFIX", "Veiled Suffix"),
         ("FOIL_UNIQUE", "Foil Unique"),
+        ("FRACTURED_ITEM", "Fractured Item"),
+        ("SANCTIFIED", "Sanctified"),
     ];
     for (key, fallback) in markers {
         if first != text_of(strings, key, fallback) {
@@ -919,6 +1119,8 @@ fn parse_marker(section: &[String], item: &mut Item, strings: &ClientStrings) ->
         }
         match key {
             "MIRRORED" => item.is_mirrored = true,
+            "FRACTURED_ITEM" => item.is_fractured = true,
+            "SANCTIFIED" => item.is_sanctified = true,
             "SPLIT" if single_line => item.is_split = true,
             "SPLIT" => return false,
             "FOIL_UNIQUE" if single_line => item.is_foil = true,
@@ -977,7 +1179,8 @@ Corrupted
 
     fn data() -> Option<Data> {
         let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
-        if !root.join("en/items.ndjson").exists() {
+        let dir = pt_data::snapshot_dir(root, Game::Poe1, "en");
+        if !dir.join("items.ndjson").exists() {
             if std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some() {
                 panic!(
                     "the game data is missing under {}; run `cargo data-sync` (the tests would \

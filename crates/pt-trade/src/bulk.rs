@@ -52,6 +52,11 @@ pub struct ExchangeSort {
 /// the item belongs here at all. Chaos and divine are quoted against each other in one direction
 /// only: offering chaos orbs for chaos orbs is not a trade.
 pub fn build_exchange_request(item: &Item) -> Option<ExchangeRequest> {
+    // PoE 2 currency moved to the in-game exchange, so `/api/trade2/exchange` is empty.
+    // A follow-up step will read PoE 2 currency rates from poe.ninja instead.
+    if item.game == pt_data::Game::Poe2 {
+        return None;
+    }
     let tag = item.info.trade_tag.as_deref()?;
     let have = match tag {
         "chaos" => vec![String::from("divine")],

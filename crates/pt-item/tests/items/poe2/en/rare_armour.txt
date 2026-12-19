@@ -1,0 +1,25 @@
+Item Class: Body Armours
+Rarity: Rare
+Storm Carapace
+Chain Vestments
+--------
+Quality: +20% (augmented)
+Armour: 420 (augmented)
+Energy Shield: 120 (augmented)
+Spirit: 45
+--------
+Requirements:
+Level: 65
+Str: 78
+Int: 78
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
++20% increased Armour, Evasion and Energy Shield (rune)
+--------
++95 to maximum Life (fractured)
++34% to Fire Resistance (desecrated)
++28% to Cold Resistance
++31% to Lightning Resistance

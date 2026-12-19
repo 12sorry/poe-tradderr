@@ -14,6 +14,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use pt_data::Game;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -246,13 +247,20 @@ impl Budget {
     }
 }
 
-/// Cloning shares the connection pool and the budget, so a price check can hand its own client to a
-/// worker thread and still be paced against every other check.
+/// Cloning shares the connection pool and the per-game rate-limit budgets, so a price check can
+/// hand its own client to a worker thread and still be paced against every other check.
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
     base: String,
-    budget: Arc<Mutex<Budget>>,
+    budgets: [Arc<Mutex<Budget>>; 2],
+}
+
+fn game_index(game: Game) -> usize {
+    match game {
+        Game::Poe1 => 0,
+        Game::Poe2 => 1,
+    }
 }
 
 impl Client {
@@ -271,14 +279,15 @@ impl Client {
         Self {
             agent: ureq::Agent::new_with_config(config),
             base: base.into(),
-            budget: Arc::default(),
+            budgets: [Arc::default(), Arc::default()],
         }
     }
 
-    /// Waits until the budget allows a request of `kind`, then charges it.
-    fn spend(&self, kind: Kind) {
+    /// Waits until the budget for `game` allows a request of `kind`, then charges it.
+    fn spend(&self, game: Game, kind: Kind) {
+        let budget = &self.budgets[game_index(game)];
         let wait = {
-            let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
             budget.reserve(kind, Instant::now())
         };
         if wait > Duration::ZERO {
@@ -288,7 +297,7 @@ impl Client {
         // requests that reserve after it: one already on its way still has to sit it out.
         loop {
             let pause = {
-                let budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+                let budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
                 budget.pause_remaining(Instant::now())
             };
             if pause == Duration::ZERO {
@@ -298,18 +307,22 @@ impl Client {
         }
     }
 
-    /// Stops every request for `wait`.
-    fn pause(&self, wait: Duration) {
-        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Stops every request for `game` for `wait`.
+    fn pause(&self, game: Game, wait: Duration) {
+        let mut budget = self.budgets[game_index(game)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         budget.pause(wait, Instant::now());
     }
 
     /// Takes the limits a response published, so the next request is paced by the real rules.
-    fn learn(&self, kind: Kind, rules: Vec<Rule>) {
+    fn learn(&self, game: Game, kind: Kind, rules: Vec<Rule>) {
         if rules.is_empty() {
             return;
         }
-        let mut budget = self.budget.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut budget = self.budgets[game_index(game)]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         budget.learn(kind, rules);
     }
 
@@ -317,16 +330,17 @@ impl Client {
     /// honour. `notice` is told before the wait starts.
     fn call<T>(
         &self,
+        game: Game,
         kind: Kind,
         notice: &mut dyn FnMut(Notice),
         mut request: impl FnMut() -> Result<(T, Vec<Rule>), Error>,
     ) -> Result<T, Error> {
         let mut retried = false;
         loop {
-            self.spend(kind);
+            self.spend(game, kind);
             let retry_after = match request() {
                 Ok((value, rules)) => {
-                    self.learn(kind, rules);
+                    self.learn(game, kind, rules);
                     return Ok(value);
                 }
                 Err(Error::RateLimited { retry_after }) => retry_after,
@@ -337,7 +351,7 @@ impl Client {
                 .filter(|wait| *wait <= MAX_RETRY_WAIT);
             match wait {
                 Some(wait) if !retried => {
-                    self.pause(wait);
+                    self.pause(game, wait);
                     notice(Notice::RateLimited {
                         wait_seconds: wait.as_secs(),
                     });
@@ -350,9 +364,17 @@ impl Client {
         }
     }
 
-    /// Picks the league to search: the current challenge league, or Standard between leagues.
+    /// Picks the PoE 1 league to search: the current challenge league, or Standard between leagues.
     pub fn default_league(&self) -> Result<String, Error> {
-        pick_league(&self.leagues()?).ok_or(Error::NoLeague)
+        self.default_league_for(Game::Poe1)
+    }
+
+    /// Picks the league to search for `game`.
+    pub fn default_league_for(&self, game: Game) -> Result<String, Error> {
+        match game {
+            Game::Poe1 => pick_league(&self.leagues()?).ok_or(Error::NoLeague),
+            Game::Poe2 => pick_poe2_league(&self.poe2_leagues()?).ok_or(Error::NoLeague),
+        }
     }
 
     fn leagues(&self) -> Result<Vec<League>, Error> {
@@ -364,20 +386,59 @@ impl Client {
         Ok(leagues)
     }
 
-    /// Runs a search and returns the first page of listing ids.
-    pub fn search(&self, league: &str, request: &SearchRequest) -> Result<SearchResult, Error> {
-        self.search_notified(league, request, &mut |_| {})
+    fn poe2_leagues(&self) -> Result<Vec<Trade2League>, Error> {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            result: Vec<Trade2League>,
+        }
+        let url = format!("{}/api/trade2/data/leagues", self.base);
+        let response = self.agent.get(&url).call()?;
+        let (wrapped, _rules): (Wrapper, _) = read_json(response)?;
+        Ok(wrapped.result)
     }
 
+    /// Runs a PoE 1 search and returns the first page of listing ids.
+    pub fn search(&self, league: &str, request: &SearchRequest) -> Result<SearchResult, Error> {
+        self.search_notified_for(Game::Poe1, league, request, &mut |_| {})
+    }
+
+    /// Runs a search for `game` and returns the first page of listing ids.
+    pub fn search_for(
+        &self,
+        game: Game,
+        league: &str,
+        request: &SearchRequest,
+    ) -> Result<SearchResult, Error> {
+        self.search_notified_for(game, league, request, &mut |_| {})
+    }
+
+    #[cfg(test)]
     fn search_notified(
         &self,
         league: &str,
         request: &SearchRequest,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<SearchResult, Error> {
-        let url = format!("{}/api/trade/search/{}", self.base, encode_segment(league));
+        self.search_notified_for(Game::Poe1, league, request, notice)
+    }
+
+    fn search_notified_for(
+        &self,
+        game: Game,
+        league: &str,
+        request: &SearchRequest,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<SearchResult, Error> {
+        let url = match game {
+            Game::Poe1 => format!("{}/api/trade/search/{}", self.base, encode_segment(league)),
+            Game::Poe2 => format!(
+                "{}/api/trade2/search/poe2/{}",
+                self.base,
+                encode_segment(league)
+            ),
+        };
         let body = serde_json::to_vec(request)?;
-        self.call(Kind::Search, notice, || {
+        self.call(game, Kind::Search, notice, || {
             let response = self
                 .agent
                 .post(&url)
@@ -387,13 +448,24 @@ impl Client {
         })
     }
 
-    /// Fetches up to ten listings at once, which is what the site allows per request.
+    /// Fetches up to ten PoE 1 listings at once, which is what the site allows per request.
     pub fn fetch(&self, query_id: &str, ids: &[String]) -> Result<Vec<Pricing>, Error> {
-        self.fetch_notified(query_id, ids, &mut |_| {})
+        self.fetch_notified_for(Game::Poe1, query_id, ids, &mut |_| {})
     }
 
-    fn fetch_notified(
+    /// Fetches up to ten listings for `game` at once.
+    pub fn fetch_for(
         &self,
+        game: Game,
+        query_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<Pricing>, Error> {
+        self.fetch_notified_for(game, query_id, ids, &mut |_| {})
+    }
+
+    fn fetch_notified_for(
+        &self,
+        game: Game,
         query_id: &str,
         ids: &[String],
         notice: &mut dyn FnMut(Notice),
@@ -406,13 +478,17 @@ impl Client {
             .map(|id| encode_segment(id))
             .collect::<Vec<_>>()
             .join(",");
+        let api_prefix = match game {
+            Game::Poe1 => "trade",
+            Game::Poe2 => "trade2",
+        };
         let url = format!(
-            "{}/api/trade/fetch/{}?query={}",
+            "{}/api/{api_prefix}/fetch/{}?query={}",
             self.base,
             joined,
             encode_segment(query_id)
         );
-        self.call(Kind::Fetch, notice, || {
+        self.call(game, Kind::Fetch, notice, || {
             let response = self.agent.get(&url).call()?;
             let (fetched, rules): (FetchResponse, _) = read_json(response)?;
             let listings = fetched
@@ -425,27 +501,48 @@ impl Client {
         })
     }
 
-    /// Convenience for the MVP: fetch the first page of a search.
+    /// Convenience for the MVP: fetch the first page of a PoE 1 search.
     pub fn price_check(
         &self,
         league: &str,
         request: &SearchRequest,
     ) -> Result<SearchOutcome, Error> {
-        self.price_check_notified(league, request, &mut |_| {})
+        self.price_check_notified_for(Game::Poe1, league, request, &mut |_| {})
     }
 
-    /// The whole price check, reporting any wait through `notice` while it is still running.
+    /// Fetch the first page of a search for `game`.
+    pub fn price_check_for(
+        &self,
+        game: Game,
+        league: &str,
+        request: &SearchRequest,
+    ) -> Result<SearchOutcome, Error> {
+        self.price_check_notified_for(game, league, request, &mut |_| {})
+    }
+
+    /// The whole PoE 1 price check, reporting any wait through `notice` while it is still running.
     pub fn price_check_notified(
         &self,
         league: &str,
         request: &SearchRequest,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<SearchOutcome, Error> {
-        let found = self.search_notified(league, request, notice)?;
+        self.price_check_notified_for(Game::Poe1, league, request, notice)
+    }
+
+    /// The whole price check for `game`, reporting any wait through `notice`.
+    pub fn price_check_notified_for(
+        &self,
+        game: Game,
+        league: &str,
+        request: &SearchRequest,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<SearchOutcome, Error> {
+        let found = self.search_notified_for(game, league, request, notice)?;
         let ids: Vec<String> = found.result.iter().take(10).cloned().collect();
-        let listings = self.fetch_notified(&found.id, &ids, notice)?;
+        let listings = self.fetch_notified_for(game, &found.id, &ids, notice)?;
         Ok(SearchOutcome {
-            url: self.search_url(league, &found.id),
+            url: self.search_url_for(game, league, &found.id),
             league: league.to_owned(),
             query_id: found.id,
             total: found.total,
@@ -471,7 +568,7 @@ impl Client {
             encode_segment(league)
         );
         let body = serde_json::to_vec(request)?;
-        let response = self.call(Kind::Exchange, notice, || {
+        let response = self.call(Game::Poe1, Kind::Exchange, notice, || {
             let response = self
                 .agent
                 .post(&url)
@@ -509,12 +606,24 @@ impl Client {
     }
 
     pub fn search_url(&self, league: &str, query_id: &str) -> String {
-        format!(
-            "{}/trade/search/{}/{}",
-            self.base,
-            encode_segment(league),
-            encode_segment(query_id)
-        )
+        self.search_url_for(Game::Poe1, league, query_id)
+    }
+
+    pub fn search_url_for(&self, game: Game, league: &str, query_id: &str) -> String {
+        match game {
+            Game::Poe1 => format!(
+                "{}/trade/search/{}/{}",
+                self.base,
+                encode_segment(league),
+                encode_segment(query_id)
+            ),
+            Game::Poe2 => format!(
+                "{}/trade2/search/poe2/{}/{}",
+                self.base,
+                encode_segment(league),
+                encode_segment(query_id)
+            ),
+        }
     }
 }
 
@@ -628,6 +737,26 @@ pub(crate) fn encode_segment(text: &str) -> String {
         }
     }
     out
+}
+
+fn pick_poe2_league(leagues: &[Trade2League]) -> Option<String> {
+    let searchable: Vec<&Trade2League> = leagues
+        .iter()
+        .filter(|league| {
+            let id = league.id.as_str();
+            !id.starts_with("HC ") && !id.contains("Hardcore") && !id.contains("SSF")
+        })
+        .collect();
+    searchable
+        .iter()
+        .find(|league| league.id != "Standard")
+        .or_else(|| searchable.first())
+        .map(|league| league.id.clone())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Trade2League {
+    id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1164,17 +1293,22 @@ mod tests {
         let client = offline_client();
         let mut attempts = 0;
         let mut notices = Vec::new();
-        let result = client.call(Kind::Search, &mut |notice| notices.push(notice), || {
-            attempts += 1;
-            if attempts == 1 {
-                // A zero wait keeps the test instant; the header path itself is the point.
-                Err(Error::RateLimited {
-                    retry_after: Some(0),
-                })
-            } else {
-                Ok((7, Vec::new()))
-            }
-        });
+        let result = client.call(
+            Game::Poe1,
+            Kind::Search,
+            &mut |notice| notices.push(notice),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    // A zero wait keeps the test instant; the header path itself is the point.
+                    Err(Error::RateLimited {
+                        retry_after: Some(0),
+                    })
+                } else {
+                    Ok((7, Vec::new()))
+                }
+            },
+        );
         assert_eq!(result.unwrap(), 7);
         assert_eq!(attempts, 2);
         assert_eq!(notices, [Notice::RateLimited { wait_seconds: 0 }]);
@@ -1186,6 +1320,7 @@ mod tests {
         let mut attempts = 0;
         let mut notices = Vec::new();
         let result = client.call(
+            Game::Poe1,
             Kind::Search,
             &mut |notice| notices.push(notice),
             || -> Result<(u32, Vec<Rule>), Error> {
@@ -1210,12 +1345,17 @@ mod tests {
         let client = offline_client();
         let mut attempts = 0;
         let mut notices = Vec::new();
-        let result = client.call(Kind::Search, &mut |notice| notices.push(notice), || {
-            attempts += 1;
-            Err::<(u32, Vec<Rule>), _>(Error::RateLimited {
-                retry_after: Some(600),
-            })
-        });
+        let result = client.call(
+            Game::Poe1,
+            Kind::Search,
+            &mut |notice| notices.push(notice),
+            || {
+                attempts += 1;
+                Err::<(u32, Vec<Rule>), _>(Error::RateLimited {
+                    retry_after: Some(600),
+                })
+            },
+        );
         // The panel shows "try again in 600 s" instead of holding the worker for ten minutes.
         assert!(matches!(
             result,
@@ -1300,5 +1440,36 @@ mod tests {
             indexed: String::new(),
         };
         assert_eq!(pricing.price().as_deref(), Some("3.50 divine"));
+    }
+
+    #[test]
+    fn picks_the_softcore_poe2_league_and_builds_trade2_urls() {
+        let leagues = vec![
+            Trade2League {
+                id: String::from("Conquerors of Wraeclast"),
+            },
+            Trade2League {
+                id: String::from("HC Conquerors of Wraeclast"),
+            },
+            Trade2League {
+                id: String::from("Standard"),
+            },
+            Trade2League {
+                id: String::from("Hardcore"),
+            },
+        ];
+        assert_eq!(
+            pick_poe2_league(&leagues).as_deref(),
+            Some("Conquerors of Wraeclast")
+        );
+        let client = Client::new();
+        assert_eq!(
+            client.search_url_for(Game::Poe2, "Conquerors of Wraeclast", "xyz"),
+            "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/xyz"
+        );
+        assert_eq!(
+            client.search_url_for(Game::Poe1, "Covens", "xyz"),
+            "https://www.pathofexile.com/trade/search/Covens/xyz"
+        );
     }
 }

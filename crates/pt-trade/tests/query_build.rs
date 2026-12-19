@@ -5,10 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
-use pt_data::Data;
+use pt_data::{Data, Game, snapshot_dir};
 use pt_item::{Item, ModifierType};
 use pt_trade::SearchRequest;
-use pt_trade::query::{build_query, build_query_full, build_query_with, category_trade_id};
+use pt_trade::query::{
+    build_query, build_query_full, build_query_with, category_trade_id, category_trade_id_for,
+};
 
 fn data_root() -> PathBuf {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")).to_owned()
@@ -22,20 +24,38 @@ fn data_is_required() -> bool {
     std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some()
 }
 
-fn data(lang: &str) -> Option<Data> {
+fn data_for(game: Game, lang: &str) -> Option<Data> {
     let root = data_root();
-    if !root.join(lang).join("items.ndjson").exists() {
+    let dir = snapshot_dir(&root, game, lang);
+    if !dir.join("items.ndjson").exists() {
         if data_is_required() {
             panic!(
-                "the game data for {lang} is missing under {}; run `cargo data-sync` \
+                "the {game} game data for {lang} is missing under {}; run `cargo data-sync` \
                  (PT_REQUIRE_DATA is set, so a skip is a failure)",
                 root.display()
             );
         }
-        eprintln!("SKIPPED: no game data for {lang}, run `cargo data-sync`");
+        eprintln!("SKIPPED: no {game} game data for {lang}, run `cargo data-sync`");
         return None;
     }
-    Some(Data::load(root, lang).expect("the snapshot loads"))
+    Some(Data::load_for(root, game, lang).expect("the snapshot loads"))
+}
+
+fn data(lang: &str) -> Option<Data> {
+    data_for(Game::Poe1, lang)
+}
+
+fn item_poe2(lang: &str, name: &str) -> Option<(Data, Item)> {
+    let data = data_for(Game::Poe2, lang)?;
+    let path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pt-item/tests/items/poe2"
+    ))
+    .join(lang)
+    .join(name);
+    let text = std::fs::read_to_string(path).expect("the fixture is committed");
+    let item = pt_item::parse(&text, &data).expect("the fixture parses");
+    Some((data, item))
 }
 
 /// The parsed fixture and the game data it was parsed with, which the query builder needs too.
@@ -654,4 +674,121 @@ fn item_level_is_an_optional_property_filter() {
     );
     let misc = &request.query.filters.groups["misc_filters"].filters;
     assert_eq!(misc["ilvl"].min, Some(82.0));
+}
+
+#[test]
+fn poe2_queries_use_equipment_filters_type_ilvl_and_charm_mapping() {
+    assert_eq!(
+        category_trade_id_for("Charm", Game::Poe1),
+        Some("azmeri.charm")
+    );
+    assert_eq!(
+        category_trade_id_for("Charm", Game::Poe2),
+        Some("flask.charm")
+    );
+    assert_eq!(
+        category_trade_id_for("Crossbow", Game::Poe2),
+        Some("weapon.crossbow")
+    );
+    assert_eq!(
+        category_trade_id_for("Active Skill Gem", Game::Poe2),
+        Some("gem.activegem")
+    );
+
+    let Some((data, armour)) = item_poe2("en", "rare_armour.txt") else {
+        return;
+    };
+    let request = build_query(&armour, "Standard", &data);
+    let equip = &request.query.filters.groups["equipment_filters"].filters;
+    assert!(equip.contains_key("ar"), "armour under equipment_filters");
+    assert!(equip.contains_key("es"), "es under equipment_filters");
+    assert!(
+        equip.contains_key("spirit"),
+        "spirit under equipment_filters"
+    );
+    assert!(!request.query.filters.groups.contains_key("armour_filters"));
+    assert_eq!(request.query.status.option, "available");
+
+    // Default query folds the fractured life and desecrated/explicit resistances into pseudo
+    // totals, while keeping the rune modifier off.
+    let ids: Vec<&str> = request
+        .query
+        .stats
+        .iter()
+        .flat_map(|g| &g.filters)
+        .map(|f| f.id.as_str())
+        .collect();
+    assert!(
+        !ids.iter().any(|id| id.starts_with("rune.")),
+        "rune starts disabled: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"pseudo.pseudo_total_elemental_resistance")
+            && ids.contains(&"pseudo.pseudo_total_life"),
+        "poe2 pseudo totals are enabled: {ids:?}"
+    );
+
+    // In default_choices, the rune modifier starts disabled.
+    let (defaults, _) = pt_trade::default_choices(&armour, &data);
+    assert!(
+        defaults
+            .iter()
+            .all(|c| { armour.mods[c.modifier].kind != ModifierType::Rune || !c.include }),
+        "rune choice must start disabled"
+    );
+
+    // Without pseudo totals, fractured & desecrated keep their own id families.
+    let raw = build_query_full(
+        &armour,
+        "Standard",
+        &pt_trade::stat_choices(&armour),
+        &pt_trade::property_choices(&armour),
+        &[],
+    );
+    let raw_ids: Vec<&str> = raw
+        .query
+        .stats
+        .iter()
+        .flat_map(|g| &g.filters)
+        .map(|f| f.id.as_str())
+        .collect();
+    assert!(
+        raw_ids.iter().any(|id| id.starts_with("fractured.")),
+        "fractured id kept: {raw_ids:?}"
+    );
+    assert!(
+        raw_ids.iter().any(|id| id.starts_with("desecrated.")),
+        "desecrated id kept: {raw_ids:?}"
+    );
+    assert!(
+        raw_ids.iter().any(|id| id.starts_with("rune.")),
+        "rune id kept when toggled on: {raw_ids:?}"
+    );
+
+    // Waystone uses map_filters.map_tier.
+    let Some((data, waystone)) = item_poe2("en", "waystone.txt") else {
+        return;
+    };
+    let req = build_query(&waystone, "Standard", &data);
+    let map = &req.query.filters.groups["map_filters"].filters;
+    assert_eq!(map["map_tier"].min, Some(15.0));
+    assert_eq!(map["map_tier"].max, Some(15.0));
+
+    // Skill gem filters gem_level, gem_sockets, and type_filters.quality.
+    let Some((data, gem)) = item_poe2("en", "skill_gem.txt") else {
+        return;
+    };
+    let req = build_query(&gem, "Standard", &data);
+    assert_eq!(
+        req.query.filters.groups["misc_filters"].filters["gem_level"].min,
+        Some(20.0)
+    );
+    assert_eq!(
+        req.query.filters.groups["misc_filters"].filters["gem_sockets"].min,
+        Some(5.0)
+    );
+    assert_eq!(
+        req.query.filters.groups["type_filters"].filters["quality"].min,
+        Some(20.0)
+    );
 }

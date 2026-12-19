@@ -141,10 +141,18 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
         data,
         "+# total maximum Life",
         Some("+# to maximum Life"),
-        |reference| match reference {
-            "+# to maximum Life" => Some(1.0),
-            reference if LIFE_ATTRIBUTES.contains(&reference) => Some(0.5),
-            _ => None,
+        |reference| {
+            let reference = reference.trim_start_matches('+');
+            if reference == "# to maximum Life" {
+                Some(1.0)
+            } else if LIFE_ATTRIBUTES
+                .iter()
+                .any(|attr| attr.trim_start_matches('+') == reference)
+            {
+                Some(0.5)
+            } else {
+                None
+            }
         },
         true,
     );
@@ -195,7 +203,10 @@ fn total(
     weight: impl Fn(&str) -> Option<f64>,
     include: bool,
 ) {
-    let Some(pseudo) = data.stat_by_ref(pseudo_ref) else {
+    let Some(pseudo) = data
+        .stat_by_ref(pseudo_ref)
+        .or_else(|| data.stat_by_ref(pseudo_ref.trim_start_matches('+')))
+    else {
         return;
     };
     let Some(id) = pseudo.filter_ids("pseudo").first() else {
@@ -207,7 +218,10 @@ fn total(
             .mods
             .iter()
             .flat_map(|modifier| &modifier.stats)
-            .any(|stat| stat.stat == required && stat.roll.is_some())
+            .any(|stat| {
+                stat.stat.trim_start_matches('+') == required.trim_start_matches('+')
+                    && stat.roll.is_some()
+            })
     {
         return;
     }
@@ -263,10 +277,12 @@ fn total(
 }
 
 /// The elements a resistance line adds, or `None` when the line is not a resistance.
+/// Leading `+` is ignored so both PoE 1 (`+#% to ...`) and PoE 2 (`#% to ...`) match.
 fn elements_of(reference: &str) -> Option<&'static [Element]> {
-    RESISTANCES
-        .iter()
-        .find_map(|(printed, elements)| (*printed == reference).then_some(*elements))
+    let reference = reference.trim_start_matches('+');
+    RESISTANCES.iter().find_map(|(printed, elements)| {
+        (printed.trim_start_matches('+') == reference).then_some(*elements)
+    })
 }
 
 /// Puts the sum into the stat's printed shape: `+#% total Elemental Resistance` becomes

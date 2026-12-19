@@ -22,11 +22,53 @@ use serde::de::DeserializeOwned;
 
 pub use client_strings::{ClientStrings, Value};
 
+/// Which Path of Exile game a snapshot, item, or trade request belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Game {
+    #[default]
+    Poe1,
+    Poe2,
+}
+
+impl Game {
+    /// Directory name under `data/`.
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Game::Poe1 => "poe1",
+            Game::Poe2 => "poe2",
+        }
+    }
+
+    /// Short human-readable label for panel chrome and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Game::Poe1 => "PoE 1",
+            Game::Poe2 => "PoE 2",
+        }
+    }
+
+    /// Parses a CLI flag or environment variable value (`poe1`, `1`, `poe2`, `2`).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "poe1" | "1" => Some(Game::Poe1),
+            "poe2" | "2" => Some(Game::Poe2),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Game {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.dir_name())
+    }
+}
+
 /// Base types, unique items, gems, areas — everything with a name the game can print.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct BaseType {
+    #[serde(default)]
     pub name: String,
-    #[serde(rename = "refName")]
+    #[serde(rename = "refName", default)]
     pub ref_name: String,
     pub namespace: String,
     #[serde(default)]
@@ -108,6 +150,30 @@ pub struct Matcher {
     pub value: Option<f64>,
 }
 
+fn deserialize_ids<'de, D>(deserializer: D) -> Result<HashMap<String, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<HashMap<String, Vec<String>>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_dp<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Dp {
+        Bool(bool),
+        Num(u32),
+    }
+
+    match Dp::deserialize(deserializer)? {
+        Dp::Bool(value) => Ok(value),
+        Dp::Num(value) => Ok(value > 0),
+    }
+}
+
 /// A stat the trade site knows about.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Stat {
@@ -117,7 +183,7 @@ pub struct Stat {
     pub better: i32,
     #[serde(default)]
     pub matchers: Vec<Matcher>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_dp")]
     pub dp: bool,
     #[serde(rename = "modFamily", default)]
     pub mod_family: Vec<String>,
@@ -142,7 +208,7 @@ pub struct Trade {
     pub inverted: bool,
     #[serde(default)]
     pub option: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ids")]
     pub ids: HashMap<String, Vec<String>>,
 }
 
@@ -158,8 +224,16 @@ pub struct StatGroup {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "strat", rename_all = "kebab-case")]
 pub enum StatGroupResolver {
-    /// Pick by item category; `null` means "any item".
+    /// Pick by item category or rarity; `null` means "any item".
     Select { test: Vec<Option<String>> },
+    /// Filter members by category (falling back to `null`), then pick the first matching line.
+    Filter { test: Vec<Option<String>> },
+    /// Pick by `(modifier_type -> category)` mapping; `null` means "any item".
+    OnlyType {
+        test: Vec<Option<HashMap<String, String>>>,
+    },
+    /// Pick by exact item `refName`; `null` means "any item".
+    WithRef { test: Vec<Option<String>> },
     /// Every member is the same stat with a different trade id, so the query ORs them.
     TrivialMerge,
     /// `percent` and `value` are two readings of one printed line.
@@ -238,6 +312,7 @@ impl std::error::Error for Error {}
 
 /// Everything the parser needs to turn item text into a structured item.
 pub struct Data {
+    game: Game,
     lang: String,
     strings: ClientStrings,
     items: Vec<BaseType>,
@@ -249,9 +324,16 @@ pub struct Data {
 }
 
 impl Data {
-    /// Reads `items.ndjson`, `stats.ndjson` and `client_strings.js` from `<root>/<lang>/`.
+    /// Reads PoE 1 `items.ndjson`, `stats.ndjson` and `client_strings.js` from `<root>/poe1/<lang>/`
+    /// (falling back to the legacy `<root>/<lang>/` layout).
     pub fn load(root: impl AsRef<Path>, lang: &str) -> Result<Self, Error> {
-        let dir = root.as_ref().join(lang);
+        Self::load_for(root, Game::Poe1, lang)
+    }
+
+    /// Reads `items.ndjson`, `stats.ndjson` and `client_strings.js` for `game` and `lang`.
+    pub fn load_for(root: impl AsRef<Path>, game: Game, lang: &str) -> Result<Self, Error> {
+        let root = root.as_ref();
+        let dir = snapshot_dir(root, game, lang);
         let items_path = dir.join("items.ndjson");
         let stats_path = dir.join("stats.ndjson");
         let strings_path = dir.join("client_strings.js");
@@ -264,10 +346,15 @@ impl Data {
 
         let strings =
             client_strings::ClientStrings::parse(&read(&strings_path)?).map_err(Error::Strings)?;
-        let items: Vec<BaseType> = read_ndjson(&items_path)?;
+        let items: Vec<BaseType> = read_ndjson::<BaseType>(&items_path)?
+            .into_iter()
+            // Exiled Exchange 2 ships a few nameless placeholder unique rows (`icon: "%NOT_FOUND%"`).
+            .filter(|item| !item.name.is_empty() && !item.ref_name.is_empty())
+            .collect();
         let stats: Vec<StatEntry> = read_ndjson(&stats_path)?;
 
         let mut data = Self {
+            game,
             lang: lang.to_owned(),
             strings,
             items,
@@ -313,6 +400,10 @@ impl Data {
                 }
             }
         }
+    }
+
+    pub fn game(&self) -> Game {
+        self.game
     }
 
     pub fn lang(&self) -> &str {
@@ -370,12 +461,32 @@ impl Data {
         category: Option<&str>,
         roll: Option<f64>,
     ) -> Option<ResolvedStat<'_>> {
+        self.resolve_with(matcher, modifier_type, category, None, None, roll)
+    }
+
+    /// Like [`Data::resolve`], with optional item rarity and `refName` context used by PoE 2 stat
+    /// group resolvers (`select` by rarity and `with-ref`).
+    pub fn resolve_with(
+        &self,
+        matcher: &str,
+        modifier_type: &str,
+        category: Option<&str>,
+        rarity: Option<&str>,
+        ref_name: Option<&str>,
+        roll: Option<f64>,
+    ) -> Option<ResolvedStat<'_>> {
         for &line in self.stats_by_match.get(matcher.trim_end())? {
             let resolved = match &self.stats[line as usize] {
                 StatEntry::Stat(stat) => self.resolve_single(stat, matcher, modifier_type),
-                StatEntry::Group(group) => {
-                    self.resolve_group(group, matcher, modifier_type, category, roll)
-                }
+                StatEntry::Group(group) => self.resolve_group(
+                    group,
+                    matcher,
+                    modifier_type,
+                    category,
+                    rarity,
+                    ref_name,
+                    roll,
+                ),
             };
             if resolved.is_some() {
                 return resolved;
@@ -402,24 +513,33 @@ impl Data {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_group<'a>(
         &'a self,
         group: &'a StatGroup,
         matcher: &str,
         modifier_type: &str,
         category: Option<&str>,
+        rarity: Option<&str>,
+        ref_name: Option<&str>,
         roll: Option<f64>,
     ) -> Option<ResolvedStat<'a>> {
-        // Members the trade site knows about for this kind of modifier. A single candidate needs no
-        // further discrimination.
-        let candidates: Vec<&Stat> = group
+        // Members the trade site knows about for this kind of modifier. Keep the mapping mask so
+        // `resolve.test` stays aligned with `on_trade` even when some members lack this modifier.
+        let mapping: Vec<bool> = group
             .stats
             .iter()
-            .filter(|stat| {
+            .map(|stat| {
                 stat.trade
                     .as_ref()
                     .is_some_and(|trade| trade.ids.contains_key(modifier_type))
             })
+            .collect();
+        let on_trade: Vec<&Stat> = group
+            .stats
+            .iter()
+            .zip(&mapping)
+            .filter_map(|(stat, &keep)| keep.then_some(stat))
             .collect();
 
         let pick = |stat: &'a Stat, trade: Trade| {
@@ -430,25 +550,113 @@ impl Data {
             })
         };
 
+        // For non-merge strategies, a single member with trade ids needs no further discrimination.
+        if on_trade.len() == 1
+            && !matches!(
+                group.resolve,
+                StatGroupResolver::PercentMerge { .. } | StatGroupResolver::FlagMerge { .. }
+            )
+        {
+            let stat = on_trade[0];
+            return pick(stat, trade_of(stat));
+        }
+
         match &group.resolve {
             StatGroupResolver::Select { test } => {
-                // An exact item-category match wins over the `null` (any item) entry.
-                let index = test
+                let tests: Vec<&Option<String>> = test
+                    .iter()
+                    .zip(&mapping)
+                    .filter_map(|(entry, &keep)| keep.then_some(entry))
+                    .collect();
+                // An exact item-category match wins over rarity, which wins over `null` (any item).
+                let index = tests
                     .iter()
                     .position(|expected| {
                         expected
                             .as_deref()
                             .is_some_and(|expected| category_matches(category, expected))
                     })
-                    .or_else(|| test.iter().position(Option::is_none))?;
-                let stat = group.stats.get(index)?;
+                    .or_else(|| {
+                        rarity.and_then(|rarity| {
+                            tests
+                                .iter()
+                                .position(|expected| expected.as_deref() == Some(rarity))
+                        })
+                    })
+                    .or_else(|| tests.iter().position(|entry| entry.is_none()))?;
+                let stat = *on_trade.get(index)?;
+                pick(stat, trade_of(stat))
+            }
+
+            StatGroupResolver::Filter { test } => {
+                let tests: Vec<&Option<String>> = test
+                    .iter()
+                    .zip(&mapping)
+                    .filter_map(|(entry, &keep)| keep.then_some(entry))
+                    .collect();
+                let mut matches: Vec<bool> = tests
+                    .iter()
+                    .map(|expected| {
+                        expected
+                            .as_deref()
+                            .is_some_and(|expected| category_matches(category, expected))
+                    })
+                    .collect();
+                if !matches.iter().any(|&matched| matched) {
+                    matches = tests.iter().map(|expected| expected.is_none()).collect();
+                }
+                for (stat, matched) in on_trade.into_iter().zip(matches) {
+                    if matched && find_matcher(stat, matcher).is_some() {
+                        return pick(stat, trade_of(stat));
+                    }
+                }
+                None
+            }
+
+            StatGroupResolver::OnlyType { test } => {
+                let tests: Vec<&Option<HashMap<String, String>>> = test
+                    .iter()
+                    .zip(&mapping)
+                    .filter_map(|(entry, &keep)| keep.then_some(entry))
+                    .collect();
+                let index = tests
+                    .iter()
+                    .position(|expected| {
+                        expected
+                            .as_ref()
+                            .and_then(|map| map.get(modifier_type))
+                            .is_some_and(|expected| category_matches(category, expected))
+                    })
+                    .or_else(|| tests.iter().position(|entry| entry.is_none()))?;
+                let stat = *on_trade.get(index)?;
+                pick(stat, trade_of(stat))
+            }
+
+            StatGroupResolver::WithRef { test } => {
+                let tests: Vec<&Option<String>> = test
+                    .iter()
+                    .zip(&mapping)
+                    .filter_map(|(entry, &keep)| keep.then_some(entry))
+                    .collect();
+                let index = ref_name
+                    .and_then(|ref_name| {
+                        tests
+                            .iter()
+                            .position(|expected| expected.as_deref() == Some(ref_name))
+                    })
+                    .or_else(|| tests.iter().position(|entry| entry.is_none()))?;
+                let stat = *on_trade.get(index)?;
                 pick(stat, trade_of(stat))
             }
 
             StatGroupResolver::TrivialMerge => {
-                let stat = *candidates.first()?;
+                let matching: Vec<&Stat> = on_trade
+                    .into_iter()
+                    .filter(|stat| find_matcher(stat, matcher).is_some())
+                    .collect();
+                let stat = *matching.first()?;
                 let mut trade = trade_of(stat);
-                for other in &candidates {
+                for other in &matching {
                     if std::ptr::eq(*other, stat) {
                         continue;
                     }
@@ -481,7 +689,7 @@ impl Data {
                     }
                     return pick(percent, trade);
                 }
-                let stat = candidates
+                let stat = on_trade
                     .iter()
                     .copied()
                     .find(|stat| find_matcher(stat, matcher).is_some())
@@ -569,13 +777,29 @@ fn category_matches(category: Option<&str>, expected: &str) -> bool {
     }
 }
 
-const WEAPON: [&str; 19] = [
+/// Resolves `<root>/<game>/<lang>/`, falling back to legacy `<root>/<lang>/` for PoE 1.
+pub fn snapshot_dir(root: &Path, game: Game, lang: &str) -> PathBuf {
+    let nested = root.join(game.dir_name()).join(lang);
+    if game == Game::Poe1 && !nested.join("items.ndjson").exists() {
+        let legacy = root.join(lang);
+        if legacy.join("items.ndjson").exists() {
+            return legacy;
+        }
+    }
+    nested
+}
+
+const WEAPON: [&str; 30] = [
     "Fishing Rod",
     "Bow",
+    "Crossbow",
     "Wand",
     "One-Handed Axe",
     "One-Handed Mace",
     "One-Handed Sword",
+    "One Hand Axe",
+    "One Hand Mace",
+    "One Hand Sword",
     "Claw",
     "Dagger",
     "Rune Dagger",
@@ -583,8 +807,15 @@ const WEAPON: [&str; 19] = [
     "Two-Handed Axe",
     "Two-Handed Mace",
     "Two-Handed Sword",
+    "Two Hand Axe",
+    "Two Hand Mace",
+    "Two Hand Sword",
     "Staff",
     "Warstaff",
+    "Spear",
+    "Flail",
+    "Talisman",
+    "TrapTool",
     // Upstream also treats these as weapons; the trade site groups them the same way.
     "Trinket",
     "Heist Tool",
@@ -592,7 +823,18 @@ const WEAPON: [&str; 19] = [
     "Heist Cloak",
 ];
 
-const ARMOUR: [&str; 5] = ["Body Armour", "Boots", "Gloves", "Helmet", "Shield"];
+const ARMOUR: [&str; 10] = [
+    "Body Armour",
+    "Boots",
+    "Gloves",
+    "Helmet",
+    "Shield",
+    "TowerShield",
+    "Targe",
+    "CrestShield",
+    "Buckler",
+    "Focus",
+];
 
 const HEIST_EQUIPMENT: [&str; 4] = ["Heist Tool", "Heist Brooch", "Heist Gear", "Heist Cloak"];
 
@@ -658,33 +900,34 @@ mod tests {
 
     const LANGUAGES: [&str; 4] = ["en", "ru", "ko", "cmn-Hant"];
 
-    /// Loads the snapshot for `lang`, or `None` when it was never synced.
+    /// Loads the snapshot for `game` and `lang`, or `None` when it was never synced.
     ///
     /// A missing snapshot must not pass silently in CI: without the data every test below would be
     /// green while testing nothing. `PT_REQUIRE_DATA=1` (set by CI) turns the skip into a failure.
-    fn data(lang: &str) -> Option<Data> {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
-        if !std::path::Path::new(root)
-            .join(lang)
-            .join("items.ndjson")
-            .exists()
-        {
+    fn data(game: Game, lang: &str) -> Option<Data> {
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
+        let dir = snapshot_dir(root, game, lang);
+        if !dir.join("items.ndjson").exists() {
             if std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some() {
                 panic!(
-                    "the game data for {lang} is missing under {root}; run `cargo data-sync` \
-                     (this is a failure because the tests would test nothing)"
+                    "the {game} game data for {lang} is missing under {}; run `cargo data-sync` \
+                     (this is a failure because the tests would test nothing)",
+                    root.display()
                 );
             }
             // Locally the snapshot is gitignored; `cargo data-sync` fetches it.
             return None;
         }
-        Some(Data::load(root, lang).expect("the snapshot loads"))
+        Some(Data::load_for(root, game, lang).expect("the snapshot loads"))
     }
 
     #[test]
     fn loads_the_real_snapshot() {
-        let Some(data) = data("en") else { return };
+        let Some(data) = data(Game::Poe1, "en") else {
+            return;
+        };
 
+        assert_eq!(data.game(), Game::Poe1);
         assert!(!data.items().is_empty());
         assert!(!data.stats().is_empty());
         assert_eq!(data.strings().text("RARITY_RARE").unwrap(), "Rare");
@@ -720,48 +963,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loads_poe2_snapshots_in_all_languages() {
+        for lang in LANGUAGES {
+            let Some(data) = data(Game::Poe2, lang) else {
+                continue;
+            };
+            assert_eq!(data.game(), Game::Poe2);
+            assert!(!data.items().is_empty(), "poe2/{lang} items is empty");
+            assert!(!data.stats().is_empty(), "poe2/{lang} stats is empty");
+            assert!(
+                data.strings().text("RARITY_RARE").is_ok(),
+                "poe2/{lang} missing RARITY_RARE"
+            );
+        }
+    }
+
     /// Regression for the snapshot's broken contiguity assumption: `ko` and `cmn-Hant` list one
     /// name in two separate places, and the old slice-based index returned ~1.4k unrelated records
     /// (and tripped a `debug_assert` in debug builds). Every key must return exactly its own rows.
     #[test]
     fn every_name_lookup_returns_exactly_its_own_records() {
-        for lang in LANGUAGES {
-            let Some(data) = data(lang) else { continue };
+        for game in [Game::Poe1, Game::Poe2] {
+            for lang in LANGUAGES {
+                let Some(data) = data(game, lang) else {
+                    continue;
+                };
 
-            let mut expected: HashMap<(String, String), usize> = HashMap::new();
-            for item in data.items() {
-                *expected
-                    .entry((item.namespace.clone(), item.name.clone()))
-                    .or_default() += 1;
-            }
+                let mut expected: HashMap<(String, String), usize> = HashMap::new();
+                for item in data.items() {
+                    *expected
+                        .entry((item.namespace.clone(), item.name.clone()))
+                        .or_default() += 1;
+                }
 
-            for ((namespace, name), count) in &expected {
-                let found = data.item_by_name(namespace, name);
-                assert_eq!(found.len(), *count, "{lang}: {namespace}/{name} (by name)");
-                assert!(
-                    found.iter().all(|base| base.name == *name),
-                    "{lang}: {namespace}/{name} returned a different item"
-                );
-            }
+                for ((namespace, name), count) in &expected {
+                    let found = data.item_by_name(namespace, name);
+                    assert_eq!(
+                        found.len(),
+                        *count,
+                        "{game}/{lang}: {namespace}/{name} (by name)"
+                    );
+                    assert!(
+                        found.iter().all(|base| base.name == *name),
+                        "{game}/{lang}: {namespace}/{name} returned a different item"
+                    );
+                }
 
-            let mut expected_refs: HashMap<(String, String), usize> = HashMap::new();
-            for item in data.items() {
-                *expected_refs
-                    .entry((item.namespace.clone(), item.ref_name.clone()))
-                    .or_default() += 1;
-            }
+                let mut expected_refs: HashMap<(String, String), usize> = HashMap::new();
+                for item in data.items() {
+                    *expected_refs
+                        .entry((item.namespace.clone(), item.ref_name.clone()))
+                        .or_default() += 1;
+                }
 
-            for ((namespace, ref_name), count) in &expected_refs {
-                let found = data.item_by_ref(namespace, ref_name);
-                assert_eq!(
-                    found.len(),
-                    *count,
-                    "{lang}: {namespace}/{ref_name} (by ref)"
-                );
-                assert!(
-                    found.iter().all(|base| base.ref_name == *ref_name),
-                    "{lang}: {namespace}/{ref_name} returned a different ref"
-                );
+                for ((namespace, ref_name), count) in &expected_refs {
+                    let found = data.item_by_ref(namespace, ref_name);
+                    assert_eq!(
+                        found.len(),
+                        *count,
+                        "{game}/{lang}: {namespace}/{ref_name} (by ref)"
+                    );
+                    assert!(
+                        found.iter().all(|base| base.ref_name == *ref_name),
+                        "{game}/{lang}: {namespace}/{ref_name} returned a different ref"
+                    );
+                }
             }
         }
     }

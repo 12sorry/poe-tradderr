@@ -483,19 +483,29 @@ mod tests {
 
     #[test]
     fn reads_the_real_snapshot() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/en/client_strings.js"
-        );
-        let Ok(source) = std::fs::read_to_string(path) else {
-            // The snapshot is gitignored; `cargo data-sync` fetches it.
-            return;
-        };
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
+        for game in [crate::Game::Poe1, crate::Game::Poe2] {
+            let path = crate::snapshot_dir(root, game, "en").join("client_strings.js");
+            let Ok(source) = std::fs::read_to_string(&path) else {
+                if std::env::var_os("PT_REQUIRE_DATA").is_some() || std::env::var_os("CI").is_some()
+                {
+                    panic!(
+                        "missing {game} client_strings.js at {}; run `cargo data-sync`",
+                        path.display()
+                    );
+                }
+                // The snapshot is gitignored; `cargo data-sync` fetches it.
+                continue;
+            };
 
-        let strings = ClientStrings::parse(&source).expect("the snapshot parses");
-        assert_eq!(strings.text("ITEM_CLASS").unwrap(), "Item Class: ");
-        assert_eq!(strings.text("RARITY_RARE").unwrap(), "Rare");
-        assert!(strings.text("VEILED_MODS").is_err());
-        assert_eq!(strings.list("VEILED_MODS").unwrap().len(), 23);
+            let strings = ClientStrings::parse(&source).expect("the snapshot parses");
+            assert_eq!(strings.text("ITEM_CLASS").unwrap(), "Item Class: ");
+            assert_eq!(strings.text("RARITY_RARE").unwrap(), "Rare");
+            assert!(strings.text("VEILED_MODS").is_err());
+            match game {
+                crate::Game::Poe1 => assert_eq!(strings.list("VEILED_MODS").unwrap().len(), 23),
+                crate::Game::Poe2 => assert!(!strings.list("VEILED_MODS").unwrap().is_empty()),
+            }
+        }
     }
 }

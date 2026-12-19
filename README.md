@@ -1,7 +1,9 @@
 # Poe Traderr
 
-Native Linux price checker for Path of Exile. Rust rewrite of [Awakened PoE Trade](https://github.com/SnosMe/awakened-poe-trade):
+Native Linux price checker for **Path of Exile 1 and Path of Exile 2**. Rust rewrite of [Awakened PoE Trade](https://github.com/SnosMe/awakened-poe-trade)
+and [Exiled Exchange 2](https://github.com/Kvan7/Exiled-Exchange-2) in a single overlay:
 no Electron, no X11 windows for the overlay — the overlay is a real Wayland `wlr-layer-shell` surface.
+The host auto-detects whether the active game window is Path of Exile 1 (`steam_app_238960`) or Path of Exile 2 (`steam_app_2694490`).
 
 Status: the price check works end to end — global hotkey, `Ctrl+C`, clipboard, parser, editable search filters with
 the pseudo totals the site computes, trade search and a list of the cheapest listings, and a panel that speaks the
@@ -37,9 +39,9 @@ cargo xt dev                      # rebuild and restart the overlay (see "While 
 cargo run -p poetradderr          # overlay + tray icon
 cargo run -p poetradderr -- --status        # print the game window it found
 cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
-cargo run -p poetradderr -- --parse item.txt [lang]  # parse item text from disk, no game needed
-cargo run -p poetradderr -- --price item.txt [lang]  # parse and search the live trade site
-cargo run -p poetradderr -- --preview item.txt [lang]  # the panel for a file, next to a normal copy
+cargo run -p poetradderr -- --parse item.txt [lang] [--game poe1|poe2]  # parse item text from disk, no game needed
+cargo run -p poetradderr -- --price item.txt [lang] [--game poe1|poe2]  # parse and search the live trade site
+cargo run -p poetradderr -- --preview item.txt [lang] [--game poe1|poe2]  # the panel for a file, next to a normal copy
 ```
 
 The panel is laid out top to bottom as what a price check is for: the item's name and base type, then the price, then
@@ -79,9 +81,9 @@ open.
 The league is picked automatically (the current challenge league, currently `Covens`); set `PT_LEAGUE` to search
 another one, e.g. `PT_LEAGUE=Standard cargo run -p poetradderr`.
 
-Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` into `data/` (`PT_DATA_DIR`
-overrides the location; otherwise `./data`, `data/` next to the executable, `<prefix>/share/poe-tradderr/data` and
-`~/.local/share/poe-tradderr/data` are tried, in that order).
+Game data is not committed. `cargo data-sync` downloads `en`, `ru`, `cmn-Hant` and `ko` for both PoE 1 (`data/poe1/`) and PoE 2 (`data/poe2/`).
+Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides the location; otherwise `./data`, `data/` next to the executable,
+`<prefix>/share/poe-tradderr/data` and `~/.local/share/poe-tradderr/data` are tried, in that order. `PT_GAME=poe2` sets the default game for CLI subcommands.
 
 ## Install
 
@@ -151,8 +153,9 @@ keycode 40 with `Cyrillic_ve`) and then `hotkey_probe` and `xtest_probe` again �
 Game data (`items.ndjson`, `stats.ndjson`, translations) is not committed. Fetch it from the upstream data repository:
 
 ```shell
-cargo data-sync            # refreshes data/ and data/SHA256SUMS
-cargo data-sync --rev <git-rev>
+cargo data-sync                       # refreshes data/poe1/ and data/poe2/ (and SHA256SUMS)
+cargo data-sync --game poe1 --rev <git-rev>
+cargo data-sync --game poe2 --rev <git-rev>
 ```
 
 ## Layout

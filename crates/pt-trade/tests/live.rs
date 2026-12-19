@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use pt_data::Data;
+use pt_data::{Data, Game, snapshot_dir};
 use pt_trade::{Client, build_exchange_request, build_query, build_query_full};
 
 fn live() -> bool {
@@ -38,13 +38,36 @@ fn data_root() -> PathBuf {
 }
 
 fn parsed_fixture(name: &str) -> Option<(Data, pt_item::Item)> {
-    if !data_root().join("en/items.ndjson").exists() {
+    let root = data_root();
+    if !snapshot_dir(&root, Game::Poe1, "en")
+        .join("items.ndjson")
+        .exists()
+    {
         return None;
     }
-    let data = Data::load(data_root(), "en").expect("the snapshot loads");
+    let data = Data::load(root, "en").expect("the snapshot loads");
     let path = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../pt-item/tests/items/en"
+    ))
+    .join(name);
+    let text = std::fs::read_to_string(path).expect("the fixture is committed");
+    let item = pt_item::parse(&text, &data).expect("the fixture parses");
+    Some((data, item))
+}
+
+fn parsed_poe2_fixture(name: &str) -> Option<(Data, pt_item::Item)> {
+    let root = data_root();
+    if !snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        return None;
+    }
+    let data = Data::load_for(root, Game::Poe2, "en").expect("the poe2 snapshot loads");
+    let path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pt-item/tests/items/poe2/en"
     ))
     .join(name);
     let text = std::fs::read_to_string(path).expect("the fixture is committed");
@@ -195,4 +218,27 @@ fn a_league_is_picked_from_the_live_list() {
     assert!(!league.is_empty());
     assert!(!league.contains("Ruthless"));
     assert!(!league.contains("SSF"));
+}
+
+#[test]
+fn poe2_trade2_accepts_league_lookup_and_search() {
+    if !live() {
+        return;
+    }
+    let Some((data, item)) = parsed_poe2_fixture("unique_belt.txt") else {
+        return;
+    };
+    let client = client();
+    let league = client
+        .default_league_for(Game::Poe2)
+        .expect("a poe2 league is available");
+    assert!(!league.is_empty());
+    assert!(!league.starts_with("HC "));
+
+    let request = build_query(&item, &league, &data);
+    let outcome = client
+        .price_check_for(Game::Poe2, &league, &request)
+        .expect("trade2 accepts the poe2 query");
+    assert!(!outcome.query_id.is_empty());
+    assert!(outcome.url.contains("/trade2/search/poe2/"));
 }

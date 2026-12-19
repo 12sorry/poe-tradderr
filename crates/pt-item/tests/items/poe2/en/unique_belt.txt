@@ -1,0 +1,10 @@
+Item Class: Belts
+Rarity: Unique
+Headhunter
+Heavy Belt
+--------
+Charm Slots: 3
+--------
+Item Level: 82
+--------
++55 to maximum Life

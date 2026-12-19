@@ -1,0 +1,10 @@
+Item Class: Waystones
+Rarity: Rare
+Blighted Path
+Waystone (Tier 15)
+--------
+Waystone Tier: 15
+--------
+Item Level: 82
+--------
++20% increased Armour

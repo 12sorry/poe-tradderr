@@ -16,6 +16,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use pt_data::{Game, snapshot_dir};
 use pt_item::Rarity;
 use pt_trade::PropertyKind;
 
@@ -54,18 +55,20 @@ pub fn forced() -> Option<String> {
         .filter(|tag| !tag.is_empty())
 }
 
-/// The panel language for `tag`, read from the snapshot once and kept for the run: a price check
-/// happens every few seconds and re-reading the file each time would buy nothing.
-pub fn cached(tag: &str) -> Lang {
-    static LANGS: OnceLock<Mutex<HashMap<String, Lang>>> = OnceLock::new();
+/// The panel language for `game` and `tag`, read from the snapshot once and kept for the run: a
+/// price check happens every few seconds and re-reading the file each time would buy nothing.
+/// Falls back to PoE 1 words for keys that are only present there.
+pub fn cached_for(game: Game, tag: &str) -> Lang {
+    static LANGS: OnceLock<Mutex<HashMap<(Game, String), Lang>>> = OnceLock::new();
 
     let cache = LANGS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(lang) = cache.get(tag) {
+    let key = (game, tag.to_owned());
+    if let Some(lang) = cache.get(&key) {
         return lang.clone();
     }
-    let lang = Lang::load(&crate::data_root(), tag);
-    cache.insert(tag.to_owned(), lang.clone());
+    let lang = Lang::load_for(&crate::data_root(), game, tag);
+    cache.insert(key, lang.clone());
     lang
 }
 
@@ -95,11 +98,22 @@ impl Lang {
         Lang::bare(Code::En)
     }
 
-    /// Reads `data/<tag>/app_i18n.json`; a missing or broken file only costs the shared words.
+    /// Reads PoE 1 `app_i18n.json`; a missing or broken file only costs the shared words.
+    #[cfg(test)]
     pub fn load(root: &Path, tag: &str) -> Lang {
+        Lang::load_for(root, Game::Poe1, tag)
+    }
+
+    /// Reads `app_i18n.json` for `game` and `tag`, merging over PoE 1 shared words when loading
+    /// PoE 2 so common UI terms keep working even if one file drops a key.
+    pub fn load_for(root: &Path, game: Game, tag: &str) -> Lang {
+        let mut shared = read_words(root, Game::Poe1, tag);
+        if game == Game::Poe2 {
+            shared.extend(read_words(root, Game::Poe2, tag));
+        }
         Lang {
             code: Code::of(tag),
-            shared: Arc::new(read_words(root, tag)),
+            shared: Arc::new(shared),
         }
     }
 
@@ -248,6 +262,10 @@ fn property_key(kind: PropertyKind) -> &'static str {
         PropertyKind::ElementalDps => "pt.prop.elemental_dps",
         PropertyKind::AttackSpeed => "pt.prop.attack_speed",
         PropertyKind::CriticalChance => "pt.prop.critical_chance",
+        PropertyKind::Spirit => "pt.prop.spirit",
+        PropertyKind::ReloadTime => "pt.prop.reload_time",
+        PropertyKind::RuneSockets => "pt.prop.rune_sockets",
+        PropertyKind::WaystoneTier => "pt.prop.waystone_tier",
         PropertyKind::ItemLevel => "pt.prop.item_level",
         PropertyKind::Quality => "pt.prop.quality",
     }
@@ -265,6 +283,10 @@ fn property_short_key(kind: PropertyKind) -> &'static str {
         PropertyKind::ElementalDps => "pt.prop.short.elemental_dps",
         PropertyKind::AttackSpeed => "pt.prop.short.attack_speed",
         PropertyKind::CriticalChance => "pt.prop.short.critical_chance",
+        PropertyKind::Spirit => "pt.prop.short.spirit",
+        PropertyKind::ReloadTime => "pt.prop.short.reload_time",
+        PropertyKind::RuneSockets => "pt.prop.short.rune_sockets",
+        PropertyKind::WaystoneTier => "pt.prop.short.waystone_tier",
         PropertyKind::ItemLevel => "pt.prop.short.item_level",
         PropertyKind::Quality => "pt.prop.short.quality",
     }
@@ -319,11 +341,32 @@ const CATEGORIES: &[(&str, &str)] = &[
     ("Lower Limb Viscera", "viscera_leg"),
     ("Head Viscera", "viscera_head"),
     ("Torso Viscera", "viscera_body"),
+    ("Crossbow", "weapon_crossbow"),
+    ("Focus", "armour_focus"),
+    ("Buckler", "armour_buckler"),
+    ("Spear", "weapon_spear"),
+    ("Flail", "weapon_flail"),
+    ("Talisman", "weapon_talisman"),
+    ("TowerShield", "armour_towershield"),
+    ("Targe", "armour_targe"),
+    ("CrestShield", "armour_crestshield"),
+    ("Active Skill Gem", "gem_activegem"),
+    ("Support Skill Gem", "gem_supportgem"),
+    ("MetaSkillGem", "gem_metagem"),
+    ("Tablet", "map_tablet"),
+    ("MapFragment", "map_fragment"),
+    ("Waystone", "map_waystone"),
+    ("One Hand Axe", "weapon_oneaxe"),
+    ("One Hand Mace", "weapon_onemace"),
+    ("One Hand Sword", "weapon_onesword"),
+    ("Two Hand Axe", "weapon_twoaxe"),
+    ("Two Hand Mace", "weapon_twomace"),
+    ("Two Hand Sword", "weapon_twosword"),
 ];
 
 /// Flattens `app_i18n.json` into `section.key` entries, the way upstream names its strings.
-fn read_words(root: &Path, tag: &str) -> HashMap<String, String> {
-    let path = root.join(tag).join("app_i18n.json");
+fn read_words(root: &Path, game: Game, tag: &str) -> HashMap<String, String> {
+    let path = snapshot_dir(root, game, tag).join("app_i18n.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
@@ -483,6 +526,10 @@ const EN: &[(&str, &str)] = &[
     ("pt.prop.elemental_dps", "elemental dps"),
     ("pt.prop.attack_speed", "attack speed"),
     ("pt.prop.critical_chance", "crit chance"),
+    ("pt.prop.spirit", "spirit"),
+    ("pt.prop.reload_time", "reload time"),
+    ("pt.prop.rune_sockets", "rune sockets"),
+    ("pt.prop.waystone_tier", "waystone tier"),
     ("pt.prop.item_level", "item level"),
     ("pt.prop.quality", "quality"),
     ("pt.prop.short.armour", "Armour"),
@@ -495,6 +542,10 @@ const EN: &[(&str, &str)] = &[
     ("pt.prop.short.elemental_dps", "eDPS"),
     ("pt.prop.short.attack_speed", "APS"),
     ("pt.prop.short.critical_chance", "Crit"),
+    ("pt.prop.short.spirit", "Spirit"),
+    ("pt.prop.short.reload_time", "Reload"),
+    ("pt.prop.short.rune_sockets", "Sockets"),
+    ("pt.prop.short.waystone_tier", "Tier"),
     ("pt.prop.short.item_level", "ilvl"),
     ("pt.prop.short.quality", "Quality"),
 ];
@@ -610,6 +661,10 @@ const RU: &[(&str, &str)] = &[
     ("pt.prop.elemental_dps", "стих. дпс"),
     ("pt.prop.attack_speed", "атак в секунду"),
     ("pt.prop.critical_chance", "шанс крита"),
+    ("pt.prop.spirit", "дух"),
+    ("pt.prop.reload_time", "перезарядка"),
+    ("pt.prop.rune_sockets", "гнезда рун"),
+    ("pt.prop.waystone_tier", "уровень путевого камня"),
     ("pt.prop.item_level", "уровень предмета"),
     ("pt.prop.quality", "качество"),
     ("pt.prop.short.armour", "Броня"),
@@ -622,6 +677,10 @@ const RU: &[(&str, &str)] = &[
     ("pt.prop.short.elemental_dps", "сДПС"),
     ("pt.prop.short.attack_speed", "атак/с"),
     ("pt.prop.short.critical_chance", "Крит"),
+    ("pt.prop.short.spirit", "Дух"),
+    ("pt.prop.short.reload_time", "Перез."),
+    ("pt.prop.short.rune_sockets", "Гнезда"),
+    ("pt.prop.short.waystone_tier", "Тир"),
     ("pt.prop.short.item_level", "ур."),
     ("pt.prop.short.quality", "Качество"),
 ];
@@ -761,7 +820,8 @@ mod tests {
     #[test]
     fn the_installed_snapshot_answers_in_russian() {
         let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
-        if !root.join("ru/app_i18n.json").exists() {
+        let dir = snapshot_dir(root, Game::Poe1, "ru");
+        if !dir.join("app_i18n.json").exists() {
             return;
         }
         let ru = Lang::load(root, "ru");

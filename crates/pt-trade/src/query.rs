@@ -8,7 +8,7 @@
 //! The query is deliberately a plain data structure so it can be printed, diffed in tests and sent
 //! to `xdg-open` as a trade site URL.
 
-use pt_data::Data;
+use pt_data::{Data, Game};
 use pt_item::{Item, MatchedStat, ModifierType, Rarity, Roll};
 use serde::Serialize;
 
@@ -235,9 +235,13 @@ pub fn default_choices(item: &Item, data: &Data) -> (Vec<StatChoice>, Vec<Pseudo
     for choice in &mut stats {
         // Upstream's default preset, mirrored: a plain `Ctrl+C` never says which tier a roll is,
         // and asking for every explicit line at the item's own roll only finds listings that
-        // rolled all of them — usually none, which is the "No price" dead end. Implicits, crafts
-        // and fractures stay on: they are the part that makes a base worth something.
-        if item.mods[choice.modifier].kind == ModifierType::Explicit {
+        // rolled all of them — usually none, which is the "No price" dead end. Implicits, crafts,
+        // fractures, and desecrated mods stay on: they are the part that makes a base worth
+        // something. Runes in PoE 2 are replaceable socketables, so they start off like explicits.
+        if matches!(
+            item.mods[choice.modifier].kind,
+            ModifierType::Explicit | ModifierType::Rune
+        ) {
             choice.include = false;
         }
         // A line that feeds a switched-on total is switched off, because the total asks for the sum
@@ -307,6 +311,10 @@ pub enum PropertyKind {
     ElementalDps,
     AttackSpeed,
     CriticalChance,
+    Spirit,
+    ReloadTime,
+    RuneSockets,
+    WaystoneTier,
     ItemLevel,
     Quality,
 }
@@ -324,6 +332,10 @@ impl PropertyKind {
             PropertyKind::ElementalDps => "elemental dps",
             PropertyKind::AttackSpeed => "attack speed",
             PropertyKind::CriticalChance => "crit chance",
+            PropertyKind::Spirit => "spirit",
+            PropertyKind::ReloadTime => "reload time",
+            PropertyKind::RuneSockets => "rune sockets",
+            PropertyKind::WaystoneTier => "waystone tier",
             PropertyKind::ItemLevel => "item level",
             PropertyKind::Quality => "quality",
         }
@@ -343,34 +355,62 @@ impl PropertyKind {
             PropertyKind::ElementalDps => "eDPS",
             PropertyKind::AttackSpeed => "APS",
             PropertyKind::CriticalChance => "Crit",
+            PropertyKind::Spirit => "Spirit",
+            PropertyKind::ReloadTime => "Reload",
+            PropertyKind::RuneSockets => "Sockets",
+            PropertyKind::WaystoneTier => "Tier",
             PropertyKind::ItemLevel => "ilvl",
             PropertyKind::Quality => "Quality",
         }
     }
 
     /// The group and key the site expects in `filters`.
-    fn trade(self) -> (&'static str, &'static str) {
-        match self {
-            PropertyKind::Armour => ("armour_filters", "ar"),
-            PropertyKind::Evasion => ("armour_filters", "ev"),
-            PropertyKind::EnergyShield => ("armour_filters", "es"),
-            PropertyKind::Ward => ("armour_filters", "ward"),
-            PropertyKind::Block => ("armour_filters", "block"),
-            PropertyKind::TotalDps => ("weapon_filters", "dps"),
-            PropertyKind::PhysicalDps => ("weapon_filters", "pdps"),
-            PropertyKind::ElementalDps => ("weapon_filters", "edps"),
-            PropertyKind::AttackSpeed => ("weapon_filters", "aps"),
-            PropertyKind::CriticalChance => ("weapon_filters", "crit"),
-            PropertyKind::ItemLevel => ("misc_filters", "ilvl"),
-            PropertyKind::Quality => ("misc_filters", "quality"),
+    fn trade(self, game: Game) -> (&'static str, &'static str) {
+        match game {
+            Game::Poe1 => match self {
+                PropertyKind::Armour => ("armour_filters", "ar"),
+                PropertyKind::Evasion => ("armour_filters", "ev"),
+                PropertyKind::EnergyShield => ("armour_filters", "es"),
+                PropertyKind::Ward => ("armour_filters", "ward"),
+                PropertyKind::Block => ("armour_filters", "block"),
+                PropertyKind::TotalDps => ("weapon_filters", "dps"),
+                PropertyKind::PhysicalDps => ("weapon_filters", "pdps"),
+                PropertyKind::ElementalDps => ("weapon_filters", "edps"),
+                PropertyKind::AttackSpeed => ("weapon_filters", "aps"),
+                PropertyKind::CriticalChance => ("weapon_filters", "crit"),
+                PropertyKind::Spirit => ("equipment_filters", "spirit"),
+                PropertyKind::ReloadTime => ("equipment_filters", "reload_time"),
+                PropertyKind::RuneSockets => ("equipment_filters", "rune_sockets"),
+                PropertyKind::WaystoneTier => ("map_filters", "map_tier"),
+                PropertyKind::ItemLevel => ("misc_filters", "ilvl"),
+                PropertyKind::Quality => ("misc_filters", "quality"),
+            },
+            Game::Poe2 => match self {
+                PropertyKind::Armour => ("equipment_filters", "ar"),
+                PropertyKind::Evasion => ("equipment_filters", "ev"),
+                PropertyKind::EnergyShield => ("equipment_filters", "es"),
+                PropertyKind::Ward => ("equipment_filters", "es"),
+                PropertyKind::Block => ("equipment_filters", "block"),
+                PropertyKind::TotalDps => ("equipment_filters", "dps"),
+                PropertyKind::PhysicalDps => ("equipment_filters", "pdps"),
+                PropertyKind::ElementalDps => ("equipment_filters", "edps"),
+                PropertyKind::AttackSpeed => ("equipment_filters", "aps"),
+                PropertyKind::CriticalChance => ("equipment_filters", "crit"),
+                PropertyKind::Spirit => ("equipment_filters", "spirit"),
+                PropertyKind::ReloadTime => ("equipment_filters", "reload_time"),
+                PropertyKind::RuneSockets => ("equipment_filters", "rune_sockets"),
+                PropertyKind::WaystoneTier => ("map_filters", "map_tier"),
+                PropertyKind::ItemLevel => ("type_filters", "ilvl"),
+                PropertyKind::Quality => ("type_filters", "quality"),
+            },
         }
     }
 
-    /// Attack speed and crit chance are printed with two decimals.
+    /// Attack speed, crit chance, and reload time are printed with two decimals.
     fn dp(self) -> bool {
         matches!(
             self,
-            PropertyKind::AttackSpeed | PropertyKind::CriticalChance
+            PropertyKind::AttackSpeed | PropertyKind::CriticalChance | PropertyKind::ReloadTime
         )
     }
 }
@@ -411,6 +451,7 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
     add(PropertyKind::Evasion, props.evasion, true);
     add(PropertyKind::EnergyShield, props.energy_shield, true);
     add(PropertyKind::Ward, props.ward, true);
+    add(PropertyKind::Spirit, props.spirit, true);
     add(PropertyKind::Block, props.block, false);
 
     let attack_speed = props.attack_speed.filter(|speed| *speed > 0.0);
@@ -440,6 +481,30 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
     }
     add(PropertyKind::AttackSpeed, props.attack_speed, false);
     add(PropertyKind::CriticalChance, props.crit_chance, false);
+    if let Some(reload) = props.reload_time.filter(|reload| *reload > 0.0) {
+        choices.push(PropertyChoice {
+            kind: PropertyKind::ReloadTime,
+            include: false,
+            min: None,
+            max: Some(reload),
+        });
+    }
+    if let Some(sockets) = item.rune_sockets.filter(|sockets| *sockets > 0) {
+        choices.push(PropertyChoice {
+            kind: PropertyKind::RuneSockets,
+            include: false,
+            min: Some(f64::from(sockets)),
+            max: None,
+        });
+    }
+    if let Some(tier) = item.waystone_tier {
+        choices.push(PropertyChoice {
+            kind: PropertyKind::WaystoneTier,
+            include: true,
+            min: Some(f64::from(tier)),
+            max: Some(f64::from(tier)),
+        });
+    }
 
     // Item level and quality are exact numbers, not rolls with a range: an item level 85 base is
     // worth more than an 84 one, and a 20% quality gem is the finished one. They start switched off,
@@ -500,7 +565,11 @@ pub fn build_query_full(
         // The name and the base type identify a unique; a rarity filter would only add noise.
     } else if craftable {
         filters.set_option("type_filters", "rarity", "nonunique");
-        if let Some(category) = item.category.as_deref().and_then(category_trade_id) {
+        if let Some(category) = item
+            .category
+            .as_deref()
+            .and_then(|cat| category_trade_id_for(cat, item.game))
+        {
             filters.set_option("type_filters", "category", category);
         }
     } else if let Some(rarity) = item.rarity {
@@ -509,12 +578,15 @@ pub fn build_query_full(
 
     if !item.is_unmodifiable && (craftable || unique) {
         if let Some(corruption) = item.corruption {
-            if !corruption.twice {
+            if item.game == Game::Poe1 && !corruption.twice {
                 filters.set_bool("misc_filters", "twice_corrupted", false);
             }
-        } else {
+        } else if item.game == Game::Poe1 || !item.is_sanctified {
             filters.set_bool("misc_filters", "corrupted", false);
         }
+    }
+    if item.game == Game::Poe2 && item.is_sanctified {
+        filters.set_bool("misc_filters", "sanctified", true);
     }
 
     // Items that are neither corrupted nor mirrored are not mirrored/fractured/split. These three
@@ -526,7 +598,8 @@ pub fn build_query_full(
         if !item.is_fractured && !item.is_mirrored {
             filters.set_bool("misc_filters", "fractured_item", false);
         }
-        if !item.is_fractured
+        if item.game == Game::Poe1
+            && !item.is_fractured
             && !item.is_mirrored
             && !item.is_synthesised
             && item.influences.is_empty()
@@ -536,21 +609,43 @@ pub fn build_query_full(
         }
     }
 
-    if item.category.as_deref() == Some("Gem") {
-        if let Some(level) = item.gem_level {
-            let gem = item.info.gem.as_ref();
-            if gem.and_then(|gem| gem.max_level) == Some(level) {
+    let is_gem = matches!(
+        item.category.as_deref(),
+        Some("Gem" | "Active Skill Gem" | "Support Skill Gem" | "MetaSkillGem" | "UncutSkillGem")
+    );
+    if is_gem {
+        if item.game == Game::Poe2 {
+            if let Some(level) = item.gem_level
+                && level >= 19
+            {
                 filters.set_min("misc_filters", "gem_level", f64::from(level));
             }
-        }
-        if let Some(quality) = item.quality {
-            let disabled = match item.info.gem.as_ref() {
-                Some(gem) if gem.max_level == Some(1) => false,
-                Some(gem) if gem.max_level == Some(20) && !gem.transfigured => quality < 16,
-                _ => quality < 20,
-            };
-            if !disabled {
-                filters.set_min("misc_filters", "quality", f64::from(quality));
+            if let Some(sockets) = item.gem_sockets
+                && sockets >= 4
+            {
+                filters.set_min("misc_filters", "gem_sockets", f64::from(sockets));
+            }
+            if let Some(quality) = item.quality
+                && quality >= 16
+            {
+                filters.set_min("type_filters", "quality", f64::from(quality));
+            }
+        } else {
+            if let Some(level) = item.gem_level {
+                let gem = item.info.gem.as_ref();
+                if gem.and_then(|gem| gem.max_level) == Some(level) {
+                    filters.set_min("misc_filters", "gem_level", f64::from(level));
+                }
+            }
+            if let Some(quality) = item.quality {
+                let disabled = match item.info.gem.as_ref() {
+                    Some(gem) if gem.max_level == Some(1) => false,
+                    Some(gem) if gem.max_level == Some(20) && !gem.transfigured => quality < 16,
+                    _ => quality < 20,
+                };
+                if !disabled {
+                    filters.set_min("misc_filters", "quality", f64::from(quality));
+                }
             }
         }
     }
@@ -570,10 +665,10 @@ pub fn build_query_full(
         filters.set_min("misc_filters", "stack_size", f64::from(stack.value));
     }
 
-    // Items that cannot be crafted are traded in bulk on the currency exchange, so a price check
-    // for one only makes sense in chaos or divine. A rare, on the other hand, is priced in whatever
-    // the seller wants, and the cheapest listing of a rare is regularly in alchemy orbs.
-    if !unique && !craftable {
+    // In PoE 1, items that cannot be crafted are traded in bulk on the currency exchange, so a
+    // price check for one only makes sense in chaos or divine. PoE 2 uses exalted/divine/chaos, so
+    // leave the price currency open there.
+    if item.game == Game::Poe1 && !unique && !craftable {
         filters.set_option("trade_filters", "price", "chaos_divine");
     }
 
@@ -630,7 +725,7 @@ pub fn build_query_full(
         if !property.include || (property.min.is_none() && property.max.is_none()) {
             continue;
         }
-        let (group, key) = property.kind.trade();
+        let (group, key) = property.kind.trade(item.game);
         filters.set_range(group, key, property.min, property.max);
     }
 
@@ -835,8 +930,45 @@ fn percent_delta(value: f64, delta: f64, percent: f64, ceil: bool, dp: bool) -> 
     }
 }
 
-/// The trade site's category ids, ported from `CATEGORY_TO_TRADE_ID`.
+/// The PoE 1 trade site's category ids, ported from `CATEGORY_TO_TRADE_ID`.
 pub fn category_trade_id(category: &str) -> Option<&'static str> {
+    category_trade_id_for(category, Game::Poe1)
+}
+
+/// The trade site's category ids for `game`, handling PoE 2 categories and the `Charm` collision.
+pub fn category_trade_id_for(category: &str, game: Game) -> Option<&'static str> {
+    if category == "Charm" {
+        return Some(match game {
+            Game::Poe1 => "azmeri.charm",
+            Game::Poe2 => "flask.charm",
+        });
+    }
+    if game == Game::Poe2 {
+        match category {
+            "Crossbow" => return Some("weapon.crossbow"),
+            "Focus" => return Some("armour.focus"),
+            "Buckler" => return Some("armour.buckler"),
+            "Spear" => return Some("weapon.spear"),
+            "Flail" => return Some("weapon.flail"),
+            "Talisman" => return Some("weapon.talisman"),
+            "TowerShield" => return Some("armour.towershield"),
+            "Targe" => return Some("armour.targe"),
+            "CrestShield" => return Some("armour.crestshield"),
+            "Active Skill Gem" => return Some("gem.activegem"),
+            "Support Skill Gem" => return Some("gem.supportgem"),
+            "MetaSkillGem" => return Some("gem.metagem"),
+            "Tablet" => return Some("map.tablet"),
+            "MapFragment" => return Some("map.fragment"),
+            "Waystone" => return Some("map.waystone"),
+            "One Hand Axe" => return Some("weapon.oneaxe"),
+            "One Hand Mace" => return Some("weapon.onemace"),
+            "One Hand Sword" => return Some("weapon.onesword"),
+            "Two Hand Axe" => return Some("weapon.twoaxe"),
+            "Two Hand Mace" => return Some("weapon.twomace"),
+            "Two Hand Sword" => return Some("weapon.twosword"),
+            _ => {}
+        }
+    }
     Some(match category {
         "Map" => "map",
         "Abyss Jewel" => "jewel.abyss",
@@ -876,7 +1008,6 @@ pub fn category_trade_id(category: &str) -> Option<&'static str> {
         "Trinket" => "accessory.trinket",
         "Sanctum Relic" => "sanctum.relic",
         "Tincture" => "tincture",
-        "Charm" => "azmeri.charm",
         "Idol" => "idol",
         "Graft" => "graft",
         "Chart" => "chart",

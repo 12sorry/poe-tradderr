@@ -111,6 +111,15 @@ Verified while building the M0 spike:
 | Tray integration | `ksni` (StatusNotifierItem) works with quickshell and KDE trays; `Activate` toggles the panel. |
 | Can a global hotkey be grabbed while the game has focus? | Not with `XGrabKey` — Wine holds an active keyboard grab. XInput2 raw key events do arrive, and they leave the key to the game. |
 
+## Path of Exile 1 and Path of Exile 2
+
+One binary serves both games without duplicating the overlay or host layer:
+
+- **Window detection (`pt-host::game::detect_game`)**: identifies PoE 2 first (`steam_app_2694490`, `pathofexile2`, exact title `Path of Exile 2`) and then PoE 1 (`steam_app_238960`, `pathofexile`, exact title `Path of Exile`), avoiding browser false positives. `capture_item_text` re-scans active game windows when the cached window is unfocused, so switching between PoE 1 and PoE 2 works without restarting.
+- **Snapshots (`pt-data::Game`, `snapshot_dir`)**: PoE 1 data lives under `data/poe1/<lang>/` (from `SnosMe/awakened-poe-trade`, with fallback to legacy `data/<lang>/`) and PoE 2 data under `data/poe2/<lang>/` (from `Kvan7/Exiled-Exchange-2`). `StatGroupResolver` supports PoE 2's `filter`, `only-type`, and `with-ref` strategies alongside PoE 1's resolvers.
+- **Parsing (`pt-item`)**: PoE 2 modifier sections handle per-line `(rune)`, `(added rune)`, `(fractured)`, `(desecrated)`, `(enchant)`, `(scourge)`, and `Grants Skill:`, plus PoE 2 properties (`Spirit`, `Reload Time`, separate Fire/Cold/Lightning damage lines, `Runic Ward`, `Waystone Tier`, `Charm Slots`, `S`-socket counts).
+- **Trade (`pt-trade`)**: `Client` keeps separate rate-limit budgets per `Game` and routes PoE 2 to `/api/trade2/data/leagues`, `/api/trade2/search/poe2/<league>`, and `/api/trade2/fetch/…`. PoE 2 queries place armour/weapon/spirit/reload/rune sockets under `equipment_filters`, `ilvl`/`quality` under `type_filters`, `map_tier` under `map_filters`, map `Charm` to `flask.charm`, leave rune modifiers off by default, and use status `"available"`. The PoE 2 bulk exchange endpoint is empty (in-game currency exchange), so `build_exchange_request` returns `None` for PoE 2; `poe.ninja` currency rates are left for a follow-up step.
+
 ## Item parsing
 
 Two crates, split so the game data can be tested without the parser:

@@ -6,8 +6,33 @@ use x11rb::rust_connection::RustConnection;
 
 use crate::Result;
 
-/// Titles/classes produced by Proton for Path of Exile, besides the configured title.
-const GAME_CLASSES: [&str; 3] = ["path of exile", "pathofexile", "steam_app_238960"];
+/// Which Path of Exile game a window belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameKind {
+    Poe1,
+    Poe2,
+}
+
+impl GameKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            GameKind::Poe1 => "Path of Exile",
+            GameKind::Poe2 => "Path of Exile 2",
+        }
+    }
+}
+
+impl std::fmt::Display for GameKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Proton `WM_CLASS` substrings for Path of Exile 2 (checked first because PoE 2 titles/classes
+/// contain PoE 1 substrings).
+const POE2_CLASSES: [&str; 3] = ["steam_app_2694490", "pathofexile2", "path of exile 2"];
+/// Proton `WM_CLASS` substrings for Path of Exile 1.
+const POE1_CLASSES: [&str; 3] = ["steam_app_238960", "pathofexile", "path of exile"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowGeometry {
@@ -27,6 +52,7 @@ impl WindowGeometry {
 #[derive(Debug, Clone)]
 pub struct GameWindow {
     pub id: Window,
+    pub game: GameKind,
     pub title: String,
     pub class: Option<String>,
     pub geometry: WindowGeometry,
@@ -50,13 +76,45 @@ impl GameWindow {
     }
 }
 
-/// Finds the largest mapped window matching the game title or class.
+/// Finds all mapped Path of Exile 1 / Path of Exile 2 windows, largest first.
+pub fn find_all(conn: &RustConnection, root: Window) -> Result<Vec<GameWindow>> {
+    let atoms = Atoms::new(conn)?;
+    find_all_matching(conn, root, &atoms, "")
+}
+
+/// Finds the active (focused) game window, or the largest mapped matching window.
 pub fn find(conn: &RustConnection, root: Window, needle: &str) -> Result<Option<GameWindow>> {
     let atoms = Atoms::new(conn)?;
+    let needle = needle.trim();
+    let custom = if needle.eq_ignore_ascii_case("path of exile") {
+        ""
+    } else {
+        needle
+    };
+    let windows = find_all_matching(conn, root, &atoms, custom)?;
+    if windows.is_empty() {
+        return Ok(None);
+    }
+
+    // Prefer whichever game window actually has focus when both PoE 1 and PoE 2 are running.
+    for window in &windows {
+        if is_focused(conn, root, window.id).unwrap_or(false) {
+            return Ok(Some(window.clone()));
+        }
+    }
+
+    Ok(windows.into_iter().next())
+}
+
+fn find_all_matching(
+    conn: &RustConnection,
+    root: Window,
+    atoms: &Atoms,
+    needle: &str,
+) -> Result<Vec<GameWindow>> {
     let tree = conn.query_tree(root)?.reply()?;
     let needle = needle.to_lowercase();
-
-    let mut best: Option<GameWindow> = None;
+    let mut found = Vec::new();
 
     for window in tree.children {
         let Ok(attributes) = conn.get_window_attributes(window)?.reply() else {
@@ -73,22 +131,25 @@ pub fn find(conn: &RustConnection, root: Window, needle: &str) -> Result<Option<
             continue;
         }
 
-        let title = window_title(conn, window, &atoms)
+        let title = window_title(conn, window, atoms)
             .ok()
             .flatten()
             .unwrap_or_default();
         let class = window_class(conn, window).ok().flatten();
 
-        if !matches_game(&needle, &title, class.as_deref()) {
-            continue;
-        }
+        let game = match detect_game(&title, class.as_deref()) {
+            Some(game) => game,
+            None if !needle.is_empty() && title.to_lowercase().contains(&needle) => GameKind::Poe1,
+            None => continue,
+        };
 
         let Ok(translated) = conn.translate_coordinates(window, root, 0, 0)?.reply() else {
             continue;
         };
 
-        let candidate = GameWindow {
+        found.push(GameWindow {
             id: window,
+            game,
             title,
             class,
             geometry: WindowGeometry {
@@ -97,17 +158,11 @@ pub fn find(conn: &RustConnection, root: Window, needle: &str) -> Result<Option<
                 width: u32::from(geometry.width),
                 height: u32::from(geometry.height),
             },
-        };
-
-        if best
-            .as_ref()
-            .is_none_or(|best| candidate.geometry.area() > best.geometry.area())
-        {
-            best = Some(candidate);
-        }
+        });
     }
 
-    Ok(best)
+    found.sort_by_key(|a| std::cmp::Reverse(a.geometry.area()));
+    Ok(found)
 }
 
 /// Whether the window still exists.
@@ -155,17 +210,31 @@ fn is_self_or_descendant(
     Ok(false)
 }
 
-fn matches_game(needle: &str, title: &str, class: Option<&str>) -> bool {
-    if !needle.is_empty() && title.to_lowercase().contains(needle) {
-        return true;
-    }
-    match class {
-        Some(class) => {
-            let class = class.to_lowercase();
-            GAME_CLASSES.iter().any(|known| class.contains(known))
+/// Identifies whether an X11 window belongs to Path of Exile 2 or Path of Exile 1.
+///
+/// PoE 2 is checked first because `"Path of Exile 2"` contains `"Path of Exile"`. Window titles
+/// are matched strictly (not by substring) so browser tabs like `"Path of Exile 2 Wiki - Firefox"`
+/// do not hijack the game window role.
+pub fn detect_game(title: &str, class: Option<&str>) -> Option<GameKind> {
+    if let Some(class) = class {
+        let class = class.to_lowercase();
+        if POE2_CLASSES.iter().any(|known| class.contains(known)) {
+            return Some(GameKind::Poe2);
         }
-        None => false,
+        if POE1_CLASSES.iter().any(|known| class.contains(known)) {
+            return Some(GameKind::Poe1);
+        }
     }
+
+    let title = title.trim();
+    if title.eq_ignore_ascii_case("path of exile 2") {
+        return Some(GameKind::Poe2);
+    }
+    if title.eq_ignore_ascii_case("path of exile") {
+        return Some(GameKind::Poe1);
+    }
+
+    None
 }
 
 struct Atoms {
@@ -242,4 +311,46 @@ fn window_class(conn: &RustConnection, window: Window) -> Result<Option<String>>
 /// Reads the current keyboard focus window. Exposed for diagnostics in the UI.
 pub fn input_focus(conn: &RustConnection) -> Result<Window> {
     Ok(conn.get_input_focus()?.reply()?.focus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_poe1_and_poe2_without_matching_browsers() {
+        assert_eq!(
+            detect_game("Path of Exile", Some("steam_app_238960")),
+            Some(GameKind::Poe1)
+        );
+        assert_eq!(
+            detect_game("Path of Exile 2", Some("steam_app_2694490")),
+            Some(GameKind::Poe2)
+        );
+        // Standalone client class / title checks.
+        assert_eq!(
+            detect_game("Path of Exile 2", Some("pathofexile2.exe")),
+            Some(GameKind::Poe2)
+        );
+        assert_eq!(
+            detect_game("Path of Exile", Some("pathofexilesteam.exe")),
+            Some(GameKind::Poe1)
+        );
+        assert_eq!(detect_game("Path of Exile 2", None), Some(GameKind::Poe2));
+        assert_eq!(detect_game("Path of Exile", None), Some(GameKind::Poe1));
+        // Even if the title is unexpected, the Steam app class identifies PoE 2 over PoE 1.
+        assert_eq!(
+            detect_game("Path of Exile", Some("steam_app_2694490")),
+            Some(GameKind::Poe2)
+        );
+        // Browser / Discord false positives must not match.
+        assert_eq!(
+            detect_game("Path of Exile 2 Wiki - Mozilla Firefox", Some("firefox")),
+            None
+        );
+        assert_eq!(
+            detect_game("Path of Exile Trade — Chromium", Some("chromium")),
+            None
+        );
+    }
 }

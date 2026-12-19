@@ -1,13 +1,16 @@
 //! Build and data tasks. Run through `cargo xtask <task>` (or the shorter `cargo xt <task>`).
 //!
 //! Tasks:
-//! - `data-sync [--rev <git-ref>] [--repo <owner/name>] [--lang <lang>]` — download the game data
-//!   files (item base types, stat matchers, translations) into `data/<lang>/`.
+//! - `data-sync [--game poe1|poe2|all] [--rev <git-ref>] [--repo <owner/name>] [--lang <lang>]` —
+//!   download the game data files (item base types, stat matchers, translations) into
+//!   `data/<game>/<lang>/`.
 //! - `dev [--debug] [-- <app args>...]` — build the overlay, stop the running copy (a second
 //!   launch would only toggle its panel) and start the fresh one detached. Extra arguments go to
-//!   the app, so `cargo xtask dev -- --preview item.txt ru` is the usual way to look at a layout.
-//! - `preview <item.txt> [lang] [--debug]` — build and draw the panel for a saved item in the
-//!   foreground, so a bad file or a panic lands in the terminal instead of a log file.
+//!   the app, so `cargo xtask dev -- --preview item.txt ru --game poe2` is the usual way to look
+//!   at a layout.
+//! - `preview <item.txt> [lang] [--game poe1|poe2] [--debug]` — build and draw the panel for a
+//!   saved item in the foreground, so a bad file or a panic lands in the terminal instead of a log
+//!   file.
 //! - `check` — the gates CI runs, in the same order: `fmt --check`, `clippy --all-targets`, tests
 //!   (with `PT_REQUIRE_DATA=1`, so a missing game-data snapshot fails instead of skipping).
 
@@ -21,10 +24,33 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
 
-/// Where the game data lives upstream. The files are maintained in the Awakened PoE Trade
-/// repository and are released together with the game data.
-const DEFAULT_REPO: &str = "SnosMe/awakened-poe-trade";
+/// Where the game data lives upstream. PoE 1 comes from Awakened PoE Trade and PoE 2 comes from
+/// Exiled Exchange 2; both ship the same four files per language.
+const POE1_REPO: &str = "SnosMe/awakened-poe-trade";
+const POE2_REPO: &str = "Kvan7/Exiled-Exchange-2";
 const DEFAULT_REV: &str = "master";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GameTarget {
+    Poe1,
+    Poe2,
+}
+
+impl GameTarget {
+    fn dir_name(self) -> &'static str {
+        match self {
+            GameTarget::Poe1 => "poe1",
+            GameTarget::Poe2 => "poe2",
+        }
+    }
+
+    fn default_repo(self) -> &'static str {
+        match self {
+            GameTarget::Poe1 => POE1_REPO,
+            GameTarget::Poe2 => POE2_REPO,
+        }
+    }
+}
 
 const LANGUAGES: [&str; 4] = ["en", "ru", "cmn-Hant", "ko"];
 const DATA_FILES: [&str; 4] = [
@@ -61,26 +87,35 @@ fn data_dir() -> PathBuf {
 }
 
 struct SyncOptions {
-    repo: String,
-    rev: String,
+    games: Vec<GameTarget>,
+    repo: Option<String>,
+    rev: Option<String>,
     languages: Vec<&'static str>,
 }
 
 impl SyncOptions {
     fn parse(args: Vec<String>) -> anyhow::Result<Self> {
-        let (repo, rev) =
-            read_pin().unwrap_or_else(|| (DEFAULT_REPO.to_owned(), DEFAULT_REV.to_owned()));
         let mut options = Self {
-            repo,
-            rev,
+            games: Vec::new(),
+            repo: None,
+            rev: None,
             languages: Vec::new(),
         };
 
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--repo" => options.repo = args.next().context("--repo needs a value")?,
-                "--rev" => options.rev = args.next().context("--rev needs a value")?,
+                "--game" => {
+                    let game = args.next().context("--game needs a value")?;
+                    match game.trim().to_ascii_lowercase().as_str() {
+                        "poe1" | "1" => options.games.push(GameTarget::Poe1),
+                        "poe2" | "2" => options.games.push(GameTarget::Poe2),
+                        "all" => options.games.extend([GameTarget::Poe1, GameTarget::Poe2]),
+                        other => bail!("unknown game {other:?}, expected: poe1, poe2, all"),
+                    }
+                }
+                "--repo" => options.repo = Some(args.next().context("--repo needs a value")?),
+                "--rev" => options.rev = Some(args.next().context("--rev needs a value")?),
                 "--lang" => {
                     let lang = args.next().context("--lang needs a value")?;
                     let known = LANGUAGES
@@ -95,6 +130,13 @@ impl SyncOptions {
             }
         }
 
+        if options.games.is_empty() {
+            options.games.extend([GameTarget::Poe1, GameTarget::Poe2]);
+        }
+        if options.games.len() > 1 && (options.repo.is_some() || options.rev.is_some()) {
+            bail!("--repo and --rev require a single --game (poe1 or poe2)");
+        }
+
         if options.languages.is_empty() {
             options.languages.extend(LANGUAGES);
         }
@@ -103,9 +145,9 @@ impl SyncOptions {
     }
 }
 
-/// Pinned `repo` and `rev` of the last successful sync, if any.
-fn read_pin() -> Option<(String, String)> {
-    let contents = fs::read_to_string(data_dir().join("UPSTREAM")).ok()?;
+/// Pinned `repo` and `rev` of the last successful sync for `game`, if any.
+fn read_pin(game: GameTarget) -> Option<(String, String)> {
+    let contents = fs::read_to_string(data_dir().join(game.dir_name()).join("UPSTREAM")).ok()?;
     let mut lines = contents.lines();
     let repo = lines.next()?.trim().to_owned();
     let rev = lines.next()?.trim().to_owned();
@@ -114,40 +156,61 @@ fn read_pin() -> Option<(String, String)> {
 
 fn data_sync(args: Vec<String>) -> anyhow::Result<()> {
     let options = SyncOptions::parse(args)?;
-    let data_dir = data_dir();
-    fs::create_dir_all(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
+    let root = data_dir();
+    fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+
+    for &game in &options.games {
+        let (pinned_repo, pinned_rev) = read_pin(game)
+            .unwrap_or_else(|| (game.default_repo().to_owned(), DEFAULT_REV.to_owned()));
+        let repo = options.repo.as_deref().unwrap_or(&pinned_repo);
+        let rev = options.rev.as_deref().unwrap_or(&pinned_rev);
+        sync_one_game(&root, game, repo, rev, &options.languages)?;
+    }
+
+    Ok(())
+}
+
+fn sync_one_game(
+    root: &Path,
+    game: GameTarget,
+    repo: &str,
+    rev: &str,
+    languages: &[&str],
+) -> anyhow::Result<()> {
+    let game_dir = root.join(game.dir_name());
+    fs::create_dir_all(&game_dir).with_context(|| format!("create {}", game_dir.display()))?;
 
     let mut checksums = String::new();
 
-    for lang in &options.languages {
-        let dir = data_dir.join(lang);
+    for lang in languages {
+        let dir = game_dir.join(lang);
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
 
         for file in DATA_FILES {
             let url = format!(
-                "https://raw.githubusercontent.com/{}/{}/renderer/public/data/{}/{}",
-                options.repo, options.rev, lang, file,
+                "https://raw.githubusercontent.com/{repo}/{rev}/renderer/public/data/{lang}/{file}"
             );
             let bytes = download(&url)?;
             let path = dir.join(file);
             fs::write(&path, &bytes).with_context(|| format!("write {}", path.display()))?;
             checksums.push_str(&format!("{}  {lang}/{file}\n", hex_digest(&bytes)));
-            println!("{:<40} {:>9} B", format!("{lang}/{file}"), bytes.len());
+            println!(
+                "{:<46} {:>9} B",
+                format!("{}/{lang}/{file}", game.dir_name()),
+                bytes.len()
+            );
         }
     }
 
-    fs::write(data_dir.join("SHA256SUMS"), &checksums).context("write data/SHA256SUMS")?;
-    fs::write(
-        data_dir.join("UPSTREAM"),
-        format!("{}\n{}\n", options.repo, options.rev),
-    )
-    .context("write data/UPSTREAM")?;
+    fs::write(game_dir.join("SHA256SUMS"), &checksums)
+        .with_context(|| format!("write {}/SHA256SUMS", game.dir_name()))?;
+    fs::write(game_dir.join("UPSTREAM"), format!("{repo}\n{rev}\n"))
+        .with_context(|| format!("write {}/UPSTREAM", game.dir_name()))?;
 
     println!(
-        "\nsynced {} language(s) from {}/{}",
-        options.languages.len(),
-        options.repo,
-        options.rev
+        "\nsynced {} language(s) for {} from {repo}/{rev}\n",
+        languages.len(),
+        game.dir_name()
     );
 
     Ok(())
@@ -280,15 +343,21 @@ fn launcher(binary: &Path) {
 fn preview(args: Vec<String>) -> anyhow::Result<()> {
     let mut debug = false;
     let mut item_args = vec!["--preview".to_owned()];
-    for arg in args {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--debug" => debug = true,
+            "--game" => {
+                let game = args.next().context("--game needs a value")?;
+                item_args.push("--game".to_owned());
+                item_args.push(game);
+            }
             "--" => {}
             _ => item_args.push(arg),
         }
     }
     if item_args.len() == 1 {
-        bail!("usage: cargo xt preview <item.txt> [lang] [--debug]");
+        bail!("usage: cargo xt preview <item.txt> [lang] [--game poe1|poe2] [--debug]");
     }
 
     let binary = build(debug)?;

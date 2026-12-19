@@ -1,0 +1,10 @@
+Item Class: Skill Gems
+Rarity: Gem
+Spark
+--------
+Level: 20
+Quality: +20% (augmented)
+--------
+Sockets: S S S S S
+--------
+Lightning, Projectile

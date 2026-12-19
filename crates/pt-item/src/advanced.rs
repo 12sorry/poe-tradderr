@@ -76,6 +76,20 @@ fn kind_of(header: &str, strings: &ClientStrings) -> ModifierType {
         return ModifierType::Implicit;
     }
 
+    // PoE 2 prefixes the modifier label with `Fractured`, `Desecrated`, or `Crafted`.
+    for (key, kind) in [
+        ("FRACTURED_MODIFIER", ModifierType::Fractured),
+        ("DESECRATED_MODIFIER", ModifierType::Desecrated),
+        ("CRAFTED_MODIFIER", ModifierType::Crafted),
+    ] {
+        if strings
+            .text(key)
+            .is_ok_and(|prefix| label.starts_with(prefix))
+        {
+            return kind;
+        }
+    }
+
     for (keys, kind) in [
         (
             &["CRAFTED_PREFIX", "CRAFTED_SUFFIX"][..],
@@ -92,6 +106,10 @@ fn kind_of(header: &str, strings: &ClientStrings) -> ModifierType {
                 "VESTIGIAL_IMPLICIT",
             ][..],
             ModifierType::Implicit,
+        ),
+        (
+            &["ENCHANT_MODIFIER", "CORRUPTED_MODIFIER"][..],
+            ModifierType::Enchant,
         ),
     ] {
         if keys
