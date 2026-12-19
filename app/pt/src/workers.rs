@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use iced::futures::SinkExt as _;
 use pt_data::Game;
-use pt_host::hotkey::{Combo, Hotkeys};
+use pt_host::hotkey::{Combo, HotkeyEvent, Hotkeys};
 use pt_host::{CaptureOptions, Host};
 use pt_item::Item;
 use pt_trade::{
@@ -62,12 +62,13 @@ pub(crate) fn watchdog_stream() -> impl iced::futures::Stream<Item = Message> {
 /// The signature is dictated by `Subscription::run_with`, which hands the stream builder a reference to
 /// the key it was registered with.
 pub(crate) fn hotkey_stream(
-    key: &(String, Combo, Combo),
+    key: &(String, Combo, Combo, Combo),
 ) -> impl iced::futures::Stream<Item = Message> + use<> {
-    let (x_display, capture_combo, settings_combo) = key.clone();
+    let (x_display, capture_combo, lock_combo, settings_combo) = key.clone();
     tracing::info!(
         %x_display,
         capture = %capture_combo,
+        lock = %lock_combo,
         settings = %settings_combo,
         "starting the hotkey listener"
     );
@@ -75,7 +76,10 @@ pub(crate) fn hotkey_stream(
         16,
         move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
             let mut combos = vec![capture_combo];
-            if settings_combo != capture_combo {
+            if !combos.contains(&lock_combo) {
+                combos.push(lock_combo);
+            }
+            if !combos.contains(&settings_combo) {
                 combos.push(settings_combo);
             }
             let (guard_tx, guard_rx) = iced::futures::channel::oneshot::channel();
@@ -89,8 +93,12 @@ pub(crate) fn hotkey_stream(
                         return;
                     }
                     let _ = fwd_out.try_send(Message::HotkeyReady);
-                    for press in receiver {
-                        if fwd_out.try_send(Message::Hotkey(press)).is_err() {
+                    for event in receiver {
+                        let message = match event {
+                            HotkeyEvent::Pressed(press) => Message::Hotkey(press),
+                            HotkeyEvent::Released(combo) => Message::HotkeyReleased(combo),
+                        };
+                        if fwd_out.try_send(message).is_err() {
                             return;
                         }
                     }
@@ -99,7 +107,13 @@ pub(crate) fn hotkey_stream(
                     )));
                 }
                 Err(error) => {
-                    tracing::error!(%error, capture = %capture_combo, settings = %settings_combo, "global hotkeys are unavailable");
+                    tracing::error!(
+                        %error,
+                        capture = %capture_combo,
+                        lock = %lock_combo,
+                        settings = %settings_combo,
+                        "global hotkeys are unavailable"
+                    );
                     let _ = output.try_send(Message::HotkeyError(error.to_string()));
                 }
             });
@@ -147,22 +161,31 @@ pub(crate) async fn copy_text(host: Arc<Mutex<Host>>, text: String) {
 pub(crate) async fn capture(
     host: Arc<Mutex<Host>>,
     options: CaptureOptions,
+    hold_combo: Option<Combo>,
     ui_lang: Lang,
 ) -> Result<CaptureResult, String> {
     run_blocking(move || {
         let started = Instant::now();
-        let item = lock(&host).capture_item_text(&options).map_err(|error| {
-            tracing::warn!(
-                capture_ms = started.elapsed().as_millis() as u64,
-                %error,
-                "item capture failed"
-            );
-            error.to_string()
-        })?;
+        let (item, hold_still_down) = {
+            let mut host = lock(&host);
+            let item = host.capture_item_text(&options).map_err(|error| {
+                tracing::warn!(
+                    capture_ms = started.elapsed().as_millis() as u64,
+                    %error,
+                    "item capture failed"
+                );
+                error.to_string()
+            })?;
+            // Sample physical hold state after `send_copy`'s `InjectGuard` finishes so a quick
+            // tap that already released before the panel opened skips the trade query.
+            let hold_still_down = hold_combo.is_none_or(|combo| host.is_combo_held(combo));
+            (item, hold_still_down)
+        };
         let capture_ms = started.elapsed().as_millis() as u64;
         let game = host_game_to_data(item.game);
         tracing::info!(
             capture_ms,
+            hold_still_down,
             game = %game.label(),
             language = item.language,
             "item captured"
@@ -172,7 +195,11 @@ pub(crate) async fn capture(
         } else {
             Err(unsupported_language_error(item.language, Some(&ui_lang)))
         };
-        Ok(CaptureResult { item, parsed })
+        Ok(CaptureResult {
+            item,
+            parsed,
+            hold_still_down,
+        })
     })
     .await
     .and_then(|result| result)
@@ -190,11 +217,12 @@ fn parse_item_caught(game: Game, text: &str, lang: &str) -> Result<Item, String>
     .unwrap_or_else(|_| Err(String::from("the item text could not be parsed")))
 }
 
-/// Says whether the connected host still sees the game window, off the UI thread.
-pub(crate) async fn host_alive(host: Arc<Mutex<Host>>) -> bool {
-    run_blocking(move || lock(&host).game().is_ok())
+/// Reports the current game window geometry off the UI thread, or `None` if it disappeared.
+pub(crate) async fn host_alive(host: Arc<Mutex<Host>>) -> Option<pt_host::WindowGeometry> {
+    run_blocking(move || lock(&host).game().ok().map(|game| game.geometry))
         .await
-        .unwrap_or(false)
+        .ok()
+        .flatten()
 }
 
 /// Runs the league / currency overview warm-up off the UI thread.

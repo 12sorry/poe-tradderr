@@ -7,11 +7,10 @@
 
 use std::path::PathBuf;
 
-use iced_exwlshell::reexport::{Anchor, OutputOption};
+use iced_exwlshell::reexport::OutputOption;
 use pt_data::Game;
-use pt_host::ScreenSide;
 use pt_host::hotkey::Combo;
-use pt_trade::ListingAge;
+use pt_trade::{ListingAge, PriceCurrency};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CopyMode {
@@ -23,12 +22,15 @@ pub enum CopyMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub hotkey: Combo,
+    pub lock_hotkey: Combo,
     pub settings_hotkey: Combo,
     pub copy_mode: CopyMode,
     pub listing_age: ListingAge,
     pub league: Option<String>,
     pub poe1_league: Option<String>,
     pub poe2_league: Option<String>,
+    pub poe1_currency: PriceCurrency,
+    pub poe2_currency: PriceCurrency,
     pub language: Option<String>,
     pub poe2_instant_buyout: bool,
     /// Optional `POESESSID` cookie used only for GGG trade endpoints (account-scoped rate limits).
@@ -41,12 +43,15 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: Combo::CTRL_D,
+            lock_hotkey: Combo::CTRL_ALT_D,
             settings_hotkey: Combo::SHIFT_SPACE,
             copy_mode: CopyMode::Advanced,
             listing_age: ListingAge::Any,
             league: None,
             poe1_league: None,
             poe2_league: None,
+            poe1_currency: PriceCurrency::ChaosDivine,
+            poe2_currency: PriceCurrency::ExaltedDivine,
             language: None,
             poe2_instant_buyout: false,
             poesessid: None,
@@ -116,6 +121,15 @@ impl Config {
                         warnings.push(format!("config line {line_no}: hotkey {error}"))
                     }
                 },
+                ("", "lock_hotkey") => match parse_string(raw_value) {
+                    Ok(spec) => match Combo::parse(&spec) {
+                        Ok(combo) => config.lock_hotkey = combo,
+                        Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: lock_hotkey {error}"))
+                    }
+                },
                 ("", "settings_hotkey") => match parse_string(raw_value) {
                     Ok(spec) => match Combo::parse(&spec) {
                         Ok(combo) => config.settings_hotkey = combo,
@@ -164,6 +178,24 @@ impl Config {
                         warnings.push(format!("config line {line_no}: poe2_league {error}"))
                     }
                 },
+                ("", "poe1_currency") => match parse_string(raw_value) {
+                    Ok(value) => match PriceCurrency::parse_for(Game::Poe1, &value) {
+                        Ok(currency) => config.poe1_currency = currency,
+                        Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: poe1_currency {error}"))
+                    }
+                },
+                ("", "poe2_currency") => match parse_string(raw_value) {
+                    Ok(value) => match PriceCurrency::parse_for(Game::Poe2, &value) {
+                        Ok(currency) => config.poe2_currency = currency,
+                        Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                    },
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: poe2_currency {error}"))
+                    }
+                },
                 ("", "language") => match parse_string(raw_value) {
                     Ok(value) => config.language = non_auto(value),
                     Err(error) => {
@@ -197,11 +229,14 @@ impl Config {
                 },
                 ("panel", "anchor") => match parse_string(raw_value) {
                     Ok(value) => match value.to_ascii_lowercase().as_str() {
+                        "inventory" | "center" | "top" => {
+                            config.panel.anchor = PanelAnchor::Inventory
+                        }
                         "auto" => config.panel.anchor = PanelAnchor::Auto,
                         "left" => config.panel.anchor = PanelAnchor::Left,
                         "right" => config.panel.anchor = PanelAnchor::Right,
                         other => warnings.push(format!(
-                            "config line {line_no}: unknown panel.anchor {other:?}; expected auto, left, or right"
+                            "config line {line_no}: unknown panel.anchor {other:?}; expected inventory, auto, left, or right"
                         )),
                     },
                     Err(error) => {
@@ -251,6 +286,14 @@ impl Config {
         per_game.or(self.league.as_deref())
     }
 
+    /// Returns the configured price-check currency filter/display mode for `game`.
+    pub fn currency_for(&self, game: Game) -> PriceCurrency {
+        match game {
+            Game::Poe1 => self.poe1_currency,
+            Game::Poe2 => self.poe2_currency,
+        }
+    }
+
     /// Returns `PT_POESESSID` when set, otherwise `config.poesessid`.
     pub fn effective_poesessid(&self) -> Option<String> {
         if let Some(value) = std::env::var_os("PT_POESESSID") {
@@ -268,6 +311,10 @@ impl Config {
         out.push_str(&format!(
             "hotkey = {}\n",
             toml_quote(&self.hotkey.to_string())
+        ));
+        out.push_str(&format!(
+            "lock_hotkey = {}\n",
+            toml_quote(&self.lock_hotkey.to_string())
         ));
         out.push_str(&format!(
             "settings_hotkey = {}\n",
@@ -291,6 +338,14 @@ impl Config {
         if let Some(league) = &self.poe2_league {
             out.push_str(&format!("poe2_league = {}\n", toml_quote(league)));
         }
+        out.push_str(&format!(
+            "poe1_currency = {:?}\n",
+            self.poe1_currency.as_config_str()
+        ));
+        out.push_str(&format!(
+            "poe2_currency = {:?}\n",
+            self.poe2_currency.as_config_str()
+        ));
         let status = if self.poe2_instant_buyout {
             "securable"
         } else {
@@ -303,6 +358,7 @@ impl Config {
 
         out.push_str("\n[panel]\n");
         let anchor = match self.panel.anchor {
+            PanelAnchor::Inventory => "inventory",
             PanelAnchor::Auto => "auto",
             PanelAnchor::Left => "left",
             PanelAnchor::Right => "right",
@@ -363,25 +419,12 @@ impl PanelConfig {
             PanelOutput::Named(name) => OutputOption::OutputName(name.clone()),
         }
     }
-
-    /// Picks the panel edge anchor. In `Auto` mode the panel sits on the side opposite the mouse
-    /// cursor so it does not cover the hovered item or nearby stash tabs.
-    pub fn anchor_for(&self, pointer: Option<ScreenSide>, fallback: Anchor) -> Anchor {
-        match self.anchor {
-            PanelAnchor::Left => Anchor::Top | Anchor::Left,
-            PanelAnchor::Right => Anchor::Top | Anchor::Right,
-            PanelAnchor::Auto => match pointer {
-                Some(ScreenSide::Left) => Anchor::Top | Anchor::Right,
-                Some(ScreenSide::Right) => Anchor::Top | Anchor::Left,
-                None => fallback,
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanelAnchor {
     #[default]
+    Inventory,
     Auto,
     Left,
     Right,
@@ -504,13 +547,14 @@ mod tests {
         let (cfg, warnings) = Config::parse("");
         assert!(warnings.is_empty());
         assert_eq!(cfg.hotkey, Combo::CTRL_D);
+        assert_eq!(cfg.lock_hotkey, Combo::CTRL_ALT_D);
         assert_eq!(cfg.settings_hotkey, Combo::SHIFT_SPACE);
         assert_eq!(cfg.league, None);
         assert_eq!(cfg.poe1_league, None);
         assert_eq!(cfg.poe2_league, None);
         assert_eq!(cfg.language, None);
         assert!(!cfg.poe2_instant_buyout);
-        assert_eq!(cfg.panel.anchor, PanelAnchor::Auto);
+        assert_eq!(cfg.panel.anchor, PanelAnchor::Inventory);
         assert_eq!(cfg.panel.output, PanelOutput::Active);
         assert!(cfg.clipboard.restore);
     }
@@ -575,7 +619,7 @@ mod tests {
         "#;
         let (cfg, warnings) = Config::parse(src);
         assert_eq!(cfg.hotkey, Combo::CTRL_D);
-        assert_eq!(cfg.panel.anchor, PanelAnchor::Auto);
+        assert_eq!(cfg.panel.anchor, PanelAnchor::Inventory);
         assert!(cfg.clipboard.restore);
         assert_eq!(warnings.len(), 4);
         assert!(warnings[0].contains("reserved"));
@@ -585,38 +629,12 @@ mod tests {
     }
 
     #[test]
-    fn anchor_for_places_panel_opposite_pointer_in_auto_mode() {
-        let auto = PanelConfig {
-            anchor: PanelAnchor::Auto,
-            output: PanelOutput::Active,
-        };
-        let fallback = Anchor::Top | Anchor::Left;
-        assert_eq!(
-            auto.anchor_for(Some(ScreenSide::Left), fallback),
-            Anchor::Top | Anchor::Right
-        );
-        assert_eq!(
-            auto.anchor_for(Some(ScreenSide::Right), fallback),
-            Anchor::Top | Anchor::Left
-        );
-        assert_eq!(auto.anchor_for(None, fallback), fallback);
-
-        let left = PanelConfig {
-            anchor: PanelAnchor::Left,
-            output: PanelOutput::Active,
-        };
-        assert_eq!(
-            left.anchor_for(Some(ScreenSide::Right), Anchor::Top | Anchor::Right),
-            Anchor::Top | Anchor::Left
-        );
-        let right = PanelConfig {
-            anchor: PanelAnchor::Right,
-            output: PanelOutput::Active,
-        };
-        assert_eq!(
-            right.anchor_for(Some(ScreenSide::Left), Anchor::Top | Anchor::Left),
-            Anchor::Top | Anchor::Right
-        );
+    fn center_and_top_aliases_parse_as_inventory_anchor() {
+        for alias in ["inventory", "center", "top"] {
+            let (cfg, warnings) = Config::parse(&format!("[panel]\nanchor = {alias:?}\n"));
+            assert!(warnings.is_empty(), "alias {alias}: {warnings:?}");
+            assert_eq!(cfg.panel.anchor, PanelAnchor::Inventory);
+        }
     }
 
     #[test]
@@ -661,12 +679,15 @@ mod tests {
     fn settings_hotkey_parses_and_config_round_trips_through_toml() {
         let original = Config {
             hotkey: Combo::parse("Ctrl+D").unwrap(),
+            lock_hotkey: Combo::parse("Ctrl+Alt+F").unwrap(),
             settings_hotkey: Combo::parse("Ctrl+Tab").unwrap(),
             copy_mode: CopyMode::Plain,
             listing_age: ListingAge::Week1,
             league: None,
             poe1_league: Some(String::from("Standard")),
             poe2_league: Some(String::from("Dawn \"Quoted\"")),
+            poe1_currency: PriceCurrency::Divine,
+            poe2_currency: PriceCurrency::Chaos,
             language: Some(String::from("ru")),
             poe2_instant_buyout: true,
             poesessid: Some(String::from("sess_123")),
@@ -687,5 +708,41 @@ mod tests {
         let (round_tripped, warnings) = Config::parse(&backtick_cfg.to_toml());
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert_eq!(round_tripped.hotkey, Combo::new(0, 0x0060));
+    }
+
+    #[test]
+    fn currency_defaults_parse_and_warn_on_invalid() {
+        let (defaults, warnings) = Config::parse("");
+        assert!(warnings.is_empty());
+        assert_eq!(defaults.poe1_currency, PriceCurrency::ChaosDivine);
+        assert_eq!(defaults.poe2_currency, PriceCurrency::ExaltedDivine);
+        assert_eq!(
+            defaults.currency_for(Game::Poe1),
+            PriceCurrency::ChaosDivine
+        );
+        assert_eq!(
+            defaults.currency_for(Game::Poe2),
+            PriceCurrency::ExaltedDivine
+        );
+
+        let (cfg, warnings) = Config::parse(
+            r#"
+            poe1_currency = "chaos"
+            poe2_currency = "exalted"
+            "#,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.poe1_currency, PriceCurrency::Chaos);
+        assert_eq!(cfg.poe2_currency, PriceCurrency::Exalted);
+
+        let (invalid, warnings) = Config::parse(
+            r#"
+            poe1_currency = "exalted"
+            poe2_currency = "mirror"
+            "#,
+        );
+        assert_eq!(invalid.poe1_currency, PriceCurrency::ChaosDivine);
+        assert_eq!(invalid.poe2_currency, PriceCurrency::ExaltedDivine);
+        assert_eq!(warnings.len(), 2);
     }
 }

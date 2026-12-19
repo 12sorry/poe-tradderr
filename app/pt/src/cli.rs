@@ -186,7 +186,27 @@ pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Res
     }
 
     let data = game_data(game, lang).map_err(anyhow::Error::msg)?;
-    let request = pt_trade::build_query(&item, &league, &data);
+    let (stats, pseudo) = pt_trade::default_choices(&item, &data);
+    let props = pt_trade::property_choices(&item);
+    let status = if game == Game::Poe2 && config.poe2_instant_buyout {
+        pt_trade::ListingStatus::Securable
+    } else {
+        pt_trade::ListingStatus::Available
+    };
+    let currency = config.currency_for(game);
+    let target = currency.primary_unit(game);
+    let request = pt_trade::build_query_with_options(
+        &item,
+        &league,
+        &stats,
+        &props,
+        &pseudo,
+        pt_trade::QueryOptions {
+            status,
+            max_age: config.listing_age,
+            price_currency: Some(currency),
+        },
+    );
     println!("--- query ---");
     println!("{}", request.to_pretty_json()?);
 
@@ -209,14 +229,19 @@ pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Res
                 println!("rate       {} chaos per divine", amount_text(rate));
                 println!(
                     "median     {}",
-                    median_text(&Lang::english(), &outcome, Some(MarketRate::Poe1(rate)))
+                    median_text(
+                        &Lang::english(),
+                        &outcome,
+                        Some(MarketRate::Poe1(rate)),
+                        target,
+                    )
                 );
             }
             Err(error) => {
                 println!("rate       unavailable: {error}");
                 println!(
                     "median     {}",
-                    median_text(&Lang::english(), &outcome, None)
+                    median_text(&Lang::english(), &outcome, None, target)
                 );
             }
         }
@@ -230,14 +255,19 @@ pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Res
                 );
                 println!(
                     "median     {}",
-                    median_text(&Lang::english(), &outcome, Some(MarketRate::Poe2(rates)))
+                    median_text(
+                        &Lang::english(),
+                        &outcome,
+                        Some(MarketRate::Poe2(rates)),
+                        target,
+                    )
                 );
             }
             Err(error) => {
                 println!("rate       unavailable: {error}");
                 println!(
                     "median     {}",
-                    median_text(&Lang::english(), &outcome, None)
+                    median_text(&Lang::english(), &outcome, None, target)
                 );
             }
         }

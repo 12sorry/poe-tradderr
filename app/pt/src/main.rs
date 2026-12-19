@@ -24,15 +24,16 @@ use iced_exwlshell::daemon;
 use iced_exwlshell::reexport::{
     Anchor, KeyboardInteractivity, Layer, LayerSize, Margin, NewLayerShellSettings, OutputOption,
 };
-use iced_exwlshell::settings::{LayerShellSettings, StartMode};
+use iced_exwlshell::settings::{ExWlSettings, LayerShellSettings, StartMode};
+use iced_exwlshell::shell::{self, ExWlOutputInfo, ShellEvent, ShellReceiver};
 use iced_exwlshell::to_exwlshell_message;
 use pt_data::Game;
-use pt_host::hotkey::HotkeyPress;
-use pt_host::{CaptureOptions, CapturedItem, GameKind, Host};
+use pt_host::hotkey::{Combo, HotkeyPress};
+use pt_host::{CaptureOptions, CapturedItem, GameKind, Host, ScreenSide, WindowGeometry};
 use pt_item::Item;
 use pt_trade::{
-    BulkOutcome, CancelToken, ListingAge, ListingStatus, NinjaQuote, PropertyChoice, PropertyKind,
-    PseudoChoice, QueryOptions, SearchOutcome, StatChoice,
+    BulkOutcome, CancelToken, ListingAge, ListingStatus, NinjaQuote, PriceCurrency, PropertyChoice,
+    PropertyKind, PseudoChoice, QueryOptions, SearchOutcome, StatChoice,
 };
 
 use cache::game_data;
@@ -45,29 +46,21 @@ use workers::{
 };
 
 pub(crate) const GAME_TITLE: &str = "Path of Exile";
-/// Panel width in logical pixels. The height follows the content: every state change asks the
-/// compositor for exactly the height the blocks below need (see `App::relayout`).
-pub(crate) const PANEL_WIDTH: i32 = 560;
-/// Height at startup, and the height the panel keeps while it has nothing to show.
-pub(crate) const PANEL_HEIGHT: i32 = 640;
-/// Distance between the panel and the screen edges in logical pixels.
-pub(crate) const PANEL_MARGIN: i32 = 24;
+/// Default panel width in logical pixels (fits cleanly between Stash and Inventory, matching EE2).
+pub(crate) const PANEL_WIDTH: i32 = 520;
+/// Gap between the panel and compositor top bar / window edges in logical pixels.
+pub(crate) const PANEL_MARGIN: i32 = 8;
+/// Path of Exile 1 & 2 right/left sidebar (Inventory / Stash) width as a fraction of viewport
+/// height (exact `986px` at `1600px` height from Awakened PoE Trade / Exiled Exchange 2).
+const POE_SIDEBAR_RATIO: f64 = 986.0 / 1600.0;
 /// Outer padding of the panel, in logical pixels.
 pub(crate) const PADDING: i32 = 16;
 /// The gap between the panel's blocks. All spacing is a multiple of four.
 pub(crate) const SPACING: i32 = 12;
-/// The width left for content after the padding and border; chip wrapping is estimated from it.
-pub(crate) const CONTENT_WIDTH: f32 = 520.0;
-/// The price block's height, reserved even when there is no median or the search failed.
-pub(crate) const PRICE_HEIGHT: i32 = 100;
-/// The action bar's height.
-pub(crate) const ACTIONS_HEIGHT: i32 = 34;
 /// A price check shows the cheapest few; the browser link is the way to see the rest.
 pub(crate) const LISTINGS_SHOWN: usize = 5;
 /// The exchange has two currency buckets (divine and chaos); each shows this many offers.
 pub(crate) const BULK_LISTINGS_SHOWN: usize = 4;
-/// The expanded filter editor scrolls instead of growing past this height.
-pub(crate) const FILTER_SCROLL_HEIGHT: f32 = 240.0;
 /// How long a filter edit (bound typing or checkbox toggle) waits before sending a search.
 pub(crate) const DEBOUNCE_MS: u64 = 350;
 /// How often the overlay looks for the game / checks that it is still there.
@@ -78,26 +71,177 @@ pub(crate) const WATCHDOG_SECS: u64 = 3;
 /// Opening a surface on show and destroying it on hide (P1-6) prevents an invisible overlay from
 /// interfering with direct scanout/VRR or swallowing clicks on the game (P0-2).
 fn panel_shell_settings(
-    height: i32,
+    width: i32,
     anchor: Anchor,
+    margin: Margin,
     output_option: OutputOption,
 ) -> NewLayerShellSettings {
     NewLayerShellSettings {
-        size: LayerSize::px(PANEL_WIDTH as u32, height as u32),
+        size: LayerSize::fill_height(width as u32),
         layer: Layer::Overlay,
         anchor,
-        exclusive_zone: Some(-1),
-        margin: Some(Margin {
-            top: PANEL_MARGIN,
-            right: PANEL_MARGIN,
-            bottom: PANEL_MARGIN,
-            left: PANEL_MARGIN,
-        }),
+        // `0` respects compositor top bars instead of drawing behind/over them.
+        exclusive_zone: Some(0),
+        margin: Some(margin),
         keyboard_interactivity: KeyboardInteractivity::OnDemand,
         output_option,
         namespace: Some(App::namespace()),
         ..NewLayerShellSettings::default()
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OutputMetrics {
+    pub(crate) id: u32,
+    pub(crate) name: Option<String>,
+    pub(crate) logical_width: i32,
+    pub(crate) logical_height: i32,
+    pub(crate) scale_factor: f64,
+}
+
+fn output_metrics_from(output: &ExWlOutputInfo) -> Option<OutputMetrics> {
+    let info = &output.info;
+    let current_mode = info
+        .modes
+        .iter()
+        .find(|mode| mode.current)
+        .map(|mode| mode.dimensions);
+    let fallback_scale = f64::from(info.scale_factor.max(1));
+    let (logical_width, logical_height) = info.logical_size.or_else(|| {
+        current_mode.map(|(pw, ph)| {
+            (
+                (f64::from(pw) / fallback_scale).round() as i32,
+                (f64::from(ph) / fallback_scale).round() as i32,
+            )
+        })
+    })?;
+    if logical_width <= 0 || logical_height <= 0 {
+        return None;
+    }
+    let scale_factor = current_mode
+        .map(|(pw, ph)| {
+            let max_phys = f64::from(pw.max(ph));
+            let max_log = f64::from(logical_width.max(logical_height));
+            let ratio = max_phys / max_log;
+            if ratio.is_finite() && ratio > 0.25 {
+                ratio
+            } else {
+                fallback_scale
+            }
+        })
+        .unwrap_or(fallback_scale);
+    Some(OutputMetrics {
+        id: info.id,
+        name: info.name.clone(),
+        logical_width,
+        logical_height,
+        scale_factor,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PanelLayout {
+    width: i32,
+    anchor: Anchor,
+    margin: Margin,
+}
+
+fn compute_panel_layout(
+    panel_anchor: config::PanelAnchor,
+    pointer: Option<ScreenSide>,
+    output: Option<(i32, i32, f64)>,
+    game: Option<WindowGeometry>,
+) -> PanelLayout {
+    let (out_w, out_h, scale) = output.unwrap_or((1920, 1080, 1.0));
+    let scale = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let (mut avail_w, mut avail_h) = (out_w, out_h);
+    let mut game_w = out_w;
+    if let Some(geom) = game
+        && geom.width >= 320
+        && geom.height >= 240
+    {
+        game_w = (f64::from(geom.width) / scale).round() as i32;
+        let game_h = (f64::from(geom.height) / scale).round() as i32;
+        avail_w = out_w.min(game_w).max(360);
+        avail_h = out_h.min(game_h).max(300);
+    }
+
+    let width = target_panel_width(avail_w);
+    let raw_sidebar = (f64::from(avail_h) * POE_SIDEBAR_RATIO).round() as i32;
+    let edge_inset = if out_w > game_w && out_w - game_w <= 64 {
+        (out_w - game_w) / 2
+    } else {
+        PANEL_MARGIN
+    };
+    let max_sidebar = (out_w - width - PANEL_MARGIN).max(PANEL_MARGIN);
+    let sidebar_margin = (edge_inset + raw_sidebar).clamp(PANEL_MARGIN, max_sidebar);
+
+    let vert = Anchor::Top | Anchor::Bottom;
+    let (anchor, margin) = match panel_anchor {
+        config::PanelAnchor::Inventory => (
+            vert | Anchor::Right,
+            Margin {
+                top: PANEL_MARGIN,
+                right: sidebar_margin,
+                bottom: PANEL_MARGIN,
+                left: PANEL_MARGIN,
+            },
+        ),
+        config::PanelAnchor::Auto => match pointer {
+            Some(ScreenSide::Left) => (
+                vert | Anchor::Left,
+                Margin {
+                    top: PANEL_MARGIN,
+                    right: PANEL_MARGIN,
+                    bottom: PANEL_MARGIN,
+                    left: sidebar_margin,
+                },
+            ),
+            Some(ScreenSide::Right) | None => (
+                vert | Anchor::Right,
+                Margin {
+                    top: PANEL_MARGIN,
+                    right: sidebar_margin,
+                    bottom: PANEL_MARGIN,
+                    left: PANEL_MARGIN,
+                },
+            ),
+        },
+        config::PanelAnchor::Left => (
+            vert | Anchor::Left,
+            Margin {
+                top: PANEL_MARGIN,
+                right: PANEL_MARGIN,
+                bottom: PANEL_MARGIN,
+                left: PANEL_MARGIN,
+            },
+        ),
+        config::PanelAnchor::Right => (
+            vert | Anchor::Right,
+            Margin {
+                top: PANEL_MARGIN,
+                right: PANEL_MARGIN,
+                bottom: PANEL_MARGIN,
+                left: PANEL_MARGIN,
+            },
+        ),
+    };
+
+    PanelLayout {
+        width,
+        anchor,
+        margin,
+    }
+}
+
+fn target_panel_width(avail_w: i32) -> i32 {
+    ((avail_w as f32 * 0.36).round() as i32)
+        .clamp(420, PANEL_WIDTH)
+        .min((avail_w - PANEL_MARGIN * 2).max(360))
 }
 
 pub(crate) fn host_game_to_data(game: GameKind) -> Game {
@@ -116,6 +260,7 @@ pub(crate) fn host_game_to_data(game: GameKind) -> Game {
 pub(crate) struct CaptureResult {
     pub(crate) item: CapturedItem,
     pub(crate) parsed: Result<Item, String>,
+    pub(crate) hold_still_down: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -155,8 +300,25 @@ fn main() -> anyhow::Result<()> {
         tracing::warn!("{warning}");
     }
 
+    let (shell_broadcast, shell_events) = shell::channel();
+    let wl_settings = ExWlSettings {
+        shell_broadcast,
+        layer_settings: LayerShellSettings {
+            start_mode: StartMode::Background,
+            ..LayerShellSettings::default()
+        },
+        ..ExWlSettings::default()
+    };
+
     daemon(
-        move || App::boot(preview.clone(), config.clone(), config_warnings.clone()),
+        move || {
+            App::boot(
+                preview.clone(),
+                config.clone(),
+                config_warnings.clone(),
+                shell_events.clone(),
+            )
+        },
         App::namespace,
         App::update,
         App::view,
@@ -164,10 +326,7 @@ fn main() -> anyhow::Result<()> {
     .theme(iced::Theme::Dark)
     .style(App::style)
     .subscription(App::subscription)
-    .layer_settings(LayerShellSettings {
-        start_mode: StartMode::Background,
-        ..LayerShellSettings::default()
-    })
+    .wl_settings(wl_settings)
     .run()
     .map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -213,6 +372,8 @@ pub(crate) struct App {
     pub(crate) instant_buyout: bool,
     /// Optional listing freshness cap (`trade_filters.filters.indexed`).
     pub(crate) listing_age: ListingAge,
+    /// Active buyout price currency filter and primary display currency.
+    pub(crate) price_currency: PriceCurrency,
     /// Trigger keysym remembered when a capture is deferred until `Host::connect` completes.
     pending_trigger_keysym: Option<u32>,
     /// Why the last capture failed, if it did. Shown above the price until the next capture.
@@ -229,12 +390,22 @@ pub(crate) struct App {
     capture_when_connected: bool,
     /// The active layer surface id while the panel is open, or `None` when hidden/destroyed (P1-6).
     window_id: Option<iced::window::Id>,
-    /// Logical height the surface is currently sized to.
-    panel_height: i32,
-    /// Anchor requested for the panel (computed from `config.panel.anchor` and pointer side).
-    active_anchor: Anchor,
+    /// Logical width the surface is currently sized to.
+    pub(crate) panel_width: i32,
+    /// Horizontal half of the game window holding the cursor on the last capture (`Auto` mode).
+    last_pointer_side: Option<ScreenSide>,
     /// Anchor currently applied to the open layer surface.
     applied_anchor: Anchor,
+    /// Margin currently applied to the open layer surface.
+    applied_margin: Margin,
+    /// Known Wayland outputs and their logical dimensions / scale factors.
+    outputs: Vec<OutputMetrics>,
+    /// Wayland output id where the active panel surface currently sits.
+    active_output_id: Option<u32>,
+    /// Latest X11 geometry of the game window (refreshed on connect, capture, and watchdog ticks).
+    game_geometry: Option<WindowGeometry>,
+    /// Broadcast receiver for Wayland output additions, updates, and removals.
+    shell_events: ShellReceiver,
     /// Whether this is the overlay (`true`) and not a `--preview` workbench. A preview runs next to
     /// the real overlay and must not fight it over the game or the hotkey.
     live: bool,
@@ -243,8 +414,12 @@ pub(crate) struct App {
     reveal_after_capture: bool,
     /// A check of the game window is already in flight.
     probing: bool,
+    /// Active quick (hold-to-show) combo; `None` when the panel is pinned.
+    quick_mode: Option<Combo>,
     /// Whether the in-overlay Settings screen is currently shown.
     pub(crate) settings_open: bool,
+    /// Whether closing Settings should hide the panel again (when opened from the hidden state).
+    hide_after_settings: bool,
     /// Editable draft of `config` while Settings is open.
     pub(crate) settings_draft: settings::SettingsDraft,
 }
@@ -325,8 +500,14 @@ pub(crate) enum Message {
     /// The periodic check of the connection: it reconnects while the game is not there and watches
     /// the window once it is (the game may be restarted, or XWayland may come back).
     Watchdog,
-    /// Whether the connected host still sees the game window.
-    HostChecked(bool),
+    /// Latest game window geometry returned by the watchdog probe (`None` if the game is gone).
+    HostChecked(Option<WindowGeometry>),
+    /// A Wayland monitor was added or changed resolution / scale.
+    OutputUpdated(OutputMetrics),
+    /// The active panel surface moved onto `OutputMetrics`.
+    WindowOutputChanged(iced::window::Id, OutputMetrics),
+    /// A Wayland monitor was removed.
+    OutputRemoved(u32),
     /// The host found the game (or did not); the connection runs off the UI thread because
     /// scanning every X window can take a while on a busy server.
     Connected(Result<Arc<Host>, String>),
@@ -354,6 +535,8 @@ pub(crate) enum Message {
     ToggleInstantBuyout,
     /// Cycles the listing freshness filter (`Any -> 1d -> 3d -> 1w -> Any`).
     CycleListingAge,
+    /// Cycles the buyout price / display currency filter for the current game.
+    CyclePriceCurrency,
     /// A filter row's checkbox was toggled; the bool is the new state.
     FilterToggled(usize, bool),
     /// A value was typed into a row; the bool is `true` for the upper bound.
@@ -366,6 +549,10 @@ pub(crate) enum Message {
     LoosenFilters,
     /// A global hotkey fired while the game had the focus.
     Hotkey(HotkeyPress),
+    /// The hold portion of a quick-mode hotkey was released.
+    HotkeyReleased(Combo),
+    /// A key was released while the overlay surface held Wayland keyboard focus.
+    WindowKeyReleased(iced::keyboard::Key),
     /// Sent by the tray icon's left click.
     TogglePanel,
     ShowPanel,
@@ -377,10 +564,13 @@ pub(crate) enum Message {
     SaveSettings,
     ResetSettings,
     SettingsHotkeyChanged(String),
+    SettingsLockHotkeyChanged(String),
     SettingsOpenHotkeyChanged(String),
     SettingsLanguageChanged(Option<String>),
     SettingsPoe1LeagueChanged(String),
     SettingsPoe2LeagueChanged(String),
+    SettingsPoe1CurrencyChanged(PriceCurrency),
+    SettingsPoe2CurrencyChanged(PriceCurrency),
     SettingsCopyModeChanged(config::CopyMode),
     SettingsInstantBuyoutChanged(bool),
     SettingsListingAgeChanged(ListingAge),
@@ -396,6 +586,7 @@ impl App {
         preview: Option<Preview>,
         config: config::Config,
         config_warnings: Vec<String>,
+        shell_events: ShellReceiver,
     ) -> (Self, Task<Message>) {
         // The panel language: `PT_LANG` wins, then `config.language`, then the language of a
         // previewed item, then English until the first capture names the client language.
@@ -418,7 +609,7 @@ impl App {
         } else {
             None
         };
-        let initial_anchor = config.panel.anchor_for(None, Anchor::Top | Anchor::Left);
+        let initial_layout = compute_panel_layout(config.panel.anchor, None, None, None);
         let (notice, notice_is_error) = if config_warnings.is_empty() {
             (None, false)
         } else {
@@ -445,6 +636,7 @@ impl App {
             active_cancel: None,
             instant_buyout: config.poe2_instant_buyout,
             listing_age: config.listing_age,
+            price_currency: config.currency_for(initial_game),
             pending_trigger_keysym: None,
             capture_error: None,
             notice,
@@ -454,13 +646,20 @@ impl App {
             connecting: false,
             capture_when_connected: false,
             window_id: None,
-            panel_height: PANEL_HEIGHT,
-            active_anchor: initial_anchor,
-            applied_anchor: initial_anchor,
+            panel_width: initial_layout.width,
+            last_pointer_side: None,
+            applied_anchor: initial_layout.anchor,
+            applied_margin: initial_layout.margin,
+            outputs: Vec::new(),
+            active_output_id: None,
+            game_geometry: None,
+            shell_events,
             live: preview.is_none(),
             reveal_after_capture: false,
             probing: false,
+            quick_mode: None,
             settings_open: false,
+            hide_after_settings: false,
             settings_draft: settings::SettingsDraft::from_config(&config),
             lang,
             lang_forced: forced.is_some() || config.language.is_some(),
@@ -479,10 +678,10 @@ impl App {
             // the expanded panel can be screenshotted.
             app.filters_open = std::env::var_os("PT_FILTERS_OPEN").is_some();
             tasks.push(app.start_search());
+            tasks.push(app.show());
         } else {
             tasks.push(app.connect());
         }
-        tasks.push(app.show());
         (app, Task::batch(tasks))
     }
 
@@ -506,11 +705,8 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let keys = iced::keyboard::listen().filter_map(|event| {
-            let iced::keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
-                return None;
-            };
-            match key.as_ref() {
+        let keys = iced::keyboard::listen().filter_map(|event| match event {
+            iced::keyboard::Event::KeyPressed { key, modifiers, .. } => match key.as_ref() {
                 iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => {
                     Some(Message::EscapePressed)
                 }
@@ -518,7 +714,9 @@ impl App {
                     Some(Message::Quit)
                 }
                 _ => None,
-            }
+            },
+            iced::keyboard::Event::KeyReleased { key, .. } => Some(Message::WindowKeyReleased(key)),
+            _ => None,
         });
 
         let hotkeys = match &self.display {
@@ -526,6 +724,7 @@ impl App {
                 (
                     display.clone(),
                     self.config.hotkey,
+                    self.config.lock_hotkey,
                     self.config.settings_hotkey,
                 ),
                 hotkey_stream,
@@ -542,11 +741,24 @@ impl App {
             Subscription::none()
         };
 
+        let shell = self.shell_events.listen().filter_map(|event| match event {
+            ShellEvent::OutputAdded(info) | ShellEvent::OutputUpdated(info) => {
+                output_metrics_from(&info).map(Message::OutputUpdated)
+            }
+            ShellEvent::WindowOutputChanged {
+                window,
+                output: Some(info),
+            } => output_metrics_from(&info).map(|m| Message::WindowOutputChanged(window, m)),
+            ShellEvent::OutputRemoved(info) => Some(Message::OutputRemoved(info.info.id)),
+            _ => None,
+        });
+
         Subscription::batch([
             tray::subscription(),
             keys,
             hotkeys,
             watchdog,
+            shell,
             instance::subscription(),
             iced::window::close_events().map(Message::WindowClosed),
         ])
@@ -676,6 +888,7 @@ impl App {
         let options = QueryOptions {
             status,
             max_age: self.listing_age,
+            price_currency: Some(self.price_currency),
         };
         let league_override = self.config.league_override(item.game).map(str::to_owned);
         let (search, cancel) = self.next_search();
@@ -726,7 +939,11 @@ impl App {
         }))
     }
 
-    fn start_capture(&mut self, trigger_keysym: Option<u32>) -> Task<Message> {
+    fn start_capture(
+        &mut self,
+        trigger_keysym: Option<u32>,
+        hold_combo: Option<Combo>,
+    ) -> Task<Message> {
         if self.host.is_none() {
             // The lookup is asynchronous now, so the capture waits for its answer instead of
             // failing while the connection is still being made.
@@ -751,7 +968,10 @@ impl App {
             trigger_keysym,
         };
         let ui_lang = self.lang.clone();
-        Task::perform(capture(host, options, ui_lang), Message::Captured)
+        Task::perform(
+            capture(host, options, hold_combo, ui_lang),
+            Message::Captured,
+        )
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -771,7 +991,7 @@ impl App {
                 }
                 self.instant_buyout = config.poe2_instant_buyout;
                 self.listing_age = config.listing_age;
-                self.active_anchor = config.panel.anchor_for(None, self.active_anchor);
+                self.price_currency = config.currency_for(self.game);
                 let env_lang = lang::forced();
                 self.lang_forced = env_lang.is_some() || config.language.is_some();
                 if let Some(tag) = env_lang.or_else(|| config.language.clone()) {
@@ -794,6 +1014,8 @@ impl App {
             Message::WindowClosed(id) => {
                 if self.window_id == Some(id) {
                     self.window_id = None;
+                    self.settings_open = false;
+                    self.hide_after_settings = false;
                 }
                 Task::none()
             }
@@ -807,9 +1029,16 @@ impl App {
                 self.refresh_tray_status();
                 Task::none()
             }
-            Message::Refresh => self.start_search_with(true),
-            Message::Capture => self.start_capture(None),
+            Message::Refresh => {
+                self.quick_mode = None;
+                self.start_search_with(true)
+            }
+            Message::Capture => {
+                self.quick_mode = None;
+                self.start_capture(None, None)
+            }
             Message::FilterToggled(index, include) => {
+                self.quick_mode = None;
                 let sources = if let Some(row) = self.filters.get_mut(index) {
                     row.include = include;
                     match row.kind {
@@ -844,6 +1073,7 @@ impl App {
                 Task::perform(debounce(), move |()| Message::BoundSettled(revision))
             }
             Message::BoundChanged(index, upper, text) => {
+                self.quick_mode = None;
                 if let Some(row) = self.filters.get_mut(index) {
                     if upper {
                         row.max = text;
@@ -865,11 +1095,13 @@ impl App {
                 }
             }
             Message::ApplyFilters => {
+                self.quick_mode = None;
                 // Applying by hand makes any pending debounce redundant.
                 self.filter_revision += 1;
                 self.start_search()
             }
             Message::LoosenFilters => {
+                self.quick_mode = None;
                 for row in &mut self.filters {
                     if !(row.searchable && row.include) {
                         continue;
@@ -883,15 +1115,23 @@ impl App {
                 self.start_search()
             }
             Message::ToggleFilters => {
+                self.quick_mode = None;
                 self.filters_open = !self.filters_open;
                 Task::none()
             }
             Message::ToggleInstantBuyout => {
+                self.quick_mode = None;
                 self.instant_buyout = !self.instant_buyout;
                 self.start_search()
             }
             Message::CycleListingAge => {
+                self.quick_mode = None;
                 self.listing_age = self.listing_age.next_preset();
+                self.start_search()
+            }
+            Message::CyclePriceCurrency => {
+                self.quick_mode = None;
+                self.price_currency = self.price_currency.next_preset(self.game);
                 self.start_search()
             }
             Message::Hotkey(press) => {
@@ -899,31 +1139,62 @@ impl App {
                 if combo == self.config.settings_hotkey {
                     tracing::info!(?combo, consumed = press.consumed, "hotkey toggled settings");
                     if self.is_visible() && self.settings_open {
-                        self.settings_open = false;
-                        return Task::none();
+                        return self.close_settings();
                     }
-                    self.settings_draft = settings::SettingsDraft::from_config(&self.config);
-                    self.settings_open = true;
-                    return self.show();
+                    return self.open_settings();
                 }
+                let is_pin = combo == self.config.lock_hotkey;
+                let hold_combo = (!is_pin).then_some(combo);
+                self.quick_mode = hold_combo;
                 tracing::info!(
                     ?combo,
                     consumed = press.consumed,
+                    quick = !is_pin,
                     "hotkey triggered a capture"
                 );
                 self.settings_open = false;
+                self.hide_after_settings = false;
                 // Defer opening the panel until capture completes when hidden so mapping a new
                 // `OnDemand` overlay surface cannot race with XTest `Ctrl+C` or jump corners after
                 // `pointer_side` arrives.
                 if !self.is_visible() {
                     self.reveal_after_capture = true;
                 }
-                // Always wait for the trigger key to be released before XTest injects `Ctrl+Alt+C`:
-                // for consumed `XGrabKey` chords this also lets X11 end the passive grab cleanly
-                // with the trigger bit cleared in `KeymapNotify` (preventing WASD drift on `Ctrl+D`).
-                self.start_capture(Some(combo.keysym))
+                // For consumed standalone keys (e.g. `` ` ``), the grab is already released so
+                // skip waiting; for modified chords (`Ctrl+D`, `Ctrl+Alt+D`), always wait for the
+                // trigger key release so X11 clears the key bit in `KeymapNotify`.
+                let trigger_keysym =
+                    (!(press.consumed && combo.modifiers == 0)).then_some(combo.keysym);
+                self.start_capture(trigger_keysym, hold_combo)
+            }
+            Message::HotkeyReleased(combo) => {
+                if self.quick_mode == Some(combo) {
+                    tracing::debug!(?combo, "closing quick-mode panel on key release");
+                    self.quick_mode = None;
+                    self.reveal_after_capture = false;
+                    self.cancel_search();
+                    return self.hide();
+                }
+                Task::none()
+            }
+            Message::WindowKeyReleased(key) => {
+                if let Some(combo) = self.quick_mode
+                    && key_matches_hold_release(&key, combo)
+                {
+                    tracing::debug!(
+                        ?combo,
+                        ?key,
+                        "closing quick-mode panel on window key release"
+                    );
+                    self.quick_mode = None;
+                    self.reveal_after_capture = false;
+                    self.cancel_search();
+                    return self.hide();
+                }
+                Task::none()
             }
             Message::CopyCaptured => {
+                self.quick_mode = None;
                 let Some(host) = self.host.as_ref().map(Arc::clone) else {
                     return Task::none();
                 };
@@ -945,8 +1216,13 @@ impl App {
                     Ok(host) => {
                         self.display = Some(host.display().to_owned());
                         if let Some(kind) = host.game_kind() {
-                            self.game = host_game_to_data(kind);
+                            let new_game = host_game_to_data(kind);
+                            if self.game != new_game {
+                                self.game = new_game;
+                                self.price_currency = self.config.currency_for(new_game);
+                            }
                         }
+                        self.game_geometry = host.game_geometry();
                         self.connection_error = None;
                         // This message is the only owner of the connection.
                         let host =
@@ -971,7 +1247,8 @@ impl App {
                     self.capture_when_connected = false;
                     let trigger = self.pending_trigger_keysym.take();
                     if self.host.is_some() {
-                        return self.start_capture(trigger);
+                        let hold = self.quick_mode;
+                        return self.start_capture(trigger, hold);
                     }
                 }
                 if self.host.is_some() {
@@ -989,13 +1266,26 @@ impl App {
                 let reveal = std::mem::take(&mut self.reveal_after_capture);
                 match result {
                     Ok(captured) => {
+                        if self.quick_mode.is_some() && !captured.hold_still_down {
+                            tracing::debug!(
+                                "quick-mode hold already released during capture; skipping search"
+                            );
+                            self.quick_mode = None;
+                            self.cancel_search();
+                            return if self.is_visible() {
+                                self.hide()
+                            } else {
+                                Task::none()
+                            };
+                        }
                         let game = host_game_to_data(captured.item.game);
                         let game_changed = self.game != game;
                         self.game = game;
-                        self.active_anchor = self
-                            .config
-                            .panel
-                            .anchor_for(captured.item.pointer_side, self.active_anchor);
+                        if game_changed {
+                            self.price_currency = self.config.currency_for(game);
+                        }
+                        self.game_geometry = Some(captured.item.game_geometry);
+                        self.last_pointer_side = captured.item.pointer_side;
                         self.refresh_tray_status();
                         let language = captured.item.language;
                         // The item text names the client language, so the panel's chrome can speak
@@ -1051,15 +1341,36 @@ impl App {
                 Task::none()
             }
             Message::Watchdog => self.watch_game(),
-            Message::HostChecked(alive) => {
+            Message::OutputUpdated(metrics) => {
+                self.upsert_output(metrics);
+                Task::none()
+            }
+            Message::WindowOutputChanged(id, metrics) => {
+                let output_id = metrics.id;
+                self.upsert_output(metrics);
+                if self.window_id == Some(id) {
+                    self.active_output_id = Some(output_id);
+                }
+                Task::none()
+            }
+            Message::OutputRemoved(id) => {
+                self.outputs.retain(|output| output.id != id);
+                if self.active_output_id == Some(id) {
+                    self.active_output_id = None;
+                }
+                Task::none()
+            }
+            Message::HostChecked(geom) => {
                 self.probing = false;
-                if alive {
+                if let Some(geom) = geom {
+                    self.game_geometry = Some(geom);
                     return Task::none();
                 }
                 // The game was restarted (or XWayland came back): drop the stale connection and
                 // wait for the next tick to find the new window.
                 tracing::info!("the game window is gone; waiting for it");
                 self.host = None;
+                self.game_geometry = None;
                 self.capture_when_connected = false;
                 self.connection_error = Some(String::from("the game window is gone"));
                 self.refresh_tray_status();
@@ -1152,6 +1463,7 @@ impl App {
                 Task::none()
             }
             Message::OpenSearch => {
+                self.quick_mode = None;
                 let url = match &self.trade {
                     TradeState::Matched { url, .. } => Some(url.as_str()),
                     TradeState::Ready(outcome) => Some(outcome.url.as_str()),
@@ -1169,47 +1481,51 @@ impl App {
                 Task::none()
             }
             Message::TogglePanel => {
+                self.quick_mode = None;
                 if self.is_visible() {
                     self.hide()
                 } else {
                     self.show()
                 }
             }
-            Message::ShowPanel => self.show(),
-            Message::HidePanel => self.hide(),
+            Message::ShowPanel => {
+                self.quick_mode = None;
+                self.show()
+            }
+            Message::HidePanel => {
+                self.quick_mode = None;
+                self.settings_open = false;
+                self.hide_after_settings = false;
+                self.hide()
+            }
             Message::EscapePressed => {
+                self.quick_mode = None;
                 if self.settings_open {
-                    self.settings_open = false;
-                    Task::none()
+                    self.close_settings()
                 } else {
                     self.hide()
                 }
             }
             Message::ToggleSettings => {
                 if self.settings_open {
-                    self.settings_open = false;
-                    Task::none()
+                    self.close_settings()
                 } else {
-                    self.settings_draft = settings::SettingsDraft::from_config(&self.config);
-                    self.settings_open = true;
-                    self.show()
+                    self.open_settings()
                 }
             }
-            Message::OpenSettings => {
-                self.settings_draft = settings::SettingsDraft::from_config(&self.config);
-                self.settings_open = true;
-                self.show()
-            }
-            Message::CloseSettings => {
-                self.settings_open = false;
-                Task::none()
-            }
+            Message::OpenSettings => self.open_settings(),
+            Message::CloseSettings => self.close_settings(),
             Message::ResetSettings => {
                 self.settings_draft = settings::SettingsDraft::defaults();
                 Task::none()
             }
             Message::SettingsHotkeyChanged(value) => {
                 self.settings_draft.hotkey = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsLockHotkeyChanged(value) => {
+                self.settings_draft.lock_hotkey = value;
                 self.settings_draft.error = None;
                 Task::none()
             }
@@ -1230,6 +1546,16 @@ impl App {
             }
             Message::SettingsPoe2LeagueChanged(value) => {
                 self.settings_draft.poe2_league = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsPoe1CurrencyChanged(value) => {
+                self.settings_draft.poe1_currency = value;
+                self.settings_draft.error = None;
+                Task::none()
+            }
+            Message::SettingsPoe2CurrencyChanged(value) => {
+                self.settings_draft.poe2_currency = value;
                 self.settings_draft.error = None;
                 Task::none()
             }
@@ -1282,12 +1608,13 @@ impl App {
                         != new_config.league_override(Game::Poe2);
                 let search_changed = league_changed
                     || self.config.poe2_instant_buyout != new_config.poe2_instant_buyout
-                    || self.config.listing_age != new_config.listing_age;
+                    || self.config.listing_age != new_config.listing_age
+                    || self.config.currency_for(self.game) != new_config.currency_for(self.game);
 
                 let save_result = new_config.save();
                 self.instant_buyout = new_config.poe2_instant_buyout;
                 self.listing_age = new_config.listing_age;
-                self.active_anchor = new_config.panel.anchor_for(None, self.active_anchor);
+                self.price_currency = new_config.currency_for(self.game);
                 let env_lang = lang::forced();
                 self.lang_forced = env_lang.is_some() || new_config.language.is_some();
                 if let Some(tag) = env_lang.or_else(|| new_config.language.clone()) {
@@ -1301,7 +1628,9 @@ impl App {
                     cache::clear_league_cache();
                 }
                 self.settings_open = false;
+                let hide_after = std::mem::take(&mut self.hide_after_settings);
                 self.notice_is_wait = false;
+                let save_ok = save_result.is_ok();
                 match save_result {
                     Ok(path) => {
                         tracing::info!(path = %path.display(), "saved settings");
@@ -1314,11 +1643,18 @@ impl App {
                         self.notice_is_error = true;
                     }
                 }
-                if search_changed && self.parsed.as_ref().is_some_and(Result::is_ok) {
-                    self.start_search()
+                let search_task =
+                    if search_changed && self.parsed.as_ref().is_some_and(Result::is_ok) {
+                        self.start_search()
+                    } else {
+                        Task::none()
+                    };
+                let hide_task = if save_ok && hide_after {
+                    self.hide()
                 } else {
                     Task::none()
-                }
+                };
+                Task::batch([search_task, hide_task])
             }
             Message::Quit => iced::exit(),
             // Layer-shell actions (input regions, activation tokens, ...) are consumed by the
@@ -1348,17 +1684,75 @@ impl App {
         Task::none()
     }
 
-    /// Opens a fresh layer surface for the panel on the configured output and anchor (P1-6).
+    fn open_settings(&mut self) -> Task<Message> {
+        self.quick_mode = None;
+        if !self.settings_open {
+            self.hide_after_settings = !self.is_visible();
+        }
+        self.settings_draft = settings::SettingsDraft::from_config(&self.config);
+        self.settings_open = true;
+        self.show()
+    }
+
+    fn close_settings(&mut self) -> Task<Message> {
+        self.settings_open = false;
+        if std::mem::take(&mut self.hide_after_settings) {
+            self.hide()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn upsert_output(&mut self, metrics: OutputMetrics) {
+        if let Some(existing) = self.outputs.iter_mut().find(|o| o.id == metrics.id) {
+            *existing = metrics;
+        } else {
+            self.outputs.push(metrics);
+        }
+    }
+
+    fn current_output(&self) -> Option<&OutputMetrics> {
+        if let config::PanelOutput::Named(name) = &self.config.panel.output
+            && let Some(output) = self
+                .outputs
+                .iter()
+                .find(|output| output.name.as_deref() == Some(name.as_str()))
+        {
+            return Some(output);
+        }
+        if let Some(active_id) = self.active_output_id
+            && let Some(output) = self.outputs.iter().find(|output| output.id == active_id)
+        {
+            return Some(output);
+        }
+        self.outputs.first()
+    }
+
+    fn desired_layout(&self) -> PanelLayout {
+        let output = self
+            .current_output()
+            .map(|o| (o.logical_width, o.logical_height, o.scale_factor));
+        compute_panel_layout(
+            self.config.panel.anchor,
+            self.last_pointer_side,
+            output,
+            self.game_geometry,
+        )
+    }
+
+    /// Opens a fresh layer surface docked to the configured edge/sidebar with full vertical height.
     fn show(&mut self) -> Task<Message> {
         if self.window_id.is_some() {
             return Task::none();
         }
-        let height = self.content_height().clamp(220, 1000);
-        self.panel_height = height;
-        self.applied_anchor = self.active_anchor;
+        let layout = self.desired_layout();
+        self.panel_width = layout.width;
+        self.applied_anchor = layout.anchor;
+        self.applied_margin = layout.margin;
         let settings = panel_shell_settings(
-            height,
-            self.active_anchor,
+            layout.width,
+            layout.anchor,
+            layout.margin,
             self.config.panel.output_option(),
         );
         let (id, task) = Message::layershell_open(settings);
@@ -1374,23 +1768,31 @@ impl App {
         Task::done(Message::RemoveWindow(id))
     }
 
-    /// Sizes and anchors the open layer surface to what the panel is showing.
+    /// Updates width, anchor, and sidebar margin whenever the monitor or game window changes.
     fn relayout(&mut self) -> Task<Message> {
-        let height = self.content_height().clamp(220, 1000);
+        let layout = self.desired_layout();
+        let prev_width = self.panel_width;
+        self.panel_width = layout.width;
         let Some(id) = self.window_id else {
-            self.panel_height = height;
             return Task::none();
         };
-        if height == self.panel_height && self.active_anchor == self.applied_anchor {
-            return Task::none();
+        let mut tasks = Vec::new();
+        if layout.width != prev_width || layout.anchor != self.applied_anchor {
+            self.applied_anchor = layout.anchor;
+            tasks.push(Task::done(Message::LayoutChange {
+                id,
+                anchor: layout.anchor,
+                size: LayerSize::fill_height(layout.width as u32),
+            }));
         }
-        self.panel_height = height;
-        self.applied_anchor = self.active_anchor;
-        Task::done(Message::LayoutChange {
-            id,
-            anchor: self.active_anchor,
-            size: LayerSize::px(PANEL_WIDTH as u32, height as u32),
-        })
+        if layout.margin != self.applied_margin {
+            self.applied_margin = layout.margin;
+            tasks.push(Task::done(Message::MarginChange {
+                id,
+                margin: layout.margin,
+            }));
+        }
+        Task::batch(tasks)
     }
 }
 
@@ -1489,32 +1891,217 @@ fn choices_of(rows: &[FilterRow], pseudo: &[PseudoChoice], lang: &Lang) -> Resul
     Ok((stats, properties, totals))
 }
 
+fn key_matches_hold_release(key: &iced::keyboard::Key, combo: Combo) -> bool {
+    use iced::keyboard::Key;
+    use iced::keyboard::key::Named;
+
+    if combo.modifiers != 0 {
+        return matches!(
+            key,
+            Key::Named(Named::Control) if combo.modifiers & Combo::CONTROL != 0
+        ) || matches!(
+            key,
+            Key::Named(Named::Shift) if combo.modifiers & Combo::SHIFT != 0
+        ) || matches!(
+            key,
+            Key::Named(Named::Alt) if combo.modifiers & Combo::ALT != 0
+        );
+    }
+
+    match combo.keysym {
+        0xffbe => matches!(key, Key::Named(Named::F1)),
+        0xffbf => matches!(key, Key::Named(Named::F2)),
+        0xffc0 => matches!(key, Key::Named(Named::F3)),
+        0xffc1 => matches!(key, Key::Named(Named::F4)),
+        0xffc2 => matches!(key, Key::Named(Named::F5)),
+        0xffc3 => matches!(key, Key::Named(Named::F6)),
+        0xffc4 => matches!(key, Key::Named(Named::F7)),
+        0xffc5 => matches!(key, Key::Named(Named::F8)),
+        0xffc6 => matches!(key, Key::Named(Named::F9)),
+        0xffc7 => matches!(key, Key::Named(Named::F10)),
+        0xffc8 => matches!(key, Key::Named(Named::F11)),
+        0xffc9 => matches!(key, Key::Named(Named::F12)),
+        0x0060 => matches!(
+            key,
+            Key::Character(ch) if matches!(ch.as_str(), "`" | "~" | "ё" | "Ё")
+        ),
+        sym @ 0x0021..=0x007e => {
+            let expected = char::from(sym as u8);
+            matches!(
+                key,
+                Key::Character(ch)
+                    if ch.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&expected))
+            )
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn key_matches_hold_release_handles_modifiers_and_standalone_keys() {
+        use iced::keyboard::Key;
+        use iced::keyboard::key::Named;
+
+        assert!(key_matches_hold_release(
+            &Key::Named(Named::Control),
+            Combo::CTRL_D
+        ));
+        assert!(!key_matches_hold_release(
+            &Key::Named(Named::Shift),
+            Combo::CTRL_D
+        ));
+
+        let backtick = Combo::parse("`").unwrap();
+        assert!(key_matches_hold_release(
+            &Key::Character("`".into()),
+            backtick
+        ));
+        assert!(key_matches_hold_release(
+            &Key::Character("ё".into()),
+            backtick
+        ));
+        assert!(!key_matches_hold_release(
+            &Key::Named(Named::Control),
+            backtick
+        ));
+
+        let f5 = Combo::parse("F5").unwrap();
+        assert!(key_matches_hold_release(&Key::Named(Named::F5), f5));
+        assert!(!key_matches_hold_release(&Key::Named(Named::F6), f5));
+    }
+
+    #[test]
     fn panel_shell_settings_use_overlay_layer_margins_and_output() {
+        let margin = Margin {
+            top: PANEL_MARGIN,
+            right: 684,
+            bottom: PANEL_MARGIN,
+            left: PANEL_MARGIN,
+        };
         let settings = panel_shell_settings(
-            420,
-            Anchor::Top | Anchor::Right,
+            PANEL_WIDTH,
+            Anchor::Top | Anchor::Bottom | Anchor::Right,
+            margin,
             OutputOption::OutputName(String::from("DP-1")),
         );
         assert_eq!(settings.layer, Layer::Overlay);
-        assert_eq!(settings.anchor, Anchor::Top | Anchor::Right);
-        assert_eq!(settings.size, LayerSize::px(PANEL_WIDTH as u32, 420));
         assert_eq!(
-            settings.margin,
-            Some(Margin {
-                top: PANEL_MARGIN,
-                right: PANEL_MARGIN,
-                bottom: PANEL_MARGIN,
-                left: PANEL_MARGIN,
-            })
+            settings.anchor,
+            Anchor::Top | Anchor::Bottom | Anchor::Right
         );
+        assert_eq!(settings.exclusive_zone, Some(0));
+        assert_eq!(settings.size, LayerSize::fill_height(PANEL_WIDTH as u32));
+        assert_eq!(settings.margin, Some(margin));
         assert_eq!(
             settings.output_option,
             OutputOption::OutputName(String::from("DP-1"))
         );
+    }
+
+    #[test]
+    fn panel_layout_docks_flush_to_inventory_and_adapts_on_resize() {
+        let full_poe2 = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 2541,
+            height: 1372,
+        };
+        let layout = compute_panel_layout(
+            config::PanelAnchor::Inventory,
+            None,
+            Some((2048, 1152, 1.25)),
+            Some(full_poe2),
+        );
+        assert_eq!(layout.width, 520);
+        assert_eq!(layout.anchor, Anchor::Top | Anchor::Bottom | Anchor::Right);
+        assert_eq!(layout.margin.top, PANEL_MARGIN);
+        assert_eq!(layout.margin.bottom, PANEL_MARGIN);
+        assert_eq!(layout.margin.right, 684);
+
+        let hd = compute_panel_layout(
+            config::PanelAnchor::Inventory,
+            None,
+            Some((1920, 1080, 1.0)),
+            None,
+        );
+        assert_eq!(hd.width, 520);
+        assert_eq!(hd.margin.right, 674);
+
+        let half_tile = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 1266,
+            height: 1372,
+        };
+        let half = compute_panel_layout(
+            config::PanelAnchor::Inventory,
+            None,
+            Some((2048, 1152, 1.25)),
+            Some(half_tile),
+        );
+        assert_eq!(half.width, 420);
+
+        let auto_left = compute_panel_layout(
+            config::PanelAnchor::Auto,
+            Some(ScreenSide::Left),
+            Some((2048, 1152, 1.25)),
+            Some(full_poe2),
+        );
+        assert_eq!(
+            auto_left.anchor,
+            Anchor::Top | Anchor::Bottom | Anchor::Left
+        );
+        assert_eq!(auto_left.margin.left, 684);
+        assert_eq!(auto_left.margin.right, PANEL_MARGIN);
+    }
+
+    #[test]
+    fn live_boot_starts_hidden() {
+        let (app, _task) = App::boot(
+            None,
+            config::Config::default(),
+            Vec::new(),
+            shell::channel().1,
+        );
+        assert!(!app.is_visible());
+        assert!(!app.settings_open);
+        assert!(!app.hide_after_settings);
+    }
+
+    #[test]
+    fn settings_opened_from_hidden_hides_on_close_but_keeps_visible_panel() {
+        let (mut app, _task) = App::boot(
+            None,
+            config::Config::default(),
+            Vec::new(),
+            shell::channel().1,
+        );
+        assert!(!app.is_visible());
+
+        let _ = app.handle(Message::OpenSettings);
+        assert!(app.is_visible());
+        assert!(app.settings_open);
+        assert!(app.hide_after_settings);
+
+        let _ = app.handle(Message::CloseSettings);
+        assert!(!app.is_visible());
+        assert!(!app.settings_open);
+        assert!(!app.hide_after_settings);
+
+        let _ = app.handle(Message::ShowPanel);
+        assert!(app.is_visible());
+
+        let _ = app.handle(Message::OpenSettings);
+        assert!(app.is_visible());
+        assert!(app.settings_open);
+        assert!(!app.hide_after_settings);
+
+        let _ = app.handle(Message::CloseSettings);
+        assert!(app.is_visible());
+        assert!(!app.settings_open);
     }
 }

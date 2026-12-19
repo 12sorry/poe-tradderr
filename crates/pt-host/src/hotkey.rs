@@ -54,8 +54,10 @@ impl Combo {
         Self { modifiers, keysym }
     }
 
-    /// `Ctrl+D`, the upstream default.
+    /// `Ctrl+D`, the upstream default (quick hold price check).
     pub const CTRL_D: Self = Self::new(Self::CONTROL, 0x0064);
+    /// `Ctrl+Alt+D`, the pinned price-check default.
+    pub const CTRL_ALT_D: Self = Self::new(Self::CONTROL | Self::ALT, 0x0064);
     /// `Ctrl+F`, the price-check hotkey.
     pub const CTRL_F: Self = Self::new(Self::CONTROL, 0x0066);
     /// `Ctrl+C`, the key the game itself uses to copy an item.
@@ -189,6 +191,13 @@ pub struct HotkeyPress {
     pub consumed: bool,
 }
 
+/// Press or release event delivered by [`Hotkeys`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyEvent {
+    Pressed(HotkeyPress),
+    Released(Combo),
+}
+
 /// Modifiers we compare when matching grabbed `KeyPress` events (ignoring CapsLock, NumLock,
 /// pointer buttons, and XKB layout group bits such as Russian `0x2000`).
 const TRACKED_MOD_MASK: u16 = Combo::SHIFT | Combo::CONTROL | Combo::ALT | 0x40;
@@ -262,7 +271,7 @@ impl Drop for HotkeysGuard {
 /// raw-event fallback.
 pub struct Hotkeys {
     guard: HotkeysGuard,
-    events: Receiver<HotkeyPress>,
+    events: Receiver<HotkeyEvent>,
 }
 
 struct ReadyInfo {
@@ -314,12 +323,12 @@ impl Hotkeys {
         }
     }
 
-    /// Splits into a lifecycle guard (ungrabs on drop) and the `HotkeyPress` stream.
-    pub fn into_parts(self) -> (HotkeysGuard, Receiver<HotkeyPress>) {
+    /// Splits into a lifecycle guard (ungrabs on drop) and the [`HotkeyEvent`] stream.
+    pub fn into_parts(self) -> (HotkeysGuard, Receiver<HotkeyEvent>) {
         (self.guard, self.events)
     }
 
-    /// Hands the `Combo` stream to a forwarding thread while keeping the listener alive.
+    /// Hands the `Combo` press stream to a forwarding thread while keeping the listener alive.
     pub fn into_receiver(self) -> Receiver<Combo> {
         let (guard, events) = self.into_parts();
         guard.detach();
@@ -327,8 +336,10 @@ impl Hotkeys {
         let _ = thread::Builder::new()
             .name("pt-hotkeys-fwd".to_owned())
             .spawn(move || {
-                for press in events {
-                    if tx.send(press.combo).is_err() {
+                for event in events {
+                    if let HotkeyEvent::Pressed(press) = event
+                        && tx.send(press.combo).is_err()
+                    {
                         return;
                     }
                 }
@@ -421,12 +432,19 @@ struct ListenerState<'a> {
     root: Window,
     scope: GrabScope,
     focus_atoms: &'a game::FocusAtoms,
-    events: &'a mpsc::Sender<HotkeyPress>,
+    events: &'a mpsc::Sender<HotkeyEvent>,
     last_emit: Option<(usize, Instant)>,
     last_grab_action: Option<(usize, Instant)>,
+    active_holds: Vec<(Combo, u8)>,
 }
 
 impl ListenerState<'_> {
+    fn record_hold(&mut self, combo: Combo, keycode: u8) {
+        if !self.active_holds.iter().any(|(c, _)| *c == combo) {
+            self.active_holds.push((combo, keycode));
+        }
+    }
+
     /// Handles a synchronous passive `XGrabKey` press.
     ///
     /// INVARIANT: every path MUST unfreeze the keyboard with `allow_events` + `flush`.
@@ -455,10 +473,14 @@ impl ListenerState<'_> {
         };
 
         if should_consume {
-            // Keep the passive grab active until the user physically releases the trigger key;
-            // calling `ungrab_keyboard` while the key is still down sends `FocusIn(NotifyUngrab)`
-            // + `KeymapNotify` with the key bit set, which makes Wine/PoE 2 WASD move the player.
             let _ = self.conn.allow_events(Allow::ASYNC_KEYBOARD, event.time);
+            // For standalone keys (e.g. `` ` `` or `F5`), release the active grab immediately so
+            // XTest `Ctrl+Alt+C` reaches PoE while the player keeps holding the key. For modified
+            // chords (`Ctrl+D`, `Ctrl+Alt+D`), keep the passive grab until physical `KeyRelease`
+            // so Wine does not receive `KeymapNotify` with `D` still set (WASD drift).
+            if entry.combo.modifiers == 0 {
+                let _ = self.conn.ungrab_keyboard(event.time);
+            }
             let _ = self.conn.flush();
 
             if self
@@ -468,13 +490,14 @@ impl ListenerState<'_> {
                 return true;
             }
             self.last_emit = Some((index, Instant::now()));
+            self.record_hold(entry.combo, entry.keycode);
             tracing::debug!(combo = ?entry.combo, consumed = true, "hotkey pressed");
             if self
                 .events
-                .send(HotkeyPress {
+                .send(HotkeyEvent::Pressed(HotkeyPress {
                     combo: entry.combo,
                     consumed: true,
-                })
+                }))
                 .is_err()
             {
                 return false;
@@ -492,7 +515,7 @@ fn listen(
     combos: &[Combo],
     scope: GrabScope,
     stopped: Arc<AtomicBool>,
-    events: mpsc::Sender<HotkeyPress>,
+    events: mpsc::Sender<HotkeyEvent>,
     ready: mpsc::Sender<std::result::Result<ReadyInfo, String>>,
 ) {
     let (conn, root, wake_window, wake_atom, focus_atoms) = match init(display) {
@@ -533,6 +556,7 @@ fn listen(
         events: &events,
         last_emit: None,
         last_grab_action: None,
+        active_holds: Vec::new(),
     };
 
     loop {
@@ -573,15 +597,13 @@ fn listen(
                     continue;
                 }
 
-                let Some((index, matched_combo, grabbed)) = keys
+                if !keys
                     .combos
                     .iter()
-                    .enumerate()
-                    .find(|(_, entry)| u32::from(entry.keycode) == keycode)
-                    .map(|(index, entry)| (index, entry.combo, entry.grabbed))
-                else {
+                    .any(|entry| u32::from(entry.keycode) == keycode)
+                {
                     continue;
-                };
+                }
 
                 // Always sync against the live X keymap on a trigger press so neither a modifier
                 // held before launch nor a physical release swallowed during `InjectGuard` can
@@ -591,9 +613,20 @@ fn listen(
                 {
                     modifiers.sync_from_keymap(&reply.keys, &keys.modifiers);
                 }
-                if modifiers.mask() != matched_combo.modifiers {
+                // Match BOTH keycode and modifier mask so combos sharing a key (e.g. `Ctrl+D` and
+                // `Ctrl+Alt+D`) resolve to the right entry.
+                let mod_mask = modifiers.mask();
+                let Some((index, matched_combo, matched_keycode, grabbed)) = keys
+                    .combos
+                    .iter()
+                    .enumerate()
+                    .find(|(_, entry)| {
+                        u32::from(entry.keycode) == keycode && entry.combo.modifiers == mod_mask
+                    })
+                    .map(|(index, entry)| (index, entry.combo, entry.keycode, entry.grabbed))
+                else {
                     continue;
-                }
+                };
                 if state
                     .last_grab_action
                     .is_some_and(|(other, at)| other == index && at.elapsed() < GRAB_DEDUP_WINDOW)
@@ -641,22 +674,55 @@ fn listen(
                     continue;
                 }
                 state.last_emit = Some((index, Instant::now()));
+                state.record_hold(matched_combo, matched_keycode);
                 tracing::debug!(combo = ?matched_combo, consumed = false, "hotkey pressed (raw fallback)");
                 if events
-                    .send(HotkeyPress {
+                    .send(HotkeyEvent::Pressed(HotkeyPress {
                         combo: matched_combo,
                         consumed: false,
-                    })
+                    }))
                     .is_err()
                 {
                     break;
                 }
             }
             Event::XinputRawKeyRelease(event) => {
-                if !input::is_injecting()
-                    && keys.modifiers.iter().any(|(code, _)| *code == event.detail)
-                {
-                    modifiers.release(event.detail);
+                if !input::is_injecting() {
+                    let released_mod_mask = keys
+                        .modifiers
+                        .iter()
+                        .find(|(code, _)| *code == event.detail)
+                        .map(|(_, mask)| *mask);
+                    if released_mod_mask.is_some() {
+                        modifiers.release(event.detail);
+                    }
+                    if !state.active_holds.is_empty() {
+                        let mut released = Vec::new();
+                        state.active_holds.retain(|(combo, code)| {
+                            let relevant = if combo.modifiers == 0 {
+                                u32::from(*code) == event.detail
+                            } else {
+                                released_mod_mask.is_some_and(|mask| combo.modifiers & mask != 0)
+                            };
+                            if relevant && !input::is_combo_held(&conn, *combo) {
+                                released.push(*combo);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let mut closed = false;
+                        for combo in released {
+                            tracing::debug!(?combo, "hotkey hold released");
+                            if events.send(HotkeyEvent::Released(combo)).is_err() {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        if closed {
+                            break;
+                        }
+                    }
                 }
             }
             Event::MappingNotify(_) => {
@@ -900,6 +966,8 @@ mod tests {
     fn combo_parses_and_displays_valid_specs_and_rejects_ctrl_c() {
         assert_eq!(Combo::parse("Ctrl+F").unwrap(), Combo::CTRL_F);
         assert_eq!(Combo::parse("control + d").unwrap(), Combo::CTRL_D);
+        assert_eq!(Combo::parse("Ctrl+Alt+D").unwrap(), Combo::CTRL_ALT_D);
+        assert_eq!(Combo::CTRL_ALT_D.to_string(), "Ctrl+Alt+D");
         assert_eq!(Combo::CTRL_F.to_string(), "Ctrl+F");
         assert_eq!(Combo::CTRL_D.to_string(), "Ctrl+D");
 

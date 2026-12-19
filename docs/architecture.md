@@ -28,19 +28,24 @@ per-pixel hit testing. Here each widget is a separate content-sized layer surfac
 fullscreen surface, no click-through hacks, no transparent-window resize bugs. Sized widgets also means the compositor
 only re-composites the region that actually changed.
 
-The panel now runs as an `iced_exwlshell` daemon (`StartMode::Background`): `App::show` creates a fresh layer surface
-with `Message::layershell_open`, and `App::hide` destroys it with `Message::RemoveWindow`. No invisible surface stays
-mapped above the game while hidden, which avoids interfering with direct scanout/VRR or swallowing clicks (P0-2, P1-6).
+The panel now runs as an `iced_exwlshell` daemon (`StartMode::Background`) that starts hidden in the tray (except
+`--preview`): `App::show` creates a fresh layer surface with `Message::layershell_open`, and `App::hide` destroys it with
+`Message::RemoveWindow`. No invisible surface stays mapped above the game while hidden, which avoids interfering with
+direct scanout/VRR or swallowing clicks (P0-2, P1-6).
 
 ## The panel
 
 One surface while visible, laid out top to bottom in the order a price check is read: item title, optional hotkey/capture
-error banners, price block, listings, filters, actions, a dim hotkey line. In `[panel] anchor = "auto"` mode, each
-capture reads the pointer side on the game window via `query_pointer` and anchors the panel opposite the cursor (with
-edge margins). User settings live in `~/.config/poe-tradderr/config.toml` (loaded by `app/pt/src/config.rs` with zero
-extra dependencies and reloadable from the tray menu). The height follows the content instead of a fixed window, because
-a resizable surface of a fixed size either clips the expanded filter editor or leaves a hole when there is nothing to
-show.
+error banners, price block, listings, filters, actions, a dim hotkey line. By default (`[panel] anchor = "inventory"`),
+the panel spans the full vertical viewport (`Anchor::Top | Anchor::Bottom` with `LayerSize::fill_height`,
+`exclusive_zone = 0` to stay below top bars) and docks flush against the left edge of the Inventory using the upstream
+`986 / 1600 * height` sidebar width formula from Exiled Exchange 2 / Awakened PoE Trade, tracking Wayland output metrics
+(`shell_events`) plus X11 game window geometry so resizing the game window or changing display scale updates the panel
+width and sidebar margin dynamically. In `[panel] anchor = "auto"` mode, each capture reads the pointer side on the game
+window via `query_pointer` and docks beside Stash or Inventory on the opposite side. User settings live in
+`~/.config/poe-tradderr/config.toml` (loaded by `app/pt/src/config.rs` with zero extra dependencies and reloadable from
+the tray menu). Expanded filter lists and Settings fill the full vertical panel height with action bars pinned at the
+bottom.
 
 `iced` has no layout-pass callback, so `App::content_height` adds up what each block is about to need (title rows,
 the reserved price block, one row per shown listing, the wrapped filter chips, the action bar, the hint) and
@@ -191,7 +196,7 @@ What the query contains, ported from `pathofexile-trade.ts` and `create-stat-fil
 | sockets | `links.min` for 5- and 6-links. White sockets are deliberately not filtered: they are what makes two otherwise equal items differ |
 | defence / weapon | `armour_filters` (`ar`, `ev`, `es`, `ward`, `block`) and `weapon_filters` (`dps`, `pdps`, `edps`, `aps`, `crit`) from the property block, by default only the defence values and the dps share that carries the weapon |
 | item level / quality | `misc_filters.ilvl` and `misc_filters.quality`, switched off by default and searched exactly when a player ticks them |
-| currency of price | `chaos_divine` only for non-craftable items — a rare is regularly the cheapest in alchemy orbs |
+| currency of price | configurable per game via `PriceCurrency` (`poe1_currency = "chaos_divine"` displaying in `chaos` by default; `poe2_currency = "exalted_divine"` displaying in `exalted` by default); filters `trade_filters.price` to skip alchemy/regal dust and converts headline, listing, and median prices to the chosen display currency when a market rate is known (legacy `price_currency: None` keeps `chaos_divine` only for non-craftable PoE 1 items) |
 | stats | one `and` group; a printed line that resolves to several trade ids becomes a `count(min 1)` group |
 | pseudo totals | resistances and maximum life are summed from the lines that feed them; a switched-on total replaces those lines, so the query asks for the sum instead of repeating the roll |
 | influences | `Has Shaper Influence` and its five siblings, switched off by default like upstream's default preset |
@@ -301,9 +306,13 @@ The implemented approach (`pt_host::hotkey`) is a **hybrid `XGrabKey` (`GrabMode
 
 Details of the listener:
 
-- Bound combinations come from `config.toml` (`hotkey`, default `Ctrl+D`; `settings_hotkey`, default `Shift+Space`).
+- Bound combinations come from `config.toml` (`hotkey`, default `Ctrl+D` for quick hold-to-show; `lock_hotkey`,
+  default `Ctrl+Alt+D` for pinned mode; `settings_hotkey`, default `Shift+Space`).
   `Ctrl+C` is rejected because it is the key the game copies with; bare `Space`/`Tab` without a modifier are also rejected.
   Standalone keys such as `F1`–`F12`, `` ` `` (`~`/`ё`, physical `TLDE`), and punctuation keys are supported.
+- Quick mode tracks `HotkeyEvent::Released` (plus Wayland `WindowKeyReleased` if the overlay took focus) and checks
+  `Host::is_combo_held` right after capture so an accidental short tap skips the trade search. Interacting with the
+  panel promotes quick mode to pinned.
 - `game::focused_game` performs an O(1) focus check (`_NET_ACTIVE_WINDOW`, then up to 8 ancestors of `GetInputFocus`)
   while the keyboard is briefly frozen in `GrabMode::SYNC`.
 - Clean shutdown via `HotkeysGuard` wakes `wait_for_event` with a `ClientMessage` and joins the thread so old grabs are

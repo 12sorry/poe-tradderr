@@ -1089,6 +1089,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
         pt_trade::QueryOptions {
             status: pt_trade::ListingStatus::Available,
             max_age: pt_trade::ListingAge::Any,
+            price_currency: None,
         },
     );
     assert!(
@@ -1106,6 +1107,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
         pt_trade::QueryOptions {
             status: pt_trade::ListingStatus::Securable,
             max_age: pt_trade::ListingAge::Days3,
+            price_currency: None,
         },
     );
     assert_eq!(three_days.query.status.option, "securable");
@@ -1113,4 +1115,78 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
         three_days.query.filters.groups["trade_filters"].filters["indexed"].option,
         Some(pt_trade::FilterOption::Text(String::from("3days")))
     );
+}
+
+#[test]
+fn price_currency_option_applies_per_game_filter() {
+    let Some((data_poe1, rare_poe1)) = item("en", "rare_ring.txt") else {
+        return;
+    };
+    let (stats1, pseudo1) = pt_trade::default_choices(&rare_poe1, &data_poe1);
+    let props1 = pt_trade::property_choices(&rare_poe1);
+
+    let price_opt = |req: &pt_trade::SearchRequest| {
+        req.query
+            .filters
+            .groups
+            .get("trade_filters")
+            .and_then(|g| g.filters.get("price"))
+            .and_then(|v| v.option.as_ref())
+            .and_then(pt_trade::FilterOption::as_str)
+            .map(str::to_owned)
+    };
+
+    let poe1_cases = [
+        (pt_trade::PriceCurrency::ChaosDivine, Some("chaos_divine")),
+        (pt_trade::PriceCurrency::Chaos, Some("chaos")),
+        (pt_trade::PriceCurrency::Divine, Some("divine")),
+        (pt_trade::PriceCurrency::Any, None),
+    ];
+    for (currency, expected) in poe1_cases {
+        let req = pt_trade::build_query_with_options(
+            &rare_poe1,
+            "Covens",
+            &stats1,
+            &props1,
+            &pseudo1,
+            pt_trade::QueryOptions {
+                status: pt_trade::ListingStatus::Available,
+                max_age: pt_trade::ListingAge::Any,
+                price_currency: Some(currency),
+            },
+        );
+        assert_eq!(price_opt(&req).as_deref(), expected, "poe1 {currency:?}");
+    }
+
+    let Some((data_poe2, tablet)) = item_poe2("en", "tablet.txt") else {
+        return;
+    };
+    let (stats2, pseudo2) = pt_trade::default_choices(&tablet, &data_poe2);
+    let props2 = pt_trade::property_choices(&tablet);
+
+    let poe2_cases = [
+        (
+            pt_trade::PriceCurrency::ExaltedDivine,
+            Some("exalted_divine"),
+        ),
+        (pt_trade::PriceCurrency::Exalted, Some("exalted")),
+        (pt_trade::PriceCurrency::Chaos, Some("chaos")),
+        (pt_trade::PriceCurrency::Divine, Some("divine")),
+        (pt_trade::PriceCurrency::Any, None),
+    ];
+    for (currency, expected) in poe2_cases {
+        let req = pt_trade::build_query_with_options(
+            &tablet,
+            "Standard",
+            &stats2,
+            &props2,
+            &pseudo2,
+            pt_trade::QueryOptions {
+                status: pt_trade::ListingStatus::Available,
+                max_age: pt_trade::ListingAge::Any,
+                price_currency: Some(currency),
+            },
+        );
+        assert_eq!(price_opt(&req).as_deref(), expected, "poe2 {currency:?}");
+    }
 }

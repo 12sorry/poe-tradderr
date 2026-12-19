@@ -188,11 +188,118 @@ impl ListingAge {
     }
 }
 
+/// Buyout price currency filter and primary display currency for a trade search.
+///
+/// `ChaosDivine` (PoE 1) and `ExaltedDivine` (PoE 2) keep the main currencies while filtering out
+/// dust listings priced in alchemy/regal/augmentation orbs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PriceCurrency {
+    #[default]
+    Any,
+    ChaosDivine,
+    ExaltedDivine,
+    Chaos,
+    Exalted,
+    Divine,
+}
+
+impl PriceCurrency {
+    pub fn default_for(game: Game) -> Self {
+        match game {
+            Game::Poe1 => Self::ChaosDivine,
+            Game::Poe2 => Self::ExaltedDivine,
+        }
+    }
+
+    pub fn as_trade_option(self, game: Game) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::ChaosDivine => match game {
+                Game::Poe1 => Some("chaos_divine"),
+                Game::Poe2 => Some("chaos"),
+            },
+            Self::ExaltedDivine => match game {
+                Game::Poe2 => Some("exalted_divine"),
+                Game::Poe1 => Some("chaos_divine"),
+            },
+            Self::Chaos => Some("chaos"),
+            Self::Exalted => Some("exalted"),
+            Self::Divine => Some("divine"),
+        }
+    }
+
+    pub fn primary_unit(self, game: Game) -> &'static str {
+        match self {
+            Self::Any => match game {
+                Game::Poe1 => "chaos",
+                Game::Poe2 => "exalted",
+            },
+            Self::ChaosDivine | Self::Chaos => "chaos",
+            Self::ExaltedDivine | Self::Exalted => "exalted",
+            Self::Divine => "divine",
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::ChaosDivine => "chaos_divine",
+            Self::ExaltedDivine => "exalted_divine",
+            Self::Chaos => "chaos",
+            Self::Exalted => "exalted",
+            Self::Divine => "divine",
+        }
+    }
+
+    pub fn parse_for(game: Game, spec: &str) -> Result<Self, String> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Ok(Self::default_for(game)),
+            "any" => Ok(Self::Any),
+            "chaos" | "c" => Ok(Self::Chaos),
+            "divine" | "div" => Ok(Self::Divine),
+            "chaos_divine" | "chaos/divine" | "c/d" if game == Game::Poe1 => Ok(Self::ChaosDivine),
+            "exalted_divine" | "exalted/divine" | "ex/div" if game == Game::Poe2 => {
+                Ok(Self::ExaltedDivine)
+            }
+            "exalted" | "ex" if game == Game::Poe2 => Ok(Self::Exalted),
+            other => match game {
+                Game::Poe1 => Err(format!(
+                    "unknown poe1_currency {other:?}; expected auto, any, chaos_divine, chaos, or divine"
+                )),
+                Game::Poe2 => Err(format!(
+                    "unknown poe2_currency {other:?}; expected auto, any, exalted_divine, exalted, chaos, or divine"
+                )),
+            },
+        }
+    }
+
+    pub fn next_preset(self, game: Game) -> Self {
+        match game {
+            Game::Poe2 => match self {
+                Self::ExaltedDivine => Self::Exalted,
+                Self::Exalted => Self::Chaos,
+                Self::Chaos => Self::Divine,
+                Self::Divine => Self::Any,
+                _ => Self::ExaltedDivine,
+            },
+            Game::Poe1 => match self {
+                Self::ChaosDivine => Self::Chaos,
+                Self::Chaos => Self::Divine,
+                Self::Divine => Self::Any,
+                _ => Self::ChaosDivine,
+            },
+        }
+    }
+}
+
 /// Trade-level search modifiers applied outside item stats and properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueryOptions {
     pub status: ListingStatus,
     pub max_age: ListingAge,
+    /// Optional `trade_filters.filters.price` option; `None` preserves the legacy default
+    /// (`chaos_divine` only for non-craftable PoE 1 items).
+    pub price_currency: Option<PriceCurrency>,
 }
 
 /// Option value in a filter payload: string flags/categories or numeric option ids (anointments).
@@ -714,6 +821,7 @@ pub fn build_query_with_status(
         QueryOptions {
             status,
             max_age: ListingAge::Any,
+            price_currency: None,
         },
     )
 }
@@ -843,10 +951,13 @@ pub fn build_query_with_options(
         filters.set_option("trade_filters", "indexed", indexed);
     }
 
-    // In PoE 1, items that cannot be crafted are traded in bulk on the currency exchange, so a
-    // price check for one only makes sense in chaos or divine. PoE 2 uses exalted/divine/chaos, so
-    // leave the price currency open there.
-    if item.game == Game::Poe1 && !unique && !craftable {
+    // When the caller explicitly picks a price currency filter (the overlay always does), apply
+    // it; otherwise keep the legacy default (`chaos_divine` only for non-craftable PoE 1 items).
+    if let Some(currency) = options.price_currency {
+        if let Some(option) = currency.as_trade_option(item.game) {
+            filters.set_option("trade_filters", "price", option);
+        }
+    } else if item.game == Game::Poe1 && !unique && !craftable {
         filters.set_option("trade_filters", "price", "chaos_divine");
     }
 

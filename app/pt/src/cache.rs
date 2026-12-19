@@ -580,6 +580,37 @@ pub(crate) enum MarketRate {
     Poe2(Poe2Rates),
 }
 
+impl MarketRate {
+    pub(crate) fn is_valid(&self) -> bool {
+        match *self {
+            MarketRate::Poe1(rate) => rate.is_finite() && rate > 0.0,
+            MarketRate::Poe2(rates) => rates.is_valid(),
+        }
+    }
+
+    pub(crate) fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
+        if !amount.is_finite() {
+            return None;
+        }
+        match *self {
+            MarketRate::Poe1(chaos_per_divine) => {
+                if !chaos_per_divine.is_finite() || chaos_per_divine <= 0.0 {
+                    return None;
+                }
+                if from == to {
+                    return Some(amount);
+                }
+                match (from, to) {
+                    ("divine", "chaos") => Some(amount * chaos_per_divine),
+                    ("chaos", "divine") => Some(amount / chaos_per_divine),
+                    _ => None,
+                }
+            }
+            MarketRate::Poe2(rates) => rates.convert(amount, from, to),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

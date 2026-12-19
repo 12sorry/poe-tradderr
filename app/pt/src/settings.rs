@@ -3,7 +3,7 @@
 use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, text_input};
 use iced::{Element, Length, Padding};
 use pt_host::hotkey::Combo;
-use pt_trade::ListingAge;
+use pt_trade::{ListingAge, PriceCurrency};
 
 use crate::config::{ClipboardConfig, Config, CopyMode, PanelAnchor, PanelConfig, PanelOutput};
 use crate::lang::Lang;
@@ -17,10 +17,13 @@ use crate::{App, Message};
 #[derive(Debug, Clone)]
 pub(crate) struct SettingsDraft {
     pub(crate) hotkey: String,
+    pub(crate) lock_hotkey: String,
     pub(crate) settings_hotkey: String,
     pub(crate) language: Option<String>,
     pub(crate) poe1_league: String,
     pub(crate) poe2_league: String,
+    pub(crate) poe1_currency: PriceCurrency,
+    pub(crate) poe2_currency: PriceCurrency,
     pub(crate) copy_mode: CopyMode,
     pub(crate) poe2_instant_buyout: bool,
     pub(crate) listing_age: ListingAge,
@@ -51,10 +54,13 @@ impl SettingsDraft {
         };
         Self {
             hotkey: cfg.hotkey.to_string(),
+            lock_hotkey: cfg.lock_hotkey.to_string(),
             settings_hotkey: cfg.settings_hotkey.to_string(),
             language: cfg.language.clone(),
             poe1_league,
             poe2_league,
+            poe1_currency: cfg.poe1_currency,
+            poe2_currency: cfg.poe2_currency,
             copy_mode: cfg.copy_mode,
             poe2_instant_buyout: cfg.poe2_instant_buyout,
             listing_age: cfg.listing_age,
@@ -72,8 +78,9 @@ impl SettingsDraft {
 
     pub(crate) fn build_config(&self, lang: &Lang) -> Result<Config, String> {
         let hotkey = Combo::parse(&self.hotkey)?;
+        let lock_hotkey = Combo::parse(&self.lock_hotkey)?;
         let settings_hotkey = Combo::parse(&self.settings_hotkey)?;
-        if hotkey == settings_hotkey {
+        if hotkey == lock_hotkey || hotkey == settings_hotkey || lock_hotkey == settings_hotkey {
             return Err(lang.text("pt.settings.duplicate_hotkeys"));
         }
 
@@ -108,12 +115,15 @@ impl SettingsDraft {
 
         Ok(Config {
             hotkey,
+            lock_hotkey,
             settings_hotkey,
             copy_mode: self.copy_mode,
             listing_age: self.listing_age,
             league: None,
             poe1_league: clean_opt(&self.poe1_league),
             poe2_league: clean_opt(&self.poe2_league),
+            poe1_currency: self.poe1_currency,
+            poe2_currency: self.poe2_currency,
             language: self.language.clone(),
             poe2_instant_buyout: self.poe2_instant_buyout,
             poesessid,
@@ -132,16 +142,21 @@ impl App {
     pub(crate) fn settings_view(&self) -> Element<'_, Message> {
         let draft = &self.settings_draft;
         let lang = &self.lang;
+        let input_w = if self.panel_width < 470 { 170.0 } else { 210.0 };
+        let hotkey_w = if self.panel_width < 470 { 150.0 } else { 180.0 };
 
-        let capture_valid = Combo::parse(&draft.hotkey).is_ok();
-        let settings_valid = Combo::parse(&draft.settings_hotkey).is_ok();
-        let no_dup = match (
-            Combo::parse(&draft.hotkey),
-            Combo::parse(&draft.settings_hotkey),
-        ) {
-            (Ok(a), Ok(b)) => a != b,
-            _ => true,
-        };
+        let parsed_capture = Combo::parse(&draft.hotkey);
+        let parsed_lock = Combo::parse(&draft.lock_hotkey);
+        let parsed_settings = Combo::parse(&draft.settings_hotkey);
+        let capture_ok = parsed_capture.is_ok()
+            && parsed_capture.as_ref().ok() != parsed_lock.as_ref().ok()
+            && parsed_capture.as_ref().ok() != parsed_settings.as_ref().ok();
+        let lock_ok = parsed_lock.is_ok()
+            && parsed_lock.as_ref().ok() != parsed_capture.as_ref().ok()
+            && parsed_lock.as_ref().ok() != parsed_settings.as_ref().ok();
+        let settings_ok = parsed_settings.is_ok()
+            && parsed_settings.as_ref().ok() != parsed_capture.as_ref().ok()
+            && parsed_settings.as_ref().ok() != parsed_lock.as_ref().ok();
 
         let hotkeys_card = card(
             lang.text("pt.settings.section_hotkeys"),
@@ -151,17 +166,26 @@ impl App {
                     text_input("Ctrl+D", &draft.hotkey)
                         .size(12)
                         .padding([5, 8])
-                        .width(Length::Fixed(180.0))
-                        .style(input_style(capture_valid && no_dup))
+                        .width(Length::Fixed(hotkey_w))
+                        .style(input_style(capture_ok))
                         .on_input(Message::SettingsHotkeyChanged),
+                ),
+                setting_row(
+                    lang.text("pt.settings.lock_hotkey"),
+                    text_input("Ctrl+Alt+D", &draft.lock_hotkey)
+                        .size(12)
+                        .padding([5, 8])
+                        .width(Length::Fixed(hotkey_w))
+                        .style(input_style(lock_ok))
+                        .on_input(Message::SettingsLockHotkeyChanged),
                 ),
                 setting_row(
                     lang.text("pt.settings.settings_hotkey"),
                     text_input("Shift+Space", &draft.settings_hotkey)
                         .size(12)
                         .padding([5, 8])
-                        .width(Length::Fixed(180.0))
-                        .style(input_style(settings_valid && no_dup))
+                        .width(Length::Fixed(hotkey_w))
+                        .style(input_style(settings_ok))
                         .on_input(Message::SettingsOpenHotkeyChanged),
                 ),
             ]
@@ -198,7 +222,7 @@ impl App {
                 )
                 .size(12)
                 .padding([5, 8])
-                .width(Length::Fixed(220.0))
+                .width(Length::Fixed(input_w))
                 .style(input_style(true))
                 .on_input(Message::SettingsPoe1LeagueChanged),
             ),
@@ -210,7 +234,7 @@ impl App {
                 )
                 .size(12)
                 .padding([5, 8])
-                .width(Length::Fixed(220.0))
+                .width(Length::Fixed(input_w))
                 .style(input_style(true))
                 .on_input(Message::SettingsPoe2LeagueChanged),
             ),
@@ -262,6 +286,65 @@ impl App {
                     .spacing(6),
                 ),
                 setting_row(
+                    lang.text("pt.settings.poe2_currency"),
+                    row![
+                        seg_chip(
+                            lang.text("pt.currency.exalted_divine"),
+                            draft.poe2_currency == PriceCurrency::ExaltedDivine,
+                            Message::SettingsPoe2CurrencyChanged(PriceCurrency::ExaltedDivine),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.exalted"),
+                            draft.poe2_currency == PriceCurrency::Exalted,
+                            Message::SettingsPoe2CurrencyChanged(PriceCurrency::Exalted),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.chaos"),
+                            draft.poe2_currency == PriceCurrency::Chaos,
+                            Message::SettingsPoe2CurrencyChanged(PriceCurrency::Chaos),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.divine"),
+                            draft.poe2_currency == PriceCurrency::Divine,
+                            Message::SettingsPoe2CurrencyChanged(PriceCurrency::Divine),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.any"),
+                            draft.poe2_currency == PriceCurrency::Any,
+                            Message::SettingsPoe2CurrencyChanged(PriceCurrency::Any),
+                        ),
+                    ]
+                    .spacing(6)
+                    .wrap(),
+                ),
+                setting_row(
+                    lang.text("pt.settings.poe1_currency"),
+                    row![
+                        seg_chip(
+                            lang.text("pt.currency.chaos_divine"),
+                            draft.poe1_currency == PriceCurrency::ChaosDivine,
+                            Message::SettingsPoe1CurrencyChanged(PriceCurrency::ChaosDivine),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.chaos"),
+                            draft.poe1_currency == PriceCurrency::Chaos,
+                            Message::SettingsPoe1CurrencyChanged(PriceCurrency::Chaos),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.divine"),
+                            draft.poe1_currency == PriceCurrency::Divine,
+                            Message::SettingsPoe1CurrencyChanged(PriceCurrency::Divine),
+                        ),
+                        seg_chip(
+                            lang.text("pt.currency.any"),
+                            draft.poe1_currency == PriceCurrency::Any,
+                            Message::SettingsPoe1CurrencyChanged(PriceCurrency::Any),
+                        ),
+                    ]
+                    .spacing(6)
+                    .wrap(),
+                ),
+                setting_row(
                     lang.text("pt.settings.listing_age"),
                     row![
                         seg_chip(
@@ -297,7 +380,7 @@ impl App {
                     .font(MONO)
                     .secure(true)
                     .padding([5, 8])
-                    .width(Length::Fixed(220.0))
+                    .width(Length::Fixed(input_w))
                     .style(input_style(true))
                     .on_input(Message::SettingsPoesessidChanged),
                 ),
@@ -311,6 +394,11 @@ impl App {
                 setting_row(
                     lang.text("pt.settings.anchor"),
                     row![
+                        seg_chip(
+                            lang.text("pt.settings.anchor_inventory"),
+                            draft.anchor == PanelAnchor::Inventory,
+                            Message::SettingsAnchorChanged(PanelAnchor::Inventory),
+                        ),
                         seg_chip(
                             lang.text("pt.settings.auto"),
                             draft.anchor == PanelAnchor::Auto,
@@ -327,14 +415,15 @@ impl App {
                             Message::SettingsAnchorChanged(PanelAnchor::Right),
                         ),
                     ]
-                    .spacing(6),
+                    .spacing(6)
+                    .wrap(),
                 ),
                 setting_row(
                     lang.text("pt.settings.output"),
                     text_input(&lang.text("pt.settings.output_placeholder"), &draft.output)
                         .size(12)
                         .padding([5, 8])
-                        .width(Length::Fixed(220.0))
+                        .width(Length::Fixed(input_w))
                         .style(input_style(true))
                         .on_input(Message::SettingsOutputChanged),
                 ),
@@ -358,7 +447,7 @@ impl App {
                 });
 
         let body = scrollable(sections)
-            .height(Length::Fixed(390.0))
+            .height(Length::Fill)
             .direction(scrollable::Direction::Vertical(
                 scrollable::Scrollbar::new().width(6).scroller_width(6),
             ))
@@ -388,7 +477,10 @@ impl App {
             .align_y(iced::Alignment::Center),
         );
 
-        column![body, footer].spacing(10).into()
+        column![body, footer]
+            .spacing(10)
+            .height(Length::Fill)
+            .into()
     }
 }
 
@@ -443,10 +535,13 @@ mod tests {
     fn build_config_round_trips_valid_draft() {
         let mut draft = SettingsDraft::from_config(&Config::default());
         draft.hotkey = String::from("Ctrl+D");
+        draft.lock_hotkey = String::from("Ctrl+Alt+F");
         draft.settings_hotkey = String::from("Ctrl+Tab");
         draft.language = Some(String::from("ru"));
         draft.poe1_league = String::from("Standard");
         draft.poe2_league = String::from("  ");
+        draft.poe1_currency = PriceCurrency::Chaos;
+        draft.poe2_currency = PriceCurrency::Divine;
         draft.copy_mode = CopyMode::Plain;
         draft.poe2_instant_buyout = true;
         draft.listing_age = ListingAge::Days3;
@@ -457,10 +552,13 @@ mod tests {
 
         let cfg = draft.build_config(&Lang::english()).unwrap();
         assert_eq!(cfg.hotkey, Combo::CTRL_D);
+        assert_eq!(cfg.lock_hotkey, Combo::parse("Ctrl+Alt+F").unwrap());
         assert_eq!(cfg.settings_hotkey, Combo::parse("Ctrl+Tab").unwrap());
         assert_eq!(cfg.language.as_deref(), Some("ru"));
         assert_eq!(cfg.poe1_league.as_deref(), Some("Standard"));
         assert_eq!(cfg.poe2_league, None);
+        assert_eq!(cfg.poe1_currency, PriceCurrency::Chaos);
+        assert_eq!(cfg.poe2_currency, PriceCurrency::Divine);
         assert_eq!(cfg.copy_mode, CopyMode::Plain);
         assert!(cfg.poe2_instant_buyout);
         assert_eq!(cfg.listing_age, ListingAge::Days3);
@@ -480,6 +578,12 @@ mod tests {
         dup.hotkey = String::from("Ctrl+F");
         dup.settings_hotkey = String::from("ctrl+f");
         let err = dup.build_config(&Lang::english()).unwrap_err();
+        assert!(err.contains("different"), "unexpected error: {err}");
+
+        let mut dup_lock = SettingsDraft::defaults();
+        dup_lock.hotkey = String::from("Ctrl+D");
+        dup_lock.lock_hotkey = String::from("ctrl+d");
+        let err = dup_lock.build_config(&Lang::english()).unwrap_err();
         assert!(err.contains("different"), "unexpected error: {err}");
     }
 }

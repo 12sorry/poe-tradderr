@@ -18,6 +18,8 @@ use crate::{Error, Result};
 const KEYSYM_C: u32 = 0x0063;
 const KEYSYM_CONTROL_L: u32 = 0xffe3;
 const KEYSYM_CONTROL_R: u32 = 0xffe4;
+const KEYSYM_SHIFT_L: u32 = 0xffe1;
+const KEYSYM_SHIFT_R: u32 = 0xffe2;
 const KEYSYM_ALT_L: u32 = 0xffe9;
 const KEYSYM_ALT_R: u32 = 0xffea;
 
@@ -174,14 +176,48 @@ pub fn send_ctrl_c(conn: &RustConnection, root: Window) -> Result<()> {
     send_copy(conn, root, false)
 }
 
-fn ctrl_is_held(conn: &RustConnection, ctrl_l: u8, ctrl_r: Option<u8>) -> bool {
+fn keys_any_down(conn: &RustConnection, primary: u8, secondary: Option<u8>) -> bool {
     let keymap = conn
         .query_keymap()
         .ok()
         .and_then(|cookie| cookie.reply().ok())
         .map(|reply| reply.keys)
         .unwrap_or([0; 32]);
-    is_key_down(&keymap, ctrl_l) || ctrl_r.is_some_and(|code| is_key_down(&keymap, code))
+    is_key_down(&keymap, primary) || secondary.is_some_and(|code| is_key_down(&keymap, code))
+}
+
+/// Returns `true` while the hold portion of `combo` is physically down: all required modifier
+/// bits (either left or right side) for modified chords, or the key itself for standalone keys
+/// such as `` ` `` or `F5`.
+pub fn is_combo_held(conn: &RustConnection, combo: crate::hotkey::Combo) -> bool {
+    let Ok(cookie) = conn.query_keymap() else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    let keymap = reply.keys;
+    if combo.modifiers == 0 {
+        return game_keycode(conn, combo.keysym).is_ok_and(|keycode| is_key_down(&keymap, keycode));
+    }
+    let any_down = |l: u32, r: u32| {
+        keycode_of(conn, l).is_ok_and(|code| is_key_down(&keymap, code))
+            || keycode_of(conn, r).is_ok_and(|code| is_key_down(&keymap, code))
+    };
+    if combo.modifiers & crate::hotkey::Combo::CONTROL != 0
+        && !any_down(KEYSYM_CONTROL_L, KEYSYM_CONTROL_R)
+    {
+        return false;
+    }
+    if combo.modifiers & crate::hotkey::Combo::SHIFT != 0
+        && !any_down(KEYSYM_SHIFT_L, KEYSYM_SHIFT_R)
+    {
+        return false;
+    }
+    if combo.modifiers & crate::hotkey::Combo::ALT != 0 && !any_down(KEYSYM_ALT_L, KEYSYM_ALT_R) {
+        return false;
+    }
+    true
 }
 
 /// Sends `Ctrl+C` (plain) or `Ctrl+Alt+C` (advanced modifier tiers/crafted/fractured headers).
@@ -237,9 +273,21 @@ pub fn send_copy(conn: &RustConnection, root: Window, advanced: bool) -> Result<
 
     // Re-check physical Ctrl right before tapping C: if the user lifted Ctrl while Alt was settling,
     // press Ctrl_L so we never send a bare Alt+C chord.
-    if !pressed_ctrl && pressed_alt.is_some() && !ctrl_is_held(conn, ctrl_l, ctrl_r) {
+    if !pressed_ctrl && pressed_alt.is_some() && !keys_any_down(conn, ctrl_l, ctrl_r) {
         fake_key(conn, root, KEY_PRESS_EVENT, ctrl_l)?;
         pressed_ctrl = true;
+        std::thread::sleep(MODIFIER_SETTLE_DELAY);
+    }
+    // Likewise, if the user held Ctrl+Alt+D and lifted Alt while Ctrl settled, re-press Alt_L so
+    // an advanced copy still sends Ctrl+Alt+C.
+    if advanced
+        && pressed_alt.is_none()
+        && pressed_ctrl
+        && let Some(alt) = alt_l
+        && !keys_any_down(conn, alt, alt_r)
+    {
+        fake_key(conn, root, KEY_PRESS_EVENT, alt)?;
+        pressed_alt = Some(alt);
         std::thread::sleep(MODIFIER_SETTLE_DELAY);
     }
 

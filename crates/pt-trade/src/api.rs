@@ -1350,25 +1350,31 @@ impl SearchOutcome {
         median(amounts).map(|median| (median, currency))
     }
 
+    /// The median of listings converted by `convert` into a common currency.
+    pub fn median_converted(&self, convert: impl Fn(f64, &str) -> Option<f64>) -> Option<f64> {
+        let amounts: Vec<f64> = self
+            .listings
+            .iter()
+            .filter_map(|listing| {
+                let amount = listing.amount?;
+                let currency = listing.currency.as_deref()?;
+                convert(amount, currency)
+            })
+            .collect();
+        median(amounts)
+    }
+
     /// The median of every chaos or divine listing, in chaos, at today's rate.
     ///
     /// This is what makes a median useful on a thin market: a rare with four chaos listings and two
     /// divine ones has six comparable prices instead of four. Any other currency is left out rather
     /// than converted with an invented rate.
     pub fn median_chaos(&self, chaos_per_divine: f64) -> Option<f64> {
-        let amounts: Vec<f64> = self
-            .listings
-            .iter()
-            .filter_map(|listing| {
-                let amount = listing.amount?;
-                match listing.currency.as_deref()? {
-                    "chaos" => Some(amount),
-                    "divine" => Some(amount * chaos_per_divine),
-                    _ => None,
-                }
-            })
-            .collect();
-        median(amounts)
+        self.median_converted(|amount, currency| match currency {
+            "chaos" => Some(amount),
+            "divine" => Some(amount * chaos_per_divine),
+            _ => None,
+        })
     }
 
     /// Number of distinct non-empty seller accounts represented on this page of listings.
@@ -1383,16 +1389,7 @@ impl SearchOutcome {
 
     /// The median of PoE 2 `exalted`, `chaos`, and `divine` listings converted into exalted orbs.
     pub fn median_exalted(&self, rates: &crate::ninja::Poe2Rates) -> Option<f64> {
-        let amounts: Vec<f64> = self
-            .listings
-            .iter()
-            .filter_map(|listing| {
-                let amount = listing.amount?;
-                let currency = listing.currency.as_deref()?;
-                rates.to_exalted(amount, currency)
-            })
-            .collect();
-        median(amounts)
+        self.median_converted(|amount, currency| rates.to_exalted(amount, currency))
     }
 }
 

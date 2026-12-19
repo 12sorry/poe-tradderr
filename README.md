@@ -88,18 +88,22 @@ Exalted/Chaos/Divine conversion rates used for pooled medians are fetched from `
 Optional config file at `~/.config/poe-tradderr/config.toml` (override path with `PT_CONFIG`):
 
 ```toml
-hotkey = "Ctrl+D"            # any Ctrl/Alt/Shift + key, or standalone F1-F12 / ` (~, ё) / punctuation (Ctrl+C is reserved)
+hotkey = "Ctrl+D"            # quick hold-to-show price check (supports standalone F1-F12, ` / ~ / ё, punctuation)
+lock_hotkey = "Ctrl+Alt+D"    # pinned price check (stays open until Esc or hide)
+settings_hotkey = "Shift+Space"
 copy_mode = "advanced"       # "advanced" (Ctrl+Alt+C for tiers/crafted/fractured) or "plain" (Ctrl+C)
 listing_age = "any"          # "any", "1hour", "3hours", "12hours", "1day", "3days", "1week", ...
 league = "auto"              # or a specific league name
 poe1_league = "auto"         # overrides `league` for PoE 1
 poe2_league = "auto"         # overrides `league` for PoE 2
+poe1_currency = "chaos_divine"   # "chaos_divine", "chaos", "divine", "any"
+poe2_currency = "exalted_divine" # "exalted_divine", "exalted", "chaos", "divine", "any"
 language = "auto"            # "auto", "en", "ru", "ko", "cmn-Hant"
 poe2_status = "available"    # "available" or "securable" (instant buyout)
 # poesessid = ""             # optional: use account-scoped rate limits on GGG trade API (never share this cookie)
 
 [panel]
-anchor = "auto"              # "auto" (opposite cursor), "left", or "right"
+anchor = "inventory"         # "inventory" (flush next to Inventory like EE2), "auto" (opposite cursor), "left", or "right"
 output = "active"            # "active" or a Wayland output name like "DP-1"
 
 [clipboard]
@@ -143,7 +147,7 @@ A launcher click starts the app without a terminal, so its output goes to a log 
 somewhere else and `PT_LOG=off` turns the file off; `RUST_LOG` sets the level. Launching a second copy does not
 start a second overlay: it toggles the panel of the running one.
 
-Press `Shift+Space` (or click the `⚙` icon in the panel header / **Settings** in the tray menu) to open in-panel settings for hotkeys (`hotkey`, `settings_hotkey`), interface language, PoE 1 / PoE 2 league overrides, copy mode, PoE 2 instant buyout default, listing age, `POESESSID`, panel side/monitor, and clipboard restore. Saving writes `~/.config/poe-tradderr/config.toml` atomically.
+Press `Shift+Space` (or click the `⚙` icon in the panel header / **Settings** in the tray menu) to open in-panel settings for hotkeys (`hotkey`, `lock_hotkey`, `settings_hotkey`), interface language, PoE 1 / PoE 2 league overrides, copy mode, PoE 2 instant buyout default, per-game price currency (`chaos_divine` / `exalted_divine` / single currency / any), listing age, `POESESSID`, panel side/monitor, and clipboard restore. Saving writes `~/.config/poe-tradderr/config.toml` atomically.
 
 If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
 fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
@@ -160,15 +164,19 @@ Hotkeys:
 
 | Key | Action |
 |---|---|
-| `Ctrl+D` (global, works while the game has focus) | price check: inject `Ctrl+C`, read the item, reveal the panel |
-| `Esc` (panel focused) | hide the panel |
+| `Ctrl+D` (global, hold) | quick price check: stays open while held, closes on release (clicking the panel pins it) |
+| `Ctrl+Alt+D` (global) | pinned price check: stays open until `Esc` or hide |
+| `Shift+Space` (global) | open/close settings |
+| `Esc` (panel focused) | hide the panel (or close settings) |
 | `Ctrl+Q` (panel focused) | quit |
 
-The app puts an icon in the tray (StatusNotifierItem): the menu shows the current connection or hotkey status,
-**Show/Hide panel**, **Reload config**, and **Quit**; left click toggles the panel. Hiding destroys the Wayland layer
+The app starts hidden in the tray (StatusNotifierItem): the menu shows the current connection or hotkey status,
+**Show/Hide panel**, **Settings**, **Reload config**, and **Quit**; left click toggles the panel. Hiding destroys the Wayland layer
 surface (no invisible window stays above the game, so direct scanout/VRR and game clicks are untouched), and showing it
-again opens a fresh surface on the active output. In `auto` anchor mode the panel positions itself on the side opposite
-the cursor at capture time.
+again opens a fresh surface on the active output. By default (`inventory`), the panel spans full vertical height
+(`LayerSize::fill_height`) flush against the left edge of the Inventory (`986 / 1600 * height`, matching Exiled Exchange
+2 / Awakened PoE Trade) and resizes dynamically with the monitor and game window. In `auto` anchor mode the panel docks
+beside the Stash or Inventory on the side opposite the cursor at capture time.
 
 If global hotkeys fail to register, the tray status switches to **Hotkey error — open panel** and the panel shows a red
 error banner naming the configured hotkey and reason.

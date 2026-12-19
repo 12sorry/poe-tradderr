@@ -89,6 +89,8 @@ pub struct CapturedItem {
     pub game: GameKind,
     /// Horizontal half of the game window holding the cursor at capture time.
     pub pointer_side: Option<ScreenSide>,
+    /// Current geometry of the game window in X11 pixels at capture time.
+    pub game_geometry: WindowGeometry,
 }
 
 /// First lines of the item text, per client language.
@@ -219,6 +221,10 @@ impl Host {
         self.game.as_ref().map(|game| game.game)
     }
 
+    pub fn game_geometry(&self) -> Option<WindowGeometry> {
+        self.game.as_ref().map(|game| game.geometry)
+    }
+
     /// Re-reads the geometry of the game window and finds it again if it was recreated.
     pub fn game(&mut self) -> Result<&GameWindow> {
         let known_alive = match &self.game {
@@ -241,6 +247,11 @@ impl Host {
             return Ok(false);
         };
         game::is_focused(&self.conn, self.root, game.id)
+    }
+
+    /// Whether the hold portion of `combo` is currently physically pressed.
+    pub fn is_combo_held(&self, combo: hotkey::Combo) -> bool {
+        input::is_combo_held(&self.conn, combo)
     }
 
     /// Reads the clipboard, leaving the selection untouched.
@@ -272,10 +283,11 @@ impl Host {
     /// instead of the item text.
     pub fn capture_item_text(&mut self, options: &CaptureOptions) -> Result<CapturedItem> {
         let mut active = None;
-        if let Some(current) = &self.game
+        if let Some(current) = &mut self.game
             && game::exists(&self.conn, current.id).unwrap_or(false)
             && game::is_focused(&self.conn, self.root, current.id).unwrap_or(false)
         {
+            let _ = current.refresh(&self.conn);
             active = Some(current.clone());
         }
         // Re-scan if the remembered window is gone or unfocused so switching between PoE 1 and
@@ -377,6 +389,7 @@ impl Host {
                         language,
                         game: game_kind,
                         pointer_side,
+                        game_geometry: active.geometry,
                     });
                 }
             }

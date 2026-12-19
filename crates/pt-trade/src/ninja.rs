@@ -33,19 +33,42 @@ impl Poe2Rates {
         self.exalted_per_divine.is_finite() && self.exalted_per_divine > 0.0
     }
 
+    /// Converts `amount` between `exalted`, `chaos`, and `divine`.
+    pub fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
+        if !amount.is_finite() {
+            return None;
+        }
+        if from == to {
+            return Some(amount);
+        }
+        let divines = match from {
+            "divine" => amount,
+            "exalted" if self.exalted_per_divine.is_finite() && self.exalted_per_divine > 0.0 => {
+                amount / self.exalted_per_divine
+            }
+            "chaos" if self.chaos_per_divine.is_finite() && self.chaos_per_divine > 0.0 => {
+                amount / self.chaos_per_divine
+            }
+            _ => return None,
+        };
+        match to {
+            "divine" => Some(divines),
+            "exalted" if self.exalted_per_divine.is_finite() && self.exalted_per_divine > 0.0 => {
+                Some(divines * self.exalted_per_divine)
+            }
+            "chaos" if self.chaos_per_divine.is_finite() && self.chaos_per_divine > 0.0 => {
+                Some(divines * self.chaos_per_divine)
+            }
+            _ => None,
+        }
+    }
+
     /// Converts an `exalted`, `divine`, or `chaos` listing price into exalted orbs.
     pub fn to_exalted(&self, amount: f64, currency: &str) -> Option<f64> {
         if !self.is_valid() {
             return None;
         }
-        match currency {
-            "exalted" => Some(amount),
-            "divine" => Some(amount * self.exalted_per_divine),
-            "chaos" if self.chaos_per_divine.is_finite() && self.chaos_per_divine > 0.0 => {
-                Some(amount * (self.exalted_per_divine / self.chaos_per_divine))
-            }
-            _ => None,
-        }
+        self.convert(amount, currency, "exalted")
     }
 }
 
@@ -349,6 +372,32 @@ mod tests {
         assert_eq!(rates.to_exalted(2.0, "divine"), Some(400.0));
         assert_eq!(rates.to_exalted(3.0, "chaos"), Some(30.0));
         assert_eq!(rates.to_exalted(1.0, "alch"), None);
+    }
+
+    #[test]
+    fn converts_poe2_currencies_between_all_supported_pairs() {
+        let rates = Poe2Rates {
+            exalted_per_divine: 200.0,
+            chaos_per_divine: 20.0,
+        };
+        assert_eq!(rates.convert(5.0, "exalted", "exalted"), Some(5.0));
+        assert!((rates.convert(100.0, "exalted", "divine").unwrap() - 0.5).abs() < 1e-9);
+        assert!((rates.convert(100.0, "exalted", "chaos").unwrap() - 10.0).abs() < 1e-9);
+        assert!((rates.convert(2.0, "divine", "chaos").unwrap() - 40.0).abs() < 1e-9);
+        assert!((rates.convert(2.0, "divine", "exalted").unwrap() - 400.0).abs() < 1e-9);
+        assert!((rates.convert(10.0, "chaos", "divine").unwrap() - 0.5).abs() < 1e-9);
+        assert!((rates.convert(10.0, "chaos", "exalted").unwrap() - 100.0).abs() < 1e-9);
+        assert_eq!(rates.convert(f64::NAN, "chaos", "exalted"), None);
+        assert_eq!(rates.convert(1.0, "alch", "exalted"), None);
+        assert_eq!(rates.convert(1.0, "exalted", "regal"), None);
+
+        let no_chaos = Poe2Rates {
+            exalted_per_divine: 200.0,
+            chaos_per_divine: 0.0,
+        };
+        assert_eq!(no_chaos.convert(1.0, "chaos", "exalted"), None);
+        assert_eq!(no_chaos.convert(1.0, "exalted", "chaos"), None);
+        assert_eq!(no_chaos.convert(1.0, "divine", "exalted"), Some(200.0));
     }
 
     fn dummy_item(game: Game, rarity: Option<Rarity>, category: &str, ref_name: &str) -> Item {

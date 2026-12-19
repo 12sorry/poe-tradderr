@@ -6,10 +6,13 @@ use iced::widget::{
 };
 use iced::{Color, Element, Length, Padding};
 use pt_data::Game;
-use pt_trade::{BulkOutcome, ListingAge};
+use pt_trade::{BulkOutcome, ListingAge, PriceCurrency};
 
 use crate::cache::{MarketRate, cached_divine_rate, cached_poe2_rates};
-use crate::format::{amount_text, bound, median_with_sellers_text, rate_text, shorten, stat_name};
+use crate::format::{
+    amount_text, bound, format_listing_price, median_with_sellers_text, price_amount_text,
+    rate_text, shorten, stat_name,
+};
 use crate::lang::Lang;
 use crate::theme::{
     ACCENT, DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, age_color, button_chip, button_plain,
@@ -17,8 +20,8 @@ use crate::theme::{
     scrollable_style,
 };
 use crate::{
-    ACTIONS_HEIGHT, App, BULK_LISTINGS_SHOWN, CONTENT_WIDTH, FILTER_SCROLL_HEIGHT, FilterRow,
-    LISTINGS_SHOWN, Message, PADDING, PRICE_HEIGHT, RowKind, SPACING, TradeState,
+    App, BULK_LISTINGS_SHOWN, FilterRow, LISTINGS_SHOWN, Message, PADDING, RowKind, SPACING,
+    TradeState,
 };
 
 impl App {
@@ -57,9 +60,15 @@ impl App {
                 }
                 if !self.filters.is_empty() {
                     content = content.push(self.filters_view());
+                    if !self.filters_open {
+                        content = content.push(space().height(Length::Fill));
+                    }
+                } else {
+                    content = content.push(space().height(Length::Fill));
                 }
             } else {
                 content = content.push(self.empty_view());
+                content = content.push(space().height(Length::Fill));
             }
 
             content = content.push(self.actions_view());
@@ -75,15 +84,18 @@ impl App {
         }
 
         content = content.push(
-            text(
-                self.lang
-                    .f2("pt.hint", self.config.hotkey, self.config.settings_hotkey),
-            )
+            text(self.lang.f3(
+                "pt.hint",
+                self.config.hotkey,
+                self.config.lock_hotkey,
+                self.config.settings_hotkey,
+            ))
             .size(10)
-            .color(DIM),
+            .color(DIM)
+            .wrapping(Wrapping::Word),
         );
 
-        container(content.spacing(SPACING as f32))
+        container(content.spacing(SPACING as f32).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(PADDING as u16)
@@ -100,130 +112,8 @@ impl App {
         }
     }
 
-    pub(crate) fn content_height(&self) -> i32 {
-        if self.settings_open {
-            return 560;
-        }
-        let mut height = PADDING * 2;
-        height += self.title_height();
-
-        if self.hotkey_error.is_some() {
-            height += SPACING + 16;
-        }
-        if self.capture_error.is_some() {
-            height += SPACING + 16;
-        }
-
-        if self.parsed.as_ref().is_some_and(Result::is_ok) {
-            height += SPACING + PRICE_HEIGHT;
-            if matches!(self.trade, TradeState::Ready(_) | TradeState::Bulk(_)) {
-                height += SPACING + self.listings_height();
-            }
-            if !self.filters.is_empty() {
-                height += SPACING + self.filters_height();
-            }
-        } else {
-            height += SPACING + self.empty_height();
-        }
-
-        height += SPACING + ACTIONS_HEIGHT;
-        if self.notice.is_some() {
-            height += SPACING + 16;
-        }
-        // The hint line, plus a few pixels so a rounding error never clips the last row.
-        height += SPACING + 15 + 8;
-        height
-    }
-
-    fn title_height(&self) -> i32 {
-        let name = match &self.parsed {
-            Some(Ok(item)) => item.name.clone(),
-            Some(Err(_)) => self.lang.text("pt.unreadable"),
-            None => self.lang.text("pt.no_item"),
-        };
-        // Roughly 44 characters fit on one line of the 17px title inside the content column.
-        let lines = name.chars().count().div_ceil(44).clamp(1, 3) as i32;
-        lines * 22 + 3 + 15
-    }
-
-    fn listings_height(&self) -> i32 {
-        match &self.trade {
-            TradeState::Ready(outcome) => {
-                if outcome.listings.is_empty() {
-                    // The header, two lines of explanation and the widen button.
-                    return 15 + 6 + 67;
-                }
-                let rows = outcome.listings.len().min(LISTINGS_SHOWN) as i32;
-                15 + 6 + rows * 24
-            }
-            TradeState::Bulk(outcome) => {
-                if outcome.offers.is_empty() {
-                    // The header and two lines of explanation.
-                    return 15 + 6 + 39;
-                }
-                // Each bucket is a label and its rows; every child of the block is spaced by 6.
-                let mut height = 15;
-                for offer in &outcome.offers {
-                    height += 6 + 15 + 6;
-                    height += offer.listings.len().min(BULK_LISTINGS_SHOWN) as i32 * 24;
-                }
-                height
-            }
-            _ => 0,
-        }
-    }
-
-    fn empty_height(&self) -> i32 {
-        match (&self.parsed, &self.connection_error) {
-            (Some(Err(_)), _) => 24 + 24,
-            (_, Some(_)) => 24 + 18 + 36,
-            _ => 24 + 18,
-        }
-    }
-
-    fn filters_height(&self) -> i32 {
-        let header = 20;
-        if self.filters_open {
-            header + 6 + self.filters_scroll_height() as i32 + 4
-        } else {
-            header + 6 + self.chips_height()
-        }
-    }
-
-    /// Height of the expanded editor: one bounded scroll, so a rare with ten mods cannot push the
-    /// panel past the screen.
-    fn filters_scroll_height(&self) -> f32 {
-        let mut height = 0.0;
-        for (index, row) in self.filters.iter().enumerate() {
-            if index > 0 {
-                height += 4.0;
-            }
-            height += filter_row_height(row);
-        }
-        height.min(FILTER_SCROLL_HEIGHT)
-    }
-
-    fn chips_height(&self) -> i32 {
-        let active: Vec<&FilterRow> = self
-            .filters
-            .iter()
-            .filter(|row| row.searchable && row.include)
-            .collect();
-        if active.is_empty() {
-            return 15;
-        }
-
-        let mut lines = 1;
-        let mut line_width = 0.0;
-        for row in active {
-            let width = chip_text(row, &self.lang).chars().count() as f32 * 6.1 + 18.0;
-            if line_width > 0.0 && line_width + width > CONTENT_WIDTH {
-                lines += 1;
-                line_width = 0.0;
-            }
-            line_width += width + 6.0;
-        }
-        lines * 24
+    fn compact_filters_header(&self) -> bool {
+        self.panel_width < 490
     }
 
     fn title_view(&self) -> Element<'_, Message> {
@@ -347,7 +237,16 @@ impl App {
             .spacing(6)
             .into(),
             TradeState::Bulk(outcome) => {
-                let preferred = outcome.preferred();
+                let wanted = if self.price_currency == PriceCurrency::Divine {
+                    "divine"
+                } else {
+                    "chaos"
+                };
+                let preferred = outcome
+                    .offers
+                    .iter()
+                    .find(|offer| offer.have == wanted && !offer.listings.is_empty())
+                    .or_else(|| outcome.preferred());
                 let cheapest = preferred.and_then(|offer| offer.listings.first());
                 let item = self.item_name().unwrap_or("item");
                 // The same stackable is quoted in both currencies; the second best rate is the
@@ -355,7 +254,7 @@ impl App {
                 let other = outcome
                     .offers
                     .iter()
-                    .skip(1)
+                    .filter(|offer| preferred.is_none_or(|picked| picked.have != offer.have))
                     .find_map(|offer| offer.listings.first().map(|listing| (listing, offer)));
 
                 column![
@@ -406,24 +305,32 @@ impl App {
                 .into()
             }
             TradeState::Ninja(quote) => {
-                let (headline, secondary) = if quote.divine >= 1.0 {
-                    (
-                        format!("{} divine", rate_text(quote.divine)),
+                let target = self.price_currency.primary_unit(Game::Poe2);
+                let (headline, secondary) = match target {
+                    "divine" => (
+                        format!("{} divine", price_amount_text(quote.divine)),
                         format!(
                             "~{} exalted · ~{} chaos",
-                            rate_text(quote.exalted),
-                            rate_text(quote.chaos)
+                            price_amount_text(quote.exalted),
+                            price_amount_text(quote.chaos)
                         ),
-                    )
-                } else {
-                    (
-                        format!("{} exalted", rate_text(quote.exalted)),
+                    ),
+                    "chaos" => (
+                        format!("{} chaos", price_amount_text(quote.chaos)),
+                        format!(
+                            "~{} exalted · ~{} divine",
+                            price_amount_text(quote.exalted),
+                            price_amount_text(quote.divine)
+                        ),
+                    ),
+                    _ => (
+                        format!("{} exalted", price_amount_text(quote.exalted)),
                         format!(
                             "~{} divine · ~{} chaos",
-                            rate_text(quote.divine),
-                            rate_text(quote.chaos)
+                            price_amount_text(quote.divine),
+                            price_amount_text(quote.chaos)
                         ),
-                    )
+                    ),
                 };
                 let footer = if quote.volume_divine > 0.0 {
                     format!(
@@ -450,23 +357,51 @@ impl App {
                 .into()
             }
             TradeState::Ready(outcome) => {
-                let cheapest = outcome.listings.iter().find_map(|listing| listing.price());
                 let rate = match self.game {
                     Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
                     Game::Poe2 => cached_poe2_rates(&outcome.league).map(MarketRate::Poe2),
                 };
-                let median = median_with_sellers_text(&self.lang, outcome, rate);
+                let target = self.price_currency.primary_unit(self.game);
+                let cheapest = outcome
+                    .listings
+                    .iter()
+                    .find_map(|listing| format_listing_price(listing, target, rate));
+                let median = median_with_sellers_text(&self.lang, outcome, rate, target);
 
-                column![
-                    row![
-                        text(cheapest.unwrap_or_else(|| self.lang.text("pt.no_price")))
+                let headline: Element<'_, Message> = match cheapest {
+                    Some((primary, Some(original))) => row![
+                        text(primary).size(30).font(MONO).color(TEXT),
+                        text(format!("({original})"))
+                            .size(12)
+                            .font(MONO)
+                            .color(MUTED),
+                        space().width(Length::Fill),
+                        self.loading_badge(),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center)
+                    .into(),
+                    Some((primary, None)) => row![
+                        text(primary).size(30).font(MONO).color(TEXT),
+                        space().width(Length::Fill),
+                        self.loading_badge(),
+                    ]
+                    .align_y(iced::Alignment::Center)
+                    .into(),
+                    None => row![
+                        text(self.lang.text("pt.no_price"))
                             .size(30)
                             .font(MONO)
                             .color(TEXT),
                         space().width(Length::Fill),
                         self.loading_badge(),
                     ]
-                    .align_y(iced::Alignment::Center),
+                    .align_y(iced::Alignment::Center)
+                    .into(),
+                };
+
+                column![
+                    headline,
                     text(median).size(11).color(MUTED),
                     text(self.lang.count_with(
                         "pt.listings",
@@ -530,14 +465,30 @@ impl App {
                 .spacing(6),
             );
         } else {
+            let rate = match self.game {
+                Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
+                Game::Poe2 => cached_poe2_rates(&outcome.league).map(MarketRate::Poe2),
+            };
+            let target = self.price_currency.primary_unit(self.game);
             for listing in outcome.listings.iter().take(LISTINGS_SHOWN) {
+                let price_row: Element<'_, Message> =
+                    match format_listing_price(listing, target, rate) {
+                        Some((primary, Some(original))) => row![
+                            text(primary).size(12).font(MONO).color(TEXT),
+                            text(format!("({original})")).size(10).font(MONO).color(DIM),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::Alignment::Center)
+                        .into(),
+                        Some((primary, None)) => {
+                            text(primary).size(12).font(MONO).color(TEXT).into()
+                        }
+                        None => text("—").size(12).font(MONO).color(TEXT).into(),
+                    };
                 block = block.push(
                     container(
                         row![
-                            text(listing.price().unwrap_or_else(|| String::from("—")))
-                                .size(12)
-                                .font(MONO)
-                                .color(TEXT),
+                            price_row,
                             space().width(Length::Fill),
                             text(self.lang.age(listing.age_seconds()))
                                 .size(10)
@@ -671,7 +622,50 @@ impl App {
         })
         .on_press(Message::CycleListingAge);
 
-        let header: Element<'_, Message> = if self.game == Game::Poe2 {
+        let currency_key = match self.price_currency {
+            PriceCurrency::Any => "pt.currency.any",
+            PriceCurrency::ChaosDivine => "pt.currency.chaos_divine",
+            PriceCurrency::ExaltedDivine => "pt.currency.exalted_divine",
+            PriceCurrency::Chaos => "pt.currency.chaos",
+            PriceCurrency::Exalted => "pt.currency.exalted",
+            PriceCurrency::Divine => "pt.currency.divine",
+        };
+        let currency_active = self.price_currency != PriceCurrency::Any;
+        let currency_button = button(
+            text(self.lang.text(currency_key))
+                .size(10)
+                .color(if currency_active { ACCENT } else { MUTED }),
+        )
+        .padding([2, 8])
+        .style(if currency_active {
+            button_chip
+        } else {
+            button_secondary
+        })
+        .on_press(Message::CyclePriceCurrency);
+
+        let header: Element<'_, Message> = if self.compact_filters_header() {
+            let mut chips: Vec<Element<'_, Message>> =
+                vec![currency_button.into(), age_button.into()];
+            if self.game == Game::Poe2 {
+                let buyout = button(
+                    text(self.lang.text("pt.instant_buyout"))
+                        .size(10)
+                        .color(if self.instant_buyout { ACCENT } else { MUTED }),
+                )
+                .padding([2, 8])
+                .style(if self.instant_buyout {
+                    button_chip
+                } else {
+                    button_secondary
+                })
+                .on_press(Message::ToggleInstantBuyout);
+                chips.push(buyout.into());
+            }
+            column![toggle, Row::with_children(chips).spacing(6).wrap()]
+                .spacing(6)
+                .into()
+        } else if self.game == Game::Poe2 {
             let buyout = button(
                 text(self.lang.text("pt.instant_buyout"))
                     .size(10)
@@ -684,12 +678,12 @@ impl App {
                 button_secondary
             })
             .on_press(Message::ToggleInstantBuyout);
-            row![toggle, age_button, buyout]
+            row![toggle, currency_button, age_button, buyout]
                 .spacing(6)
                 .align_y(iced::Alignment::Center)
                 .into()
         } else {
-            row![toggle, age_button]
+            row![toggle, currency_button, age_button]
                 .spacing(6)
                 .align_y(iced::Alignment::Center)
                 .into()
@@ -707,7 +701,7 @@ impl App {
                 left: 0.0,
             });
             scrollable(padded)
-                .height(Length::Fixed(self.filters_scroll_height()))
+                .height(Length::Fill)
                 .direction(scrollable::Direction::Vertical(
                     scrollable::Scrollbar::new().width(6).scroller_width(6),
                 ))
@@ -742,7 +736,11 @@ impl App {
             }
         };
 
-        column![header, body].spacing(6).into()
+        if open {
+            column![header, body].spacing(6).height(Length::Fill).into()
+        } else {
+            column![header, body].spacing(6).into()
+        }
     }
 
     /// The capture and the actions that belong to the answer rather than to the item.
@@ -943,16 +941,6 @@ fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'
 /// Whether a row's label and bounds fit on one line of the expanded editor.
 fn row_inline(row: &FilterRow) -> bool {
     row.label.chars().count() <= 30
-}
-
-fn filter_row_height(row: &FilterRow) -> f32 {
-    if !(row.searchable && row.ranged) {
-        18.0
-    } else if row_inline(row) {
-        26.0
-    } else {
-        48.0
-    }
 }
 
 /// The chip text for an active filter: the stat's name and the bound it is searched with.

@@ -157,6 +157,20 @@ impl Lang {
             .replace("{1}", &second.to_string())
     }
 
+    /// `key` with `{0}`, `{1}` and `{2}` replaced.
+    pub fn f3(
+        &self,
+        key: &str,
+        first: impl fmt::Display,
+        second: impl fmt::Display,
+        third: impl fmt::Display,
+    ) -> String {
+        self.text(key)
+            .replace("{0}", &first.to_string())
+            .replace("{1}", &second.to_string())
+            .replace("{2}", &third.to_string())
+    }
+
     /// `key` with a count in `{0}`, in the plural form the language needs.
     pub fn count(&self, key: &str, n: u64) -> String {
         self.f1(&self.plural_key(key, n), n)
@@ -467,6 +481,7 @@ const EN: &[(&str, &str)] = &[
     ("pt.listings.one", "{0} listing · {1}"),
     ("pt.listings.few", "{0} listings · {1}"),
     ("pt.listings.many", "{0} listings · {1}"),
+    ("pt.median_divine", "~{0} {1} median ({2} divine)"),
     ("pt.median_chaos", "~{0} chaos median"),
     ("pt.median_chaos_divine", "~{0} chaos median ({1} divine)"),
     ("pt.median_exalted", "~{0} exalted median"),
@@ -474,6 +489,12 @@ const EN: &[(&str, &str)] = &[
         "pt.median_exalted_divine",
         "~{0} exalted median ({1} divine)",
     ),
+    ("pt.currency.any", "Any"),
+    ("pt.currency.chaos_divine", "Chaos/Div"),
+    ("pt.currency.exalted_divine", "Ex/Div"),
+    ("pt.currency.chaos", "Chaos"),
+    ("pt.currency.exalted", "Exalted"),
+    ("pt.currency.divine", "Divine"),
     ("pt.ninja_footer", "poe.ninja · {0}"),
     ("pt.ninja_volume", "24h vol {0} div"),
     ("pt.median", "~{0} {1} median"),
@@ -532,11 +553,12 @@ const EN: &[(&str, &str)] = &[
     ("pt.not_a_number", "{0} is not a number: {1}"),
     (
         "pt.hint",
-        "Esc  hide   ·   {0}  capture   ·   {1}  settings   ·   Ctrl+Q  quit",
+        "Esc  hide  ·  {0}  quick  ·  {1}  pin  ·  {2}  settings  ·  Ctrl+Q  quit",
     ),
     ("pt.settings", "Settings"),
     ("pt.settings.section_hotkeys", "Hotkeys"),
-    ("pt.settings.hotkey", "Price check"),
+    ("pt.settings.hotkey", "Price check (hold)"),
+    ("pt.settings.lock_hotkey", "Price check (pin)"),
     ("pt.settings.settings_hotkey", "Open settings"),
     ("pt.settings.section_general", "Language & Leagues"),
     ("pt.settings.language", "Interface language"),
@@ -549,6 +571,8 @@ const EN: &[(&str, &str)] = &[
     ("pt.settings.copy_advanced", "Advanced (Ctrl+Alt+C)"),
     ("pt.settings.copy_plain", "Plain (Ctrl+C)"),
     ("pt.settings.poe2_buyout", "PoE 2 default"),
+    ("pt.settings.poe1_currency", "PoE 1 currency"),
+    ("pt.settings.poe2_currency", "PoE 2 currency"),
     ("pt.settings.buyout_all", "All online"),
     ("pt.settings.buyout_instant", "Instant buyout"),
     ("pt.settings.listing_age", "Default listing age"),
@@ -559,6 +583,7 @@ const EN: &[(&str, &str)] = &[
     ),
     ("pt.settings.section_panel", "Panel & Clipboard"),
     ("pt.settings.anchor", "Panel side"),
+    ("pt.settings.anchor_inventory", "Inventory"),
     ("pt.settings.anchor_left", "Left"),
     ("pt.settings.anchor_right", "Right"),
     ("pt.settings.output", "Monitor"),
@@ -574,7 +599,7 @@ const EN: &[(&str, &str)] = &[
     ("pt.settings.save_failed", "Could not save settings: {0}"),
     (
         "pt.settings.duplicate_hotkeys",
-        "Capture and settings hotkeys must be different",
+        "All hotkeys must be different",
     ),
     (
         "pt.settings.env_lang_note",
@@ -678,6 +703,7 @@ const RU: &[(&str, &str)] = &[
     ("pt.listings.one", "{0} объявление · {1}"),
     ("pt.listings.few", "{0} объявления · {1}"),
     ("pt.listings.many", "{0} объявлений · {1}"),
+    ("pt.median_divine", "медиана ~{0} {1} ({2} divine)"),
     ("pt.median_chaos", "медиана ~{0} chaos"),
     ("pt.median_chaos_divine", "медиана ~{0} chaos ({1} divine)"),
     ("pt.median_exalted", "медиана ~{0} exalted"),
@@ -685,6 +711,12 @@ const RU: &[(&str, &str)] = &[
         "pt.median_exalted_divine",
         "медиана ~{0} exalted ({1} divine)",
     ),
+    ("pt.currency.any", "Любая"),
+    ("pt.currency.chaos_divine", "Chaos/Div"),
+    ("pt.currency.exalted_divine", "Ex/Div"),
+    ("pt.currency.chaos", "Chaos"),
+    ("pt.currency.exalted", "Exalted"),
+    ("pt.currency.divine", "Divine"),
     ("pt.ninja_footer", "poe.ninja · {0}"),
     ("pt.ninja_volume", "объём 24ч: {0} div"),
     ("pt.median", "медиана ~{0} {1}"),
@@ -743,11 +775,12 @@ const RU: &[(&str, &str)] = &[
     ("pt.not_a_number", "{0} — не число: {1}"),
     (
         "pt.hint",
-        "Esc  скрыть   ·   {0}  захват   ·   {1}  настройки   ·   Ctrl+Q  выход",
+        "Esc  скрыть  ·  {0}  быстр.  ·  {1}  закреп.  ·  {2}  настройки  ·  Ctrl+Q  выход",
     ),
     ("pt.settings", "Настройки"),
     ("pt.settings.section_hotkeys", "Горячие клавиши"),
-    ("pt.settings.hotkey", "Проверка цены"),
+    ("pt.settings.hotkey", "Прайс-чек (удержание)"),
+    ("pt.settings.lock_hotkey", "Прайс-чек (закрепить)"),
     ("pt.settings.settings_hotkey", "Открыть настройки"),
     ("pt.settings.section_general", "Язык и лиги"),
     ("pt.settings.language", "Язык интерфейса"),
@@ -760,6 +793,8 @@ const RU: &[(&str, &str)] = &[
     ("pt.settings.copy_advanced", "Расширенный (Ctrl+Alt+C)"),
     ("pt.settings.copy_plain", "Обычный (Ctrl+C)"),
     ("pt.settings.poe2_buyout", "По умолчанию в PoE 2"),
+    ("pt.settings.poe1_currency", "Валюта PoE 1"),
+    ("pt.settings.poe2_currency", "Валюта PoE 2"),
     ("pt.settings.buyout_all", "Все онлайн"),
     ("pt.settings.buyout_instant", "Мгновенный выкуп"),
     ("pt.settings.listing_age", "Срок объявлений"),
@@ -770,6 +805,7 @@ const RU: &[(&str, &str)] = &[
     ),
     ("pt.settings.section_panel", "Панель и буфер"),
     ("pt.settings.anchor", "Сторона панели"),
+    ("pt.settings.anchor_inventory", "У инвентаря"),
     ("pt.settings.anchor_left", "Слева"),
     ("pt.settings.anchor_right", "Справа"),
     ("pt.settings.output", "Монитор"),
@@ -788,7 +824,7 @@ const RU: &[(&str, &str)] = &[
     ),
     (
         "pt.settings.duplicate_hotkeys",
-        "Хоткеи захвата и настроек должны различаться",
+        "Все хоткеи должны различаться",
     ),
     (
         "pt.settings.env_lang_note",
