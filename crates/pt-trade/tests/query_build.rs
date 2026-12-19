@@ -102,20 +102,47 @@ fn a_rare_ring_searches_its_base_and_its_mods() {
     assert_eq!(query.status.option, "available");
 
     let type_filters = &query.filters.groups["type_filters"].filters;
-    assert_eq!(type_filters["rarity"].option.as_deref(), Some("nonunique"));
     assert_eq!(
-        type_filters["category"].option.as_deref(),
+        type_filters["rarity"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("nonunique")
+    );
+    assert_eq!(
+        type_filters["category"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
         Some("accessory.ring")
     );
 
     let misc = &query.filters.groups["misc_filters"].filters;
     // The fixture is corrupted, so the mirrored/fractured/split filters are left off: a corrupted
     // item has to be compared with corrupted copies, whatever else they are.
-    assert_eq!(misc["twice_corrupted"].option.as_deref(), Some("false"));
+    assert_eq!(
+        misc["twice_corrupted"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("false")
+    );
     assert!(!misc.contains_key("corrupted"));
     assert!(!misc.contains_key("mirrored"));
     // A craftable rare is priced in whatever the seller wants, so no currency filter is sent.
-    assert!(!query.filters.groups.contains_key("trade_filters"));
+    // A rare leaves the price currency open while still collapsing duplicate sellers.
+    assert!(
+        !query.filters.groups["trade_filters"]
+            .filters
+            .contains_key("price")
+    );
+    assert_eq!(
+        query.filters.groups["trade_filters"].filters["collapse"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("true")
+    );
 
     let stats = stat_filters(&request);
     // The resistance and life lines are summed into the two totals the site searches, so the query
@@ -160,11 +187,24 @@ fn a_unique_searches_by_name_and_base() {
     assert_eq!(query.base_type.as_deref(), Some("Leather Belt"));
     // A unique is identified by its name, and cheap/expensive copies are all worth comparing.
     assert!(!query.filters.groups.contains_key("type_filters"));
-    assert!(!query.filters.groups.contains_key("trade_filters"));
+    // A rare leaves the price currency open while still collapsing duplicate sellers.
+    assert!(
+        !query.filters.groups["trade_filters"]
+            .filters
+            .contains_key("price")
+    );
+    assert_eq!(
+        query.filters.groups["trade_filters"].filters["collapse"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("true")
+    );
     assert_eq!(
         query.filters.groups["misc_filters"].filters["corrupted"]
             .option
-            .as_deref(),
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
         Some("false")
     );
 }
@@ -207,7 +247,8 @@ fn a_divination_card_is_searched_by_name() {
     assert_eq!(
         query.filters.groups["trade_filters"].filters["price"]
             .option
-            .as_deref(),
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
         Some("chaos_divine")
     );
 }
@@ -791,4 +832,133 @@ fn poe2_queries_use_equipment_filters_type_ilvl_and_charm_mapping() {
         req.query.filters.groups["type_filters"].filters["quality"].min,
         Some(20.0)
     );
+}
+
+#[test]
+fn collapse_is_enabled_and_securable_status_is_emitted() {
+    let Some((data, armour)) = item_poe2("en", "rare_armour.txt") else {
+        return;
+    };
+    let (stats, pseudo) = pt_trade::default_choices(&armour, &data);
+    let props = pt_trade::property_choices(&armour);
+    let request = pt_trade::build_query_with_status(
+        &armour,
+        "Standard",
+        &stats,
+        &props,
+        &pseudo,
+        pt_trade::ListingStatus::Securable,
+    );
+    assert_eq!(request.query.status.option, "securable");
+    assert_eq!(
+        request.query.filters.groups["trade_filters"].filters["collapse"].option,
+        Some(pt_trade::FilterOption::Text(String::from("true")))
+    );
+}
+
+#[test]
+fn anointments_and_instilled_mods_emit_option_ids() {
+    // PoE 1: pipe-encoded option id (`enchant.stat_2954116742|22535`).
+    if let Some(data) = data("en") {
+        let text = "\
+Item Class: Amulets
+Rarity: Rare
+Test Charm
+Gold Amulet
+--------
+Item Level: 82
+--------
+Allocates Whispers of Doom (enchant)
+";
+        let item = pt_item::parse(text, &data).expect("poe1 amulet parses");
+        let req = build_query(&item, "Standard", &data);
+        let filter = req
+            .query
+            .stats
+            .iter()
+            .flat_map(|g| &g.filters)
+            .find(|f| f.id == "enchant.stat_2954116742")
+            .expect("poe1 anointment filter emitted");
+        assert_eq!(
+            filter.value.as_ref().and_then(|v| v.option.clone()),
+            Some(pt_trade::FilterOption::Number(22535))
+        );
+    }
+
+    // PoE 2: `trade.option = true` with numeric `matcher.value`.
+    if let Some(data) = data_for(Game::Poe2, "en") {
+        let text = "\
+Item Class: Amulets
+Rarity: Rare
+Test Charm
+Gold Amulet
+--------
+Item Level: 82
+--------
+Allocates Void (enchant)
+";
+        let item = pt_item::parse(text, &data).expect("poe2 amulet parses");
+        let req = build_query(&item, "Standard", &data);
+        let filter = req
+            .query
+            .stats
+            .iter()
+            .flat_map(|g| &g.filters)
+            .find(|f| f.id == "enchant.stat_2954116742")
+            .expect("poe2 instilled filter emitted");
+        assert_eq!(
+            filter.value.as_ref().and_then(|v| v.option.clone()),
+            Some(pt_trade::FilterOption::Number(3492))
+        );
+    }
+}
+
+#[test]
+fn attribute_mana_and_energy_shield_pseudo_totals_work_in_both_games() {
+    for game in [Game::Poe1, Game::Poe2] {
+        let Some(data) = data_for(game, "en") else {
+            continue;
+        };
+        let text = "\
+Item Class: Rings
+Rarity: Rare
+Test Band
+Gold Ring
+--------
+Item Level: 82
+--------
++30 to Strength
++20 to all Attributes
++40 to maximum Mana
++35 to maximum Energy Shield
+";
+        let item = pt_item::parse(text, &data).expect("ring parses");
+        let pseudos = pt_trade::pseudo_choices(&item, &data);
+        let ids: Vec<&str> = pseudos.iter().map(|p| p.id.as_str()).collect();
+        assert!(
+            ids.contains(&"pseudo.pseudo_total_strength"),
+            "{game}: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"pseudo.pseudo_total_all_attributes"),
+            "{game}: {ids:?}"
+        );
+        assert!(ids.contains(&"pseudo.pseudo_total_mana"), "{game}: {ids:?}");
+        assert!(
+            ids.contains(&"pseudo.pseudo_total_energy_shield"),
+            "{game}: {ids:?}"
+        );
+        let str_total = pseudos
+            .iter()
+            .find(|p| p.id == "pseudo.pseudo_total_strength")
+            .unwrap();
+        assert!(!str_total.include, "new pseudo totals start off");
+        assert_eq!(str_total.min, Some(50.0));
+        let mana_total = pseudos
+            .iter()
+            .find(|p| p.id == "pseudo.pseudo_total_mana")
+            .unwrap();
+        // 40 mana + 0.5 * 20 int = 50 mana
+        assert_eq!(mana_total.min, Some(50.0));
+    }
 }

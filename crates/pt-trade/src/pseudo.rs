@@ -92,6 +92,38 @@ const LIFE_ATTRIBUTES: [&str; 4] = [
     "+# to Strength and Dexterity",
 ];
 
+const MANA_ATTRIBUTES: [&str; 4] = [
+    "+# to Intelligence",
+    "+# to all Attributes",
+    "+# to Strength and Intelligence",
+    "+# to Dexterity and Intelligence",
+];
+
+const STR_LINES: [&str; 4] = [
+    "+# to Strength",
+    "+# to all Attributes",
+    "+# to Strength and Intelligence",
+    "+# to Strength and Dexterity",
+];
+const DEX_LINES: [&str; 4] = [
+    "+# to Dexterity",
+    "+# to all Attributes",
+    "+# to Strength and Dexterity",
+    "+# to Dexterity and Intelligence",
+];
+const INT_LINES: [&str; 4] = [
+    "+# to Intelligence",
+    "+# to all Attributes",
+    "+# to Strength and Intelligence",
+    "+# to Dexterity and Intelligence",
+];
+
+fn matches_any(reference: &str, list: &[&str]) -> bool {
+    let reference = reference.trim_start_matches('+');
+    list.iter()
+        .any(|candidate| candidate.trim_start_matches('+') == reference)
+}
+
 /// The largest total of each kind: the elemental sum, the five individual ones, and life.
 ///
 /// Upstream keeps the elemental total and the life total switched on (`disabled: false`) and the
@@ -145,16 +177,101 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
             let reference = reference.trim_start_matches('+');
             if reference == "# to maximum Life" {
                 Some(1.0)
-            } else if LIFE_ATTRIBUTES
-                .iter()
-                .any(|attr| attr.trim_start_matches('+') == reference)
-            {
+            } else if matches_any(reference, &LIFE_ATTRIBUTES) {
                 Some(0.5)
             } else {
                 None
             }
         },
         true,
+    );
+
+    // Remaining totals start switched off so fresh rare searches stay broad while remaining
+    // available in one click inside the filter editor.
+    for (pseudo_ref, lines) in [
+        ("+# total to Strength", &STR_LINES[..]),
+        ("+# total to Dexterity", &DEX_LINES[..]),
+        ("+# total to Intelligence", &INT_LINES[..]),
+    ] {
+        total(
+            &mut choices,
+            item,
+            data,
+            pseudo_ref,
+            None,
+            |reference| matches_any(reference, lines).then_some(1.0),
+            false,
+        );
+    }
+    total(
+        &mut choices,
+        item,
+        data,
+        "+# total to all Attributes",
+        None,
+        |reference| (reference.trim_start_matches('+') == "# to all Attributes").then_some(1.0),
+        false,
+    );
+    total(
+        &mut choices,
+        item,
+        data,
+        "+# total maximum Mana",
+        Some("+# to maximum Mana"),
+        |reference| {
+            let trimmed = reference.trim_start_matches('+');
+            if trimmed == "# to maximum Mana" {
+                Some(1.0)
+            } else if matches_any(trimmed, &MANA_ATTRIBUTES) {
+                Some(0.5)
+            } else {
+                None
+            }
+        },
+        false,
+    );
+    total(
+        &mut choices,
+        item,
+        data,
+        "+# total maximum Energy Shield",
+        None,
+        |reference| {
+            (reference.trim_start_matches('+') == "# to maximum Energy Shield").then_some(1.0)
+        },
+        false,
+    );
+    total(
+        &mut choices,
+        item,
+        data,
+        "#% total increased maximum Energy Shield",
+        None,
+        |reference| {
+            (reference.trim_start_matches('+') == "#% increased maximum Energy Shield")
+                .then_some(1.0)
+        },
+        false,
+    );
+    total(
+        &mut choices,
+        item,
+        data,
+        "+#% total Attack Speed",
+        None,
+        |reference| {
+            (reference.trim_start_matches('+') == "#% increased Attack Speed").then_some(1.0)
+        },
+        false,
+    );
+    total(
+        &mut choices,
+        item,
+        data,
+        "+#% total Cast Speed",
+        None,
+        |reference| (reference.trim_start_matches('+') == "#% increased Cast Speed").then_some(1.0),
+        false,
     );
 
     // Influences are pseudo stats too, but they are not sums: `Has Shaper Influence` is a yes/no

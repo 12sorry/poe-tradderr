@@ -18,7 +18,9 @@ pub mod ninja;
 pub mod pseudo;
 pub mod query;
 
-pub use api::{AccountStatus, Client, Error, Notice, Pricing, SearchOutcome, SearchResult};
+pub use api::{
+    AccountStatus, CancelToken, Client, Error, Notice, Pricing, SearchOutcome, SearchResult,
+};
 pub use bulk::{
     BulkListing, BulkOffer, BulkOutcome, ExchangeQuery, ExchangeRequest, ExchangeSort,
     build_exchange_request, build_rate_request,
@@ -26,7 +28,7 @@ pub use bulk::{
 pub use ninja::{NinjaQuote, Poe2Overview, Poe2Rates};
 pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
-    Filters, PropertyChoice, PropertyKind, Query, SearchRequest, StatChoice, StatFilter, StatGroup,
-    build_query, build_query_full, build_query_with, default_choices, default_range,
-    property_choices, stat_choices,
+    FilterOption, Filters, ListingStatus, PropertyChoice, PropertyKind, Query, SearchRequest,
+    StatChoice, StatFilter, StatGroup, build_query, build_query_full, build_query_with,
+    build_query_with_status, default_choices, default_range, property_choices, stat_choices,
 };

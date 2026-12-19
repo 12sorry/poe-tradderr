@@ -11,6 +11,7 @@
 //! wait is reported through [`Notice`] first, because a search that silently stalls is worse than
 //! one that says why.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +50,30 @@ pub enum Error {
     /// The exchange answered, but with too few offers to name a divine price.
     #[error("the exchange did not quote a divine price in chaos")]
     NoRate,
+    /// A newer search replaced this one before the rate-limit window allowed sending it.
+    #[error("search cancelled")]
+    Cancelled,
+}
+
+/// Cooperative cancellation handle shared between the UI and an in-flight trade worker.
+///
+/// Checking this before reserving a rate-limit slot stops rapid filter toggles from draining the
+/// site's IP quota on queries whose results would be discarded anyway.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// The site's budget for the search endpoint, for a response that does not carry its own numbers.
@@ -78,7 +103,7 @@ const FETCH_RULES: [Rule; 2] = [
     },
     Rule {
         max: 16,
-        period: Duration::from_secs(300),
+        period: Duration::from_secs(12),
     },
 ];
 
@@ -104,8 +129,37 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(30);
 /// Something the client had to wait for, reported while the price check is still running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
+    /// Local sliding-window budget is waiting for a slot before contacting the site.
+    Pacing { wait_seconds: u64 },
     /// The site answered `429`; the client waits as long as it asked and retries once.
     RateLimited { wait_seconds: u64 },
+}
+
+/// One published usage counter from `X-Rate-Limit-Ip-State` (`hits:period:penalty`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RuleState {
+    hits: usize,
+    period: Duration,
+    penalty: Duration,
+}
+
+impl RuleState {
+    fn parse_list(header: &str) -> Vec<Self> {
+        header
+            .split(',')
+            .filter_map(|entry| {
+                let mut parts = entry.trim().split(':');
+                let hits = parts.next()?.trim().parse().ok()?;
+                let seconds: u64 = parts.next()?.trim().parse().ok()?;
+                let penalty: u64 = parts.next()?.trim().parse().unwrap_or(0);
+                (seconds > 0).then(|| Self {
+                    hits,
+                    period: Duration::from_secs(seconds),
+                    penalty: Duration::from_secs(penalty),
+                })
+            })
+            .collect()
+    }
 }
 
 /// One rate limit as the site publishes it: at most `max` requests in `period`.
@@ -192,6 +246,7 @@ impl Budget {
     ///
     /// Reserving the send time instead of just the wait means ten searches started at once leave
     /// as the window frees up, rather than all at the same later instant.
+    #[cfg(test)]
     fn reserve(&mut self, kind: Kind, now: Instant) -> Duration {
         let index = kind.index();
         let rules = &self.rules[index];
@@ -227,6 +282,67 @@ impl Budget {
         wait
     }
 
+    /// How long a request of `kind` would wait right now, without reserving a slot.
+    fn peek_wait(&mut self, kind: Kind, now: Instant) -> Duration {
+        let index = kind.index();
+        let rules = &self.rules[index];
+        let sent = &mut self.sent[index];
+
+        let longest = rules
+            .iter()
+            .map(|rule| rule.period)
+            .max()
+            .unwrap_or_default();
+        sent.retain(|at| now.saturating_duration_since(*at) < longest || *at > now);
+
+        let mut wait = Duration::ZERO;
+        for rule in rules {
+            let window: Vec<Instant> = sent
+                .iter()
+                .copied()
+                .filter(|at| now.saturating_duration_since(*at) < rule.period)
+                .collect();
+            if window.len() >= rule.max {
+                let freed_at = window[window.len() - rule.max] + rule.period;
+                wait = wait.max(freed_at.saturating_duration_since(now));
+            }
+        }
+
+        let paused_until = self.paused_until;
+        let at = paused_until.map_or(now + wait, |paused| (now + wait).max(paused));
+        at.saturating_duration_since(now)
+    }
+
+    /// Reserves a slot immediately if ready (`None`), or reports how long to wait without charging.
+    fn try_reserve(&mut self, kind: Kind, now: Instant) -> Option<Duration> {
+        let wait = self.peek_wait(kind, now);
+        if wait == Duration::ZERO {
+            self.sent[kind.index()].push_back(now);
+            None
+        } else {
+            Some(wait)
+        }
+    }
+
+    /// Reconciles local timestamps with the server's `X-Rate-Limit-Ip-State` header so another
+    /// client (or the browser) sharing the same IP is accounted for before the next burst.
+    fn sync_state(&mut self, kind: Kind, states: &[RuleState], now: Instant) {
+        let sent = &mut self.sent[kind.index()];
+        for state in states {
+            if state.penalty > Duration::ZERO {
+                let until = now + state.penalty;
+                self.paused_until = Some(self.paused_until.map_or(until, |p| p.max(until)));
+            }
+            let local_hits = sent
+                .iter()
+                .filter(|at| now.saturating_duration_since(**at) < state.period)
+                .count();
+            for _ in local_hits..state.hits {
+                sent.push_back(now);
+            }
+        }
+    }
+
     /// Replaces the budget of `kind` with the limits the site just published.
     fn learn(&mut self, kind: Kind, rules: Vec<Rule>) {
         if !rules.is_empty() {
@@ -241,6 +357,7 @@ impl Budget {
     }
 
     /// How much of a `429` pause is left.
+    #[cfg(test)]
     fn pause_remaining(&self, now: Instant) -> Duration {
         self.paused_until
             .map_or(Duration::ZERO, |until| until.saturating_duration_since(now))
@@ -284,26 +401,56 @@ impl Client {
     }
 
     /// Waits until the budget for `game` allows a request of `kind`, then charges it.
-    fn spend(&self, game: Game, kind: Kind) {
+    ///
+    /// Cancelling while waiting exits without reserving a slot, so stale searches never consume the
+    /// IP quota.
+    fn spend(
+        &self,
+        game: Game,
+        kind: Kind,
+        cancel: &CancelToken,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<(), Error> {
         let budget = &self.budgets[game_index(game)];
-        let wait = {
-            let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
-            budget.reserve(kind, Instant::now())
-        };
-        if wait > Duration::ZERO {
-            std::thread::sleep(wait);
-        }
-        // A `429` may have landed while this request held its slot, and a pause only applies to
-        // requests that reserve after it: one already on its way still has to sit it out.
+        let mut reported = false;
         loop {
-            let pause = {
-                let budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
-                budget.pause_remaining(Instant::now())
-            };
-            if pause == Duration::ZERO {
-                return;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            std::thread::sleep(pause);
+            let wait = {
+                let mut budget = budget.lock().unwrap_or_else(PoisonError::into_inner);
+                budget.try_reserve(kind, Instant::now())
+            };
+            let Some(wait) = wait else {
+                return Ok(());
+            };
+            if wait > MAX_RETRY_WAIT {
+                return Err(Error::RateLimited {
+                    retry_after: Some(wait.as_secs().max(1)),
+                });
+            }
+            if !reported && wait >= Duration::from_secs(1) {
+                notice(Notice::Pacing {
+                    wait_seconds: wait.as_secs().max(1),
+                });
+                reported = true;
+            }
+            std::thread::sleep(wait.min(Duration::from_millis(50)));
+        }
+    }
+
+    /// Sleeps up to `wait`, waking early if `cancel` is tripped.
+    fn sleep_cancellable(wait: Duration, cancel: &CancelToken) -> Result<(), Error> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left == Duration::ZERO {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
         }
     }
 
@@ -315,32 +462,41 @@ impl Client {
         budget.pause(wait, Instant::now());
     }
 
-    /// Takes the limits a response published, so the next request is paced by the real rules.
-    fn learn(&self, game: Game, kind: Kind, rules: Vec<Rule>) {
-        if rules.is_empty() {
+    /// Takes the limits and live hit counters a response published.
+    fn learn(&self, game: Game, kind: Kind, rules: Vec<Rule>, states: &[RuleState]) {
+        if rules.is_empty() && states.is_empty() {
             return;
         }
         let mut budget = self.budgets[game_index(game)]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        budget.learn(kind, rules);
+        if !rules.is_empty() {
+            budget.learn(kind, rules);
+        }
+        if !states.is_empty() {
+            budget.sync_state(kind, states, Instant::now());
+        }
     }
 
     /// Runs one request against the budget, retrying once after a `429` that named a wait it can
-    /// honour. `notice` is told before the wait starts.
+    /// honour. `notice` is told before any pause starts, and `cancel` aborts before spending a slot.
     fn call<T>(
         &self,
         game: Game,
         kind: Kind,
+        cancel: &CancelToken,
         notice: &mut dyn FnMut(Notice),
-        mut request: impl FnMut() -> Result<(T, Vec<Rule>), Error>,
+        mut request: impl FnMut() -> Result<(T, Vec<Rule>, Vec<RuleState>), Error>,
     ) -> Result<T, Error> {
         let mut retried = false;
         loop {
-            self.spend(game, kind);
+            self.spend(game, kind, cancel, notice)?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let retry_after = match request() {
-                Ok((value, rules)) => {
-                    self.learn(game, kind, rules);
+                Ok((value, rules, states)) => {
+                    self.learn(game, kind, rules, &states);
                     return Ok(value);
                 }
                 Err(Error::RateLimited { retry_after }) => retry_after,
@@ -355,6 +511,7 @@ impl Client {
                     notice(Notice::RateLimited {
                         wait_seconds: wait.as_secs(),
                     });
+                    Self::sleep_cancellable(wait, cancel)?;
                     retried = true;
                 }
                 // The site asked for longer than a price check may wait, or this is the second
@@ -382,7 +539,7 @@ impl Client {
         let response = self.agent.get(&url).call()?;
         // The league list is fetched once and cached, and its own limits are generous, so it is not
         // paced: only the search and fetch budgets are kept.
-        let (leagues, _rules) = read_json(response)?;
+        let (leagues, _rules, _states) = read_json(response)?;
         Ok(leagues)
     }
 
@@ -393,13 +550,19 @@ impl Client {
         }
         let url = format!("{}/api/trade2/data/leagues", self.base);
         let response = self.agent.get(&url).call()?;
-        let (wrapped, _rules): (Wrapper, _) = read_json(response)?;
+        let (wrapped, _rules, _states): (Wrapper, _, _) = read_json(response)?;
         Ok(wrapped.result)
     }
 
     /// Runs a PoE 1 search and returns the first page of listing ids.
     pub fn search(&self, league: &str, request: &SearchRequest) -> Result<SearchResult, Error> {
-        self.search_notified_for(Game::Poe1, league, request, &mut |_| {})
+        self.search_notified_for(
+            Game::Poe1,
+            league,
+            request,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
     }
 
     /// Runs a search for `game` and returns the first page of listing ids.
@@ -409,7 +572,7 @@ impl Client {
         league: &str,
         request: &SearchRequest,
     ) -> Result<SearchResult, Error> {
-        self.search_notified_for(game, league, request, &mut |_| {})
+        self.search_notified_for(game, league, request, &CancelToken::new(), &mut |_| {})
     }
 
     #[cfg(test)]
@@ -419,7 +582,7 @@ impl Client {
         request: &SearchRequest,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<SearchResult, Error> {
-        self.search_notified_for(Game::Poe1, league, request, notice)
+        self.search_notified_for(Game::Poe1, league, request, &CancelToken::new(), notice)
     }
 
     fn search_notified_for(
@@ -427,6 +590,7 @@ impl Client {
         game: Game,
         league: &str,
         request: &SearchRequest,
+        cancel: &CancelToken,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<SearchResult, Error> {
         let url = match game {
@@ -438,7 +602,7 @@ impl Client {
             ),
         };
         let body = serde_json::to_vec(request)?;
-        self.call(game, Kind::Search, notice, || {
+        self.call(game, Kind::Search, cancel, notice, || {
             let response = self
                 .agent
                 .post(&url)
@@ -450,7 +614,7 @@ impl Client {
 
     /// Fetches up to ten PoE 1 listings at once, which is what the site allows per request.
     pub fn fetch(&self, query_id: &str, ids: &[String]) -> Result<Vec<Pricing>, Error> {
-        self.fetch_notified_for(Game::Poe1, query_id, ids, &mut |_| {})
+        self.fetch_notified_for(Game::Poe1, query_id, ids, &CancelToken::new(), &mut |_| {})
     }
 
     /// Fetches up to ten listings for `game` at once.
@@ -460,7 +624,7 @@ impl Client {
         query_id: &str,
         ids: &[String],
     ) -> Result<Vec<Pricing>, Error> {
-        self.fetch_notified_for(game, query_id, ids, &mut |_| {})
+        self.fetch_notified_for(game, query_id, ids, &CancelToken::new(), &mut |_| {})
     }
 
     fn fetch_notified_for(
@@ -468,6 +632,7 @@ impl Client {
         game: Game,
         query_id: &str,
         ids: &[String],
+        cancel: &CancelToken,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<Vec<Pricing>, Error> {
         if ids.is_empty() {
@@ -488,16 +653,16 @@ impl Client {
             joined,
             encode_segment(query_id)
         );
-        self.call(game, Kind::Fetch, notice, || {
+        self.call(game, Kind::Fetch, cancel, notice, || {
             let response = self.agent.get(&url).call()?;
-            let (fetched, rules): (FetchResponse, _) = read_json(response)?;
+            let (fetched, rules, states): (FetchResponse, _, _) = read_json(response)?;
             let listings = fetched
                 .result
                 .into_iter()
                 .flatten()
                 .map(Pricing::from_listing)
                 .collect();
-            Ok((listings, rules))
+            Ok((listings, rules, states))
         })
     }
 
@@ -507,7 +672,13 @@ impl Client {
         league: &str,
         request: &SearchRequest,
     ) -> Result<SearchOutcome, Error> {
-        self.price_check_notified_for(Game::Poe1, league, request, &mut |_| {})
+        self.price_check_cancellable(
+            Game::Poe1,
+            league,
+            request,
+            &CancelToken::new(),
+            &mut |_| {},
+        )
     }
 
     /// Fetch the first page of a search for `game`.
@@ -517,7 +688,7 @@ impl Client {
         league: &str,
         request: &SearchRequest,
     ) -> Result<SearchOutcome, Error> {
-        self.price_check_notified_for(game, league, request, &mut |_| {})
+        self.price_check_cancellable(game, league, request, &CancelToken::new(), &mut |_| {})
     }
 
     /// The whole PoE 1 price check, reporting any wait through `notice` while it is still running.
@@ -527,7 +698,7 @@ impl Client {
         request: &SearchRequest,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<SearchOutcome, Error> {
-        self.price_check_notified_for(Game::Poe1, league, request, notice)
+        self.price_check_cancellable(Game::Poe1, league, request, &CancelToken::new(), notice)
     }
 
     /// The whole price check for `game`, reporting any wait through `notice`.
@@ -538,9 +709,24 @@ impl Client {
         request: &SearchRequest,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<SearchOutcome, Error> {
-        let found = self.search_notified_for(game, league, request, notice)?;
+        self.price_check_cancellable(game, league, request, &CancelToken::new(), notice)
+    }
+
+    /// Like [`Client::price_check_notified_for`], cancelling before spending budget slots.
+    pub fn price_check_cancellable(
+        &self,
+        game: Game,
+        league: &str,
+        request: &SearchRequest,
+        cancel: &CancelToken,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<SearchOutcome, Error> {
+        let found = self.search_notified_for(game, league, request, cancel, notice)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let ids: Vec<String> = found.result.iter().take(10).cloned().collect();
-        let listings = self.fetch_notified_for(game, &found.id, &ids, notice)?;
+        let listings = self.fetch_notified_for(game, &found.id, &ids, cancel, notice)?;
         Ok(SearchOutcome {
             url: self.search_url_for(game, league, &found.id),
             league: league.to_owned(),
@@ -552,7 +738,7 @@ impl Client {
 
     /// Runs one bulk exchange search and splits the offers by the currency the seller pays.
     pub fn exchange(&self, league: &str, request: &ExchangeRequest) -> Result<BulkOutcome, Error> {
-        self.exchange_notified(league, request, &mut |_| {})
+        self.exchange_cancellable(league, request, &CancelToken::new(), &mut |_| {})
     }
 
     /// The exchange with the same wait reporting as [`Client::price_check_notified`].
@@ -562,20 +748,31 @@ impl Client {
         request: &ExchangeRequest,
         notice: &mut dyn FnMut(Notice),
     ) -> Result<BulkOutcome, Error> {
+        self.exchange_cancellable(league, request, &CancelToken::new(), notice)
+    }
+
+    /// Like [`Client::exchange_notified`], cancelling before spending a budget slot.
+    pub fn exchange_cancellable(
+        &self,
+        league: &str,
+        request: &ExchangeRequest,
+        cancel: &CancelToken,
+        notice: &mut dyn FnMut(Notice),
+    ) -> Result<BulkOutcome, Error> {
         let url = format!(
             "{}/api/trade/exchange/{}",
             self.base,
             encode_segment(league)
         );
         let body = serde_json::to_vec(request)?;
-        let response = self.call(Game::Poe1, Kind::Exchange, notice, || {
+        let response = self.call(Game::Poe1, Kind::Exchange, cancel, notice, || {
             let response = self
                 .agent
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .send(&body)?;
-            let (parsed, rules): (ExchangeResponse, _) = read_json(response)?;
-            Ok((parsed, rules))
+            let (parsed, rules, states): (ExchangeResponse, _, _) = read_json(response)?;
+            Ok((parsed, rules, states))
         })?;
         let site_url = self.exchange_url(league, request);
         Ok(BulkOutcome::from_response(
@@ -685,7 +882,7 @@ impl Default for Client {
 /// is more trustworthy than any interval this client could guess.
 fn read_json<T: DeserializeOwned>(
     mut response: ureq::http::Response<ureq::Body>,
-) -> Result<(T, Vec<Rule>), Error> {
+) -> Result<(T, Vec<Rule>, Vec<RuleState>), Error> {
     let status = response.status().as_u16();
     // The rate-limit answer is the one error whose wait matters to the player, so the headers are
     // read before the body consumes the response.
@@ -700,6 +897,12 @@ fn read_json<T: DeserializeOwned>(
         .and_then(|value| value.to_str().ok())
         .map(Rule::parse_list)
         .unwrap_or_default();
+    let states = response
+        .headers()
+        .get("x-rate-limit-ip-state")
+        .and_then(|value| value.to_str().ok())
+        .map(RuleState::parse_list)
+        .unwrap_or_default();
     let text = response.body_mut().read_to_string()?;
     if status == 429 {
         return Err(Error::RateLimited { retry_after });
@@ -711,7 +914,7 @@ fn read_json<T: DeserializeOwned>(
         });
     }
     serde_json::from_str(&text)
-        .map(|value| (value, rules))
+        .map(|value| (value, rules, states))
         .map_err(Error::Decode)
 }
 
@@ -1356,6 +1559,7 @@ mod tests {
         let result = client.call(
             Game::Poe1,
             Kind::Search,
+            &CancelToken::new(),
             &mut |notice| notices.push(notice),
             || {
                 attempts += 1;
@@ -1365,7 +1569,7 @@ mod tests {
                         retry_after: Some(0),
                     })
                 } else {
-                    Ok((7, Vec::new()))
+                    Ok((7, Vec::new(), Vec::new()))
                 }
             },
         );
@@ -1382,8 +1586,9 @@ mod tests {
         let result = client.call(
             Game::Poe1,
             Kind::Search,
+            &CancelToken::new(),
             &mut |notice| notices.push(notice),
-            || -> Result<(u32, Vec<Rule>), Error> {
+            || -> Result<(u32, Vec<Rule>, Vec<RuleState>), Error> {
                 attempts += 1;
                 Err(Error::RateLimited {
                     retry_after: Some(0),
@@ -1408,10 +1613,11 @@ mod tests {
         let result = client.call(
             Game::Poe1,
             Kind::Search,
+            &CancelToken::new(),
             &mut |notice| notices.push(notice),
             || {
                 attempts += 1;
-                Err::<(u32, Vec<Rule>), _>(Error::RateLimited {
+                Err::<(u32, Vec<Rule>, Vec<RuleState>), _>(Error::RateLimited {
                     retry_after: Some(600),
                 })
             },
@@ -1582,5 +1788,35 @@ mod tests {
         };
         // 100 ex, 20 c (= 200 ex), 1 div (= 200 ex) -> median 200 ex.
         assert_eq!(outcome.median_exalted(&rates), Some(200.0));
+    }
+
+    #[test]
+    fn rule_state_syncs_server_hits_and_penalties() {
+        let states = RuleState::parse_list("5:10:0,6:60:15");
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].hits, 5);
+        assert_eq!(states[1].penalty, Duration::from_secs(15));
+
+        let mut budget = Budget::default();
+        let now = Instant::now();
+        budget.sync_state(Kind::Search, &states, now);
+        assert!(budget.pause_remaining(now) >= Duration::from_secs(14));
+        assert_eq!(budget.sent[Kind::Search.index()].len(), 6);
+    }
+
+    #[test]
+    fn cancelled_request_spends_no_budget_slot() {
+        let client = offline_client();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let mut attempts = 0;
+        let result = client.call(Game::Poe1, Kind::Search, &cancel, &mut |_| {}, || {
+            attempts += 1;
+            Ok((1, Vec::new(), Vec::new()))
+        });
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(attempts, 0);
+        let budget = client.budgets[0].lock().unwrap();
+        assert!(budget.sent[Kind::Search.index()].is_empty());
     }
 }

@@ -107,6 +107,43 @@ pub struct StatFilter {
     pub value: Option<Value>,
 }
 
+/// Which listing pool a search queries.
+///
+/// `Available` returns both instant-buyout and online sellers. `Securable` narrows PoE 2 searches
+/// to instant-buyout listings only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListingStatus {
+    #[default]
+    Available,
+    Securable,
+}
+
+impl ListingStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ListingStatus::Available => "available",
+            ListingStatus::Securable => "securable",
+        }
+    }
+}
+
+/// Option value in a filter payload: string flags/categories or numeric option ids (anointments).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum FilterOption {
+    Text(String),
+    Number(i64),
+}
+
+impl FilterOption {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            FilterOption::Text(text) => Some(text.as_str()),
+            FilterOption::Number(_) => None,
+        }
+    }
+}
+
 /// A filter value: a range or a select option.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Value {
@@ -121,7 +158,7 @@ pub struct Value {
     )]
     pub max: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub option: Option<String>,
+    pub option: Option<FilterOption>,
 }
 
 /// Writes a whole number without a fractional part.
@@ -192,7 +229,14 @@ impl Filters {
 impl Value {
     fn option(option: &str) -> Self {
         Self {
-            option: Some(option.to_owned()),
+            option: Some(FilterOption::Text(option.to_owned())),
+            ..Self::default()
+        }
+    }
+
+    fn option_id(id: i64) -> Self {
+        Self {
+            option: Some(FilterOption::Number(id)),
             ..Self::default()
         }
     }
@@ -267,8 +311,11 @@ pub fn stat_choices(item: &Item) -> Vec<StatChoice> {
     for (modifier_index, modifier) in item.mods.iter().enumerate() {
         for (stat_index, stat) in modifier.stats.iter().enumerate() {
             let searchable = is_searchable(stat, modifier.kind);
+            let is_option = stat.trade.option || has_pipe_option(stat, modifier.kind);
             let (min, max) = match stat.roll {
-                Some(roll) if searchable => default_range(roll, stat.better, item.rarity),
+                Some(roll) if searchable && !is_option => {
+                    default_range(roll, stat.better, item.rarity)
+                }
                 _ => (None, None),
             };
             choices.push(StatChoice {
@@ -286,13 +333,23 @@ pub fn stat_choices(item: &Item) -> Vec<StatChoice> {
 
 /// Whether a printed line has a trade id this build can send.
 fn is_searchable(stat: &MatchedStat, kind: ModifierType) -> bool {
-    if stat.trade.option {
+    let Some(ids) = stat.trade.ids.get(kind.as_str()) else {
+        return false;
+    };
+    if ids.is_empty() {
         return false;
     }
+    if stat.trade.option {
+        return stat.option.is_some();
+    }
+    true
+}
+
+fn has_pipe_option(stat: &MatchedStat, kind: ModifierType) -> bool {
     stat.trade
         .ids
         .get(kind.as_str())
-        .is_some_and(|ids| !ids.is_empty())
+        .is_some_and(|ids| ids.iter().any(|id| id.contains('|')))
 }
 
 /// A number the game prints in the property block, as the trade site filters it.
@@ -556,6 +613,26 @@ pub fn build_query_full(
     properties: &[PropertyChoice],
     pseudo: &[PseudoChoice],
 ) -> SearchRequest {
+    build_query_with_status(
+        item,
+        league,
+        choices,
+        properties,
+        pseudo,
+        ListingStatus::Available,
+    )
+}
+
+/// Like [`build_query_full`], with an explicit [`ListingStatus`] (e.g. `Securable` for PoE 2
+/// instant-buyout-only searches).
+pub fn build_query_with_status(
+    item: &Item,
+    league: &str,
+    choices: &[StatChoice],
+    properties: &[PropertyChoice],
+    pseudo: &[PseudoChoice],
+    status: ListingStatus,
+) -> SearchRequest {
     let mut filters = Filters::default();
     let unique = item.rarity == Some(Rarity::Unique);
     let craftable = item.info.craftable.is_some();
@@ -665,6 +742,9 @@ pub fn build_query_full(
         filters.set_min("misc_filters", "stack_size", f64::from(stack.value));
     }
 
+    // Collapse listings by seller so one price-fixer cannot flood the first page and skew medians.
+    filters.set_bool("trade_filters", "collapse", true);
+
     // In PoE 1, items that cannot be crafted are traded in bulk on the currency exchange, so a
     // price check for one only makes sense in chaos or divine. PoE 2 uses exalted/divine/chaos, so
     // leave the price currency open there.
@@ -731,7 +811,7 @@ pub fn build_query_full(
 
     SearchRequest::sorted_by_price(Query {
         status: Status {
-            option: String::from("available"),
+            option: status.as_str().to_owned(),
         },
         name: unique.then(|| item.info.ref_name.clone()),
         base_type: if unique {
@@ -749,12 +829,6 @@ pub fn build_query_full(
 /// A stat with a single trade id becomes a normal `and` filter. A stat group (one printed line,
 /// several trade ids) becomes a `count` group: at least one of the ids has to match.
 fn stat_to_group(stat: &MatchedStat, kind: ModifierType, choice: &StatChoice) -> Option<StatGroup> {
-    // Option stats (anointments, oils, …) are searched by a site-side option id that comes from
-    // modifier metadata this parser does not keep yet.
-    if stat.trade.option {
-        return None;
-    }
-
     let ids = stat
         .trade
         .ids
@@ -765,16 +839,45 @@ fn stat_to_group(stat: &MatchedStat, kind: ModifierType, choice: &StatChoice) ->
         return None;
     }
 
+    if stat.trade.option {
+        let option = stat.option?;
+        let filters: Vec<StatFilter> = ids
+            .iter()
+            .map(|id| {
+                let parsed = TradeId::parse(id, stat.roll);
+                StatFilter {
+                    id: parsed.id.to_owned(),
+                    value: Some(Value::option_id(option)),
+                }
+            })
+            .collect();
+        return if filters.len() == 1 {
+            Some(StatGroup {
+                kind: String::from("and"),
+                value: None,
+                filters,
+            })
+        } else {
+            Some(StatGroup::count(1.0, filters))
+        };
+    }
+
     let filters: Vec<StatFilter> = ids
         .iter()
         .map(|id| {
             let parsed = TradeId::parse(id, stat.roll);
-            let value = match (parsed.drop_roll, choice.min, choice.max) {
-                (true, ..) => None,
-                // The player left both bounds empty: the stat has to be there, its roll does not
-                // matter.
-                (false, None, None) => None,
-                (false, min, max) => Some(value_of(min, max, stat.trade.inverted, parsed.divisor)),
+            let value = if let Some(option) = parsed.option {
+                Some(Value::option_id(option))
+            } else {
+                match (parsed.drop_roll, choice.min, choice.max) {
+                    (true, ..) => None,
+                    // The player left both bounds empty: the stat has to be there, its roll does
+                    // not matter.
+                    (false, None, None) => None,
+                    (false, min, max) => {
+                        Some(value_of(min, max, stat.trade.inverted, parsed.divisor))
+                    }
+                }
             };
             StatFilter {
                 id: parsed.id.to_owned(),
@@ -794,12 +897,14 @@ fn stat_to_group(stat: &MatchedStat, kind: ModifierType, choice: &StatChoice) ->
     }
 }
 
-/// The trade id prefixes the data carries. `{div_by_100}` marks a stat the site stores divided by
-/// 100, `{empty}` a stat that is a flag, and `{empty_if_100}` a flag only at 100 %.
+/// The trade id prefixes and suffixes the data carries. `{div_by_100}` marks a stat the site stores
+/// divided by 100, `{empty}` a stat that is a flag, `{empty_if_100}` a flag only at 100 %, and
+/// `|<option_id>` (used by PoE 1 anointments and Forbidden jewels) encodes a numeric option id.
 struct TradeId<'a> {
     id: &'a str,
     divisor: f64,
     drop_roll: bool,
+    option: Option<i64>,
 }
 
 impl<'a> TradeId<'a> {
@@ -808,20 +913,25 @@ impl<'a> TradeId<'a> {
             id,
             divisor: 1.0,
             drop_roll: false,
+            option: None,
         };
-        let Some(rest) = id.strip_prefix('{') else {
-            return this;
-        };
-        let Some(end) = rest.find('}') else {
-            return this;
-        };
-        this.id = &rest[end + 1..];
-        match &rest[..end] {
-            "div_by_100" => this.divisor = 100.0,
-            "empty" => this.drop_roll = true,
-            // The flag only exists when the printed value is exactly 100.
-            "empty_if_100" => this.drop_roll = roll.is_some_and(|roll| roll.value == 100.0),
-            hint => tracing::warn!(hint, "unknown trade id prefix"),
+        if let Some(rest) = this.id.strip_prefix('{')
+            && let Some(end) = rest.find('}')
+        {
+            this.id = &rest[end + 1..];
+            match &rest[..end] {
+                "div_by_100" => this.divisor = 100.0,
+                "empty" => this.drop_roll = true,
+                // The flag only exists when the printed value is exactly 100.
+                "empty_if_100" => this.drop_roll = roll.is_some_and(|roll| roll.value == 100.0),
+                hint => tracing::warn!(hint, "unknown trade id prefix"),
+            }
+        }
+        if let Some((base, option)) = this.id.split_once('|')
+            && let Ok(option) = option.parse::<i64>()
+        {
+            this.id = base;
+            this.option = Some(option);
         }
         this
     }
@@ -1109,5 +1219,11 @@ mod tests {
         let json = serde_json::to_value(Value::option("nonunique")).expect("serialises");
         assert_eq!(json["option"], "nonunique");
         assert!(json.get("min").is_none());
+
+        let parsed = TradeId::parse("enchant.stat_2954116742|22535", None);
+        assert_eq!(parsed.id, "enchant.stat_2954116742");
+        assert_eq!(parsed.option, Some(22535));
+        let json = serde_json::to_value(Value::option_id(22535)).expect("serialises");
+        assert_eq!(json["option"], 22535);
     }
 }

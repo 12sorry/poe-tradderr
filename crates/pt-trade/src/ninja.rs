@@ -226,7 +226,9 @@ pub fn overview_type_for(item: &Item) -> Option<&'static str> {
 
     let category = item.category.as_deref().unwrap_or("");
     match category {
-        "SoulCore" => return Some("SoulCores"),
+        "UncutSkillGem" => return Some("UncutGems"),
+        "SoulCore" => return Some("Ultimatum"),
+        "Idol" => return Some("Idols"),
         "Omen" => return Some("Ritual"),
         "Breachstone" => return Some("Breach"),
         "MapFragment" | "PinnacleKey" | "VaultKey" => return Some("Fragments"),
@@ -248,9 +250,11 @@ pub fn overview_type_for(item: &Item) -> Option<&'static str> {
     } else if name.contains("Artifact") || name.contains("Coinage") {
         "Expedition"
     } else if name.contains("Soul Core") {
-        "SoulCores"
+        "Ultimatum"
     } else if name.contains("Omen") {
         "Ritual"
+    } else if name.contains("Abyssal") {
+        "Abyss"
     } else if name.contains("Talisman") {
         "Talismans"
     } else {
@@ -430,7 +434,16 @@ mod tests {
         );
         assert_eq!(
             overview_type_for(&dummy_item(Game::Poe2, None, "SoulCore", "Soul Core")),
-            Some("SoulCores")
+            Some("Ultimatum")
+        );
+        assert_eq!(
+            overview_type_for(&dummy_item(
+                Game::Poe2,
+                None,
+                "UncutSkillGem",
+                "Uncut Skill Gem (Level 19)"
+            )),
+            Some("UncutGems")
         );
         assert_eq!(
             overview_type_for(&dummy_item(Game::Poe2, None, "Omen", "Omen of Whittling")),

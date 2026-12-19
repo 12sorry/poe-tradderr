@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xinput::{ConnectionExt as _, EventMask, XIEventMask};
-use x11rb::protocol::xproto::Window;
+use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
 use crate::{Error, Result, input};
@@ -111,6 +111,46 @@ impl Hotkeys {
     }
 }
 
+/// Tracks each physically pressed modifier keycode so releasing one side (e.g. `Control_R`) never
+/// clears the mask while the other side (`Control_L`) is still held.
+#[derive(Debug, Default)]
+struct ModifierState {
+    held_codes: Vec<(u32, u16)>,
+}
+
+impl ModifierState {
+    fn press(&mut self, code: u32, mask: u16) {
+        if !self
+            .held_codes
+            .iter()
+            .any(|(existing, _)| *existing == code)
+        {
+            self.held_codes.push((code, mask));
+        }
+    }
+
+    fn release(&mut self, code: u32) {
+        self.held_codes.retain(|(existing, _)| *existing != code);
+    }
+
+    fn mask(&self) -> u16 {
+        self.held_codes
+            .iter()
+            .fold(0u16, |acc, (_, mask)| acc | *mask)
+    }
+
+    fn sync_from_keymap(&mut self, keymap: &[u8; 32], modifiers: &[(u32, u16)]) {
+        self.held_codes.clear();
+        for &(code, mask) in modifiers {
+            if let Ok(code_u8) = u8::try_from(code)
+                && input::is_key_down(keymap, code_u8)
+            {
+                self.held_codes.push((code, mask));
+            }
+        }
+    }
+}
+
 struct Keys {
     combos: Vec<(Combo, u32)>,
     modifiers: Vec<(u32, u16)>,
@@ -141,7 +181,7 @@ fn listen(
     let heard = Arc::new(AtomicBool::new(false));
     watch_delivery(Arc::clone(&heard));
 
-    let mut held = 0u16;
+    let mut modifiers = ModifierState::default();
     let mut last: Option<(usize, Instant)> = None;
 
     loop {
@@ -162,7 +202,9 @@ fn listen(
                 if let Some(&(_, modifier)) =
                     keys.modifiers.iter().find(|(code, _)| *code == keycode)
                 {
-                    held |= modifier;
+                    if !input::is_injecting() {
+                        modifiers.press(keycode, modifier);
+                    }
                     continue;
                 }
 
@@ -175,8 +217,17 @@ fn listen(
                     continue;
                 };
 
-                if held != combo.modifiers {
-                    continue;
+                if modifiers.mask() != combo.modifiers {
+                    // Fallback against a stale modifier state (e.g. Ctrl was already held before
+                    // the listener started): check the X server's live keymap before dropping it.
+                    if let Ok(cookie) = conn.query_keymap()
+                        && let Ok(reply) = cookie.reply()
+                    {
+                        modifiers.sync_from_keymap(&reply.keys, &keys.modifiers);
+                    }
+                    if modifiers.mask() != combo.modifiers {
+                        continue;
+                    }
                 }
                 if last.is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD) {
                     continue;
@@ -189,12 +240,10 @@ fn listen(
                 }
             }
             Event::XinputRawKeyRelease(event) => {
-                if let Some(&(_, modifier)) = keys
-                    .modifiers
-                    .iter()
-                    .find(|(code, _)| *code == event.detail)
+                if !input::is_injecting()
+                    && keys.modifiers.iter().any(|(code, _)| *code == event.detail)
                 {
-                    held &= !modifier;
+                    modifiers.release(event.detail);
                 }
             }
             Event::MappingNotify(_) => {
@@ -274,4 +323,23 @@ fn resolve(conn: &RustConnection, combos: &[Combo]) -> std::result::Result<Keys,
         combos: resolved,
         modifiers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_state_keeps_control_while_either_side_is_held() {
+        let mut state = ModifierState::default();
+        state.press(37, Combo::CONTROL);
+        state.press(105, Combo::CONTROL);
+        assert_eq!(state.mask(), Combo::CONTROL);
+
+        state.release(105);
+        assert_eq!(state.mask(), Combo::CONTROL);
+
+        state.release(37);
+        assert_eq!(state.mask(), 0);
+    }
 }

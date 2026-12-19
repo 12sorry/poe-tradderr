@@ -110,12 +110,19 @@ pub struct MatchedStat {
     pub trade: Trade,
     /// The matcher that was used, for the `[min,max]` semantics of the value.
     pub roll: Option<Roll>,
+    /// Numeric option id for option stats such as PoE 2 instilled/anointed `Allocates #`.
+    pub option: Option<i64>,
+    /// Exact printed text kept for option stats (e.g. `Allocates Void`).
+    pub text: Option<String>,
 }
 
 impl MatchedStat {
     /// The stat as the game prints it, with the matched roll put back in. Stats with more than one
     /// number (which are stored as one averaged value) keep their `#`s, so nothing is invented.
     pub fn display(&self) -> String {
+        if let Some(text) = &self.text {
+            return text.clone();
+        }
         let Some(roll) = self.roll else {
             return self.stat.clone();
         };
@@ -450,18 +457,28 @@ pub fn try_parse_with(
             });
         }
 
-        let roll = if values.is_empty() {
-            None
+        let is_option = found.trade.option;
+        let (roll, option, text) = if is_option {
+            (
+                None,
+                matcher.value.map(|value| value as i64),
+                Some(matcher.string.clone()),
+            )
         } else {
-            let value = average(values.iter().map(|value| value.roll));
-            Some(Roll {
-                unscalable,
-                dp: stat.dp || values.iter().any(|value| value.decimal),
-                value,
-                min: average(values.iter().map(|value| value.min.unwrap_or(value.roll))),
-                max: average(values.iter().map(|value| value.max.unwrap_or(value.roll))),
-                legacy,
-            })
+            let roll = if values.is_empty() {
+                None
+            } else {
+                let value = average(values.iter().map(|value| value.roll));
+                Some(Roll {
+                    unscalable,
+                    dp: stat.dp || values.iter().any(|value| value.decimal),
+                    value,
+                    min: average(values.iter().map(|value| value.min.unwrap_or(value.roll))),
+                    max: average(values.iter().map(|value| value.max.unwrap_or(value.roll))),
+                    legacy,
+                })
+            };
+            (roll, None, None)
         };
 
         return Some(MatchedStat {
@@ -470,6 +487,8 @@ pub fn try_parse_with(
             dp: stat.dp,
             trade: found.trade,
             roll,
+            option,
+            text,
         });
     }
 

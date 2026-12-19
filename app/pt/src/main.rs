@@ -32,8 +32,8 @@ use pt_host::hotkey::{Combo, Hotkeys};
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host};
 use pt_item::Item;
 use pt_trade::{
-    BulkOutcome, NinjaQuote, Poe2Overview, Poe2Rates, PropertyChoice, PropertyKind, PseudoChoice,
-    SearchOutcome, StatChoice,
+    BulkOutcome, CancelToken, ListingStatus, NinjaQuote, Poe2Overview, Poe2Rates, PropertyChoice,
+    PropertyKind, PseudoChoice, SearchOutcome, StatChoice,
 };
 
 const GAME_TITLE: &str = "Path of Exile";
@@ -522,12 +522,25 @@ fn has_snapshot(dir: &Path) -> bool {
         || dir.join("en/items.ndjson").exists()
 }
 
+/// How long a cached league name stays fresh before re-checking the API (P1-7).
+const LEAGUE_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+
+#[derive(Debug, Clone)]
+struct CachedLeague {
+    name: String,
+    at: Instant,
+}
+
+impl CachedLeague {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < LEAGUE_TTL
+    }
+}
+
 /// The league every price check searches per game: `PT_LEAGUE` if the player set it, otherwise the
-/// current challenge league, looked up once per run and then kept.
-///
-/// The trade site organizes listings per league and a league only changes when a new one launches,
-/// so re-reading the league list before every price check would buy nothing.
-static TRADE_LEAGUE: OnceLock<Mutex<HashMap<Game, String>>> = OnceLock::new();
+/// current challenge league, refreshed every few hours. If a refresh fails, the last known league
+/// for that game stays in use.
+static TRADE_LEAGUE: OnceLock<Mutex<HashMap<Game, CachedLeague>>> = OnceLock::new();
 
 fn search_league(client: &pt_trade::Client, game: Game) -> Result<String, String> {
     if let Some(league) = std::env::var_os("PT_LEAGUE") {
@@ -538,17 +551,38 @@ fn search_league(client: &pt_trade::Client, game: Game) -> Result<String, String
     }
 
     let cache = TRADE_LEAGUE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(league) = cache.get(&game) {
-        return Ok(league.clone());
+    let last = {
+        let cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.get(&game).cloned()
+    };
+    if let Some(entry) = &last
+        && entry.fresh()
+    {
+        return Ok(entry.name.clone());
     }
 
-    let league = client
-        .default_league_for(game)
-        .map_err(|error| error.to_string())?;
-    tracing::info!(game = %game.label(), %league, "price checks search this league");
-    cache.insert(game, league.clone());
-    Ok(league)
+    match client.default_league_for(game) {
+        Ok(league) => {
+            tracing::info!(game = %game.label(), %league, "price checks search this league");
+            let mut cache = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            cache.insert(
+                game,
+                CachedLeague {
+                    name: league.clone(),
+                    at: Instant::now(),
+                },
+            );
+            Ok(league)
+        }
+        Err(error) => {
+            if let Some(entry) = last {
+                tracing::warn!(%error, game = %game.label(), league = %entry.name, "league refresh failed; keeping cached league");
+                Ok(entry.name)
+            } else {
+                Err(error.to_string())
+            }
+        }
+    }
 }
 
 /// How long a divine rate stays usable. The exchange moves by a few percent a day, so a quarter of
@@ -781,6 +815,11 @@ struct App {
     lang_forced: bool,
     /// Counts captures so a search that finishes late cannot overwrite a newer one.
     search: u64,
+    /// Cancels the in-flight trade worker before it consumes a rate-limit slot when a newer search
+    /// supersedes it (P1-3).
+    active_cancel: Option<CancelToken>,
+    /// PoE 2 filter toggle: `securable` (instant buyout only) vs `available` (instant + online).
+    instant_buyout: bool,
     /// Why the last capture failed, if it did. Shown above the price until the next capture.
     capture_error: Option<String>,
     /// A short confirmation ("item text copied") for the footer.
@@ -891,6 +930,8 @@ enum Message {
     OpenSearch,
     /// Expands or collapses the filter editor.
     ToggleFilters,
+    /// Switches PoE 2 searches between `available` and `securable` (instant buyout only).
+    ToggleInstantBuyout,
     /// A filter row's checkbox was toggled; the bool is the new state.
     FilterToggled(usize, bool),
     /// A value was typed into a row; the bool is `true` for the upper bound.
@@ -946,6 +987,8 @@ impl App {
             trade: TradeState::Idle,
             searching: false,
             search: 0,
+            active_cancel: None,
+            instant_buyout: false,
             capture_error: None,
             notice: None,
             notice_is_error: false,
@@ -1058,22 +1101,39 @@ impl App {
     ///
     /// Bumping `filter_revision` here cancels any debounce timer that is still waiting, so a quick
     /// checkbox click right after typing a bound does not run the query twice.
+    fn next_search(&mut self) -> (u64, CancelToken) {
+        if let Some(previous) = self.active_cancel.take() {
+            previous.cancel();
+        }
+        self.filter_revision += 1;
+        self.search += 1;
+        self.searching = true;
+        let token = CancelToken::new();
+        self.active_cancel = Some(token.clone());
+        (self.search, token)
+    }
+
+    fn cancel_search(&mut self) {
+        if let Some(previous) = self.active_cancel.take() {
+            previous.cancel();
+        }
+        self.search += 1;
+        self.searching = false;
+    }
+
     fn start_search(&mut self) -> Task<Message> {
         let Some(Ok(item)) = self.parsed.as_ref() else {
+            self.cancel_search();
             self.trade = TradeState::Idle;
-            self.searching = false;
             return Task::none();
         };
         // In PoE 2, currency/stackables live on `poe.ninja` instead of `/api/trade2/exchange`.
         if item.game == Game::Poe2
             && let Some(overview_type) = pt_trade::ninja::overview_type_for(item)
         {
-            self.filter_revision += 1;
-            self.search += 1;
-            self.searching = true;
-            let search = self.search;
-            let client = self.client.clone();
             let item = item.clone();
+            let (search, _cancel) = self.next_search();
+            let client = self.client.clone();
             return Task::perform(ninja_check(client, item, overview_type), move |result| {
                 Message::NinjaQuoted(search, result)
             });
@@ -1081,10 +1141,7 @@ impl App {
         // A stackable is priced where it is actually traded: every exchange offer names what the
         // seller pays and what they want, so there is no query body to edit.
         if let Some(exchange) = pt_trade::build_exchange_request(item) {
-            self.filter_revision += 1;
-            self.search += 1;
-            self.searching = true;
-            let search = self.search;
+            let (search, cancel) = self.next_search();
             let client = self.client.clone();
             let lang = self.lang.clone();
             return Task::stream(iced::stream::channel(4, async move |mut output| {
@@ -1092,7 +1149,7 @@ impl App {
                 let notice = move |notice: pt_trade::Notice| {
                     let _ = reports.try_send(Message::TradeNotice(search, notice));
                 };
-                let result = bulk_check(client, exchange, lang, notice).await;
+                let result = bulk_check(client, exchange, cancel, lang, notice).await;
                 let _ = output.send(Message::Exchanged(search, result)).await;
             }));
         }
@@ -1102,8 +1159,8 @@ impl App {
 
     fn start_trade_search(&mut self) -> Task<Message> {
         let Some(Ok(item)) = self.parsed.as_ref() else {
+            self.cancel_search();
             self.trade = TradeState::Idle;
-            self.searching = false;
             return Task::none();
         };
         let (choices, properties, pseudo) =
@@ -1116,11 +1173,13 @@ impl App {
                     return Task::none();
                 }
             };
-        self.filter_revision += 1;
-        self.search += 1;
-        self.searching = true;
-        let search = self.search;
         let item = item.clone();
+        let status = if item.game == Game::Poe2 && self.instant_buyout {
+            ListingStatus::Securable
+        } else {
+            ListingStatus::Available
+        };
+        let (search, cancel) = self.next_search();
         let client = self.client.clone();
         let pseudo = pseudo.clone();
         let lang = self.lang.clone();
@@ -1133,7 +1192,10 @@ impl App {
             };
             let rate_client = client.clone();
             let item_game = item.game;
-            let result = price_check(client, item, choices, properties, pseudo, lang, notice).await;
+            let result = price_check(
+                client, item, choices, properties, pseudo, status, cancel, lang, notice,
+            )
+            .await;
             // The answer goes to the panel first: the rate only changes how the median line reads,
             // so a slow or refused exchange must not hold the price back.
             let league = result.as_ref().ok().map(|outcome| outcome.league.clone());
@@ -1256,6 +1318,10 @@ impl App {
                 self.filters_open = !self.filters_open;
                 Task::none()
             }
+            Message::ToggleInstantBuyout => {
+                self.instant_buyout = !self.instant_buyout;
+                self.start_search()
+            }
             Message::Hotkey(combo) => {
                 tracing::info!(?combo, "hotkey triggered a capture");
                 // A price check from the game has to reveal the panel, otherwise the result lands in
@@ -1350,8 +1416,7 @@ impl App {
                             self.filters_open = false;
                         } else {
                             // Nothing to search; also invalidate a search already in flight.
-                            self.search += 1;
-                            self.searching = false;
+                            self.cancel_search();
                             self.trade = TradeState::Idle;
                         }
                         let ok = parsed.is_ok();
@@ -1440,8 +1505,14 @@ impl App {
                 if search != self.search {
                     return Task::none();
                 }
-                let pt_trade::Notice::RateLimited { wait_seconds } = notice;
-                self.notice = Some(self.lang.f1("pt.rate_limited_wait", wait_seconds));
+                self.notice = Some(match notice {
+                    pt_trade::Notice::Pacing { wait_seconds } => {
+                        self.lang.f1("pt.pacing_wait", wait_seconds)
+                    }
+                    pt_trade::Notice::RateLimited { wait_seconds } => {
+                        self.lang.f1("pt.rate_limited_wait", wait_seconds)
+                    }
+                });
                 self.notice_is_error = false;
                 self.notice_is_wait = true;
                 Task::none()
@@ -2097,7 +2168,7 @@ impl App {
             .count();
         let open = self.filters_open;
 
-        let header = button(
+        let toggle = button(
             row![
                 text(if open { "▾" } else { "▸" }).size(10).color(DIM),
                 text(self.lang.text("pt.filters"))
@@ -2122,6 +2193,27 @@ impl App {
         .padding([2, 0])
         .style(button_plain)
         .on_press(Message::ToggleFilters);
+
+        let header: Element<'_, Message> = if self.game == Game::Poe2 {
+            let buyout = button(
+                text(self.lang.text("pt.instant_buyout"))
+                    .size(10)
+                    .color(if self.instant_buyout { ACCENT } else { MUTED }),
+            )
+            .padding([2, 8])
+            .style(if self.instant_buyout {
+                button_chip
+            } else {
+                button_secondary
+            })
+            .on_press(Message::ToggleInstantBuyout);
+            row![toggle, buyout]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into()
+        } else {
+            toggle.into()
+        };
 
         let body: Element<'_, Message> = if open {
             let mut rows = column![].spacing(4);
@@ -2874,21 +2966,31 @@ async fn host_alive(host: Arc<Mutex<Host>>) -> bool {
 }
 
 /// Runs the whole price check off the UI thread: league, query body, search and first page.
+#[allow(clippy::too_many_arguments)]
 async fn price_check(
     client: pt_trade::Client,
     item: Item,
     choices: Vec<StatChoice>,
     properties: Vec<PropertyChoice>,
     pseudo: Vec<PseudoChoice>,
+    status: ListingStatus,
+    cancel: CancelToken,
     lang: Lang,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
         let game = item.game;
         let league = search_league(&client, game)?;
-        let request = pt_trade::build_query_full(&item, &league, &choices, &properties, &pseudo);
+        let request = pt_trade::build_query_with_status(
+            &item,
+            &league,
+            &choices,
+            &properties,
+            &pseudo,
+            status,
+        );
         client
-            .price_check_notified_for(game, &league, &request, &mut notice)
+            .price_check_cancellable(game, &league, &request, &cancel, &mut notice)
             .map_err(|error| error_text(&error, &lang))
     })
     .await
@@ -2899,13 +3001,14 @@ async fn price_check(
 async fn bulk_check(
     client: pt_trade::Client,
     request: pt_trade::ExchangeRequest,
+    cancel: CancelToken,
     lang: Lang,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<BulkOutcome, String> {
     run_blocking(move || {
         let league = search_league(&client, Game::Poe1)?;
         client
-            .exchange_notified(&league, &request, &mut notice)
+            .exchange_cancellable(&league, &request, &cancel, &mut notice)
             .map_err(|error| error_text(&error, &lang))
     })
     .await

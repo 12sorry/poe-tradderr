@@ -3,6 +3,7 @@
 //! The game is an X11 client, so XTest is enough: it sends events to whatever window has the input
 //! focus in that X server, which is the game while the player is playing.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use x11rb::connection::Connection;
@@ -42,15 +43,64 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
 /// Delay between the injected key events; Proton drops them when they arrive in one batch.
 const KEY_DELAY: Duration = Duration::from_millis(4);
 
+/// Tracks active XTest injections so the raw-event hotkey listener can ignore synthetic modifier
+/// transitions we generated ourselves.
+static INJECTING: AtomicUsize = AtomicUsize::new(0);
+
+struct InjectGuard;
+
+impl InjectGuard {
+    fn enter() -> Self {
+        INJECTING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InjectGuard {
+    fn drop(&mut self) {
+        INJECTING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn is_injecting() -> bool {
+    INJECTING.load(Ordering::SeqCst) > 0
+}
+
+pub(crate) fn is_key_down(keymap: &[u8; 32], keycode: u8) -> bool {
+    let byte = (keycode / 8) as usize;
+    let bit = 1u8 << (keycode % 8);
+    keymap[byte] & bit != 0
+}
+
 /// Sends `Ctrl+C`, which is how the game copies the hovered item.
+///
+/// When the user is physically holding `Ctrl` (e.g. pressing `Ctrl+F` repeatedly), injecting a
+/// `Control` release would desync the modifier state and turn the next `Ctrl+F` into a plain `F`.
+/// Querying the X keymap lets us send only `C` while `Ctrl` is already down.
 pub fn send_ctrl_c(conn: &RustConnection, root: Window) -> Result<()> {
-    let control = keycode_of(conn, KEYSYM_CONTROL_L)?;
+    let ctrl_l = keycode_of(conn, KEYSYM_CONTROL_L)?;
+    let ctrl_r = keycode_of(conn, 0xffe4).ok();
     let c = game_keycode(conn, KEYSYM_C)?;
 
-    press(conn, root, control)?;
-    press(conn, root, c)?;
-    release(conn, root, c)?;
-    release(conn, root, control)?;
+    let keymap = conn
+        .query_keymap()
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .map(|reply| reply.keys)
+        .unwrap_or([0; 32]);
+    let ctrl_held =
+        is_key_down(&keymap, ctrl_l) || ctrl_r.is_some_and(|code| is_key_down(&keymap, code));
+
+    let _guard = InjectGuard::enter();
+    if ctrl_held {
+        press(conn, root, c)?;
+        release(conn, root, c)?;
+    } else {
+        press(conn, root, ctrl_l)?;
+        press(conn, root, c)?;
+        release(conn, root, c)?;
+        release(conn, root, ctrl_l)?;
+    }
 
     conn.flush()?;
     Ok(())
@@ -180,5 +230,14 @@ mod tests {
     fn an_unnamed_key_falls_back_to_its_symbol() {
         assert_eq!(choose_keycode(None, || Ok(27)).unwrap(), 27);
         assert!(choose_keycode(None, || Err(Error::Keycode(0x0063))).is_err());
+    }
+
+    #[test]
+    fn is_key_down_checks_the_right_bit() {
+        let mut keymap = [0u8; 32];
+        keymap[37 / 8] |= 1 << (37 % 8);
+        assert!(is_key_down(&keymap, 37));
+        assert!(!is_key_down(&keymap, 36));
+        assert!(!is_key_down(&keymap, 38));
     }
 }
