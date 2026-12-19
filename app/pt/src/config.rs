@@ -20,6 +20,8 @@ pub struct Config {
     pub poe2_league: Option<String>,
     pub language: Option<String>,
     pub poe2_instant_buyout: bool,
+    /// Optional `POESESSID` cookie used only for GGG trade endpoints (account-scoped rate limits).
+    pub poesessid: Option<String>,
     pub panel: PanelConfig,
     pub clipboard: ClipboardConfig,
 }
@@ -33,6 +35,7 @@ impl Default for Config {
             poe2_league: None,
             language: None,
             poe2_instant_buyout: false,
+            poesessid: None,
             panel: PanelConfig::default(),
             clipboard: ClipboardConfig::default(),
         }
@@ -135,6 +138,19 @@ impl Config {
                         warnings.push(format!("config line {line_no}: poe2_status {error}"))
                     }
                 },
+                ("", "poesessid") => match parse_string(raw_value) {
+                    Ok(value) => {
+                        let trimmed = value.trim();
+                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                            config.poesessid = None;
+                        } else {
+                            config.poesessid = Some(trimmed.to_owned());
+                        }
+                    }
+                    Err(error) => {
+                        warnings.push(format!("config line {line_no}: poesessid {error}"))
+                    }
+                },
                 ("panel", "anchor") => match parse_string(raw_value) {
                     Ok(value) => match value.to_ascii_lowercase().as_str() {
                         "auto" => config.panel.anchor = PanelAnchor::Auto,
@@ -189,6 +205,17 @@ impl Config {
             Game::Poe2 => self.poe2_league.as_deref(),
         };
         per_game.or(self.league.as_deref())
+    }
+
+    /// Returns `PT_POESESSID` when set, otherwise `config.poesessid`.
+    pub fn effective_poesessid(&self) -> Option<String> {
+        if let Some(value) = std::env::var_os("PT_POESESSID") {
+            let trimmed = value.to_string_lossy().trim().to_owned();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+        self.poesessid.clone()
     }
 }
 
@@ -458,5 +485,20 @@ mod tests {
             right.anchor_for(Some(ScreenSide::Left), Anchor::Top | Anchor::Left),
             Anchor::Top | Anchor::Right
         );
+    }
+
+    #[test]
+    fn poesessid_parses_and_treats_empty_or_none_as_unset() {
+        let (cfg, warnings) = Config::parse(r#"poesessid = "  abc123  ""#);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.poesessid.as_deref(), Some("abc123"));
+
+        let (cfg_empty, warnings) = Config::parse(r#"poesessid = """#);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg_empty.poesessid, None);
+
+        let (cfg_none, warnings) = Config::parse(r#"poesessid = "none""#);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg_none.poesessid, None);
     }
 }

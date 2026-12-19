@@ -19,8 +19,11 @@ use x11rb::rust_connection::RustConnection;
 pub use game::{GameKind, GameWindow, ScreenSide, WindowGeometry};
 
 /// How long to wait for the game to put the item text into the clipboard.
-const POLL_DELAY: Duration = Duration::from_millis(48);
-const POLL_TIMEOUT: Duration = Duration::from_millis(500);
+const POLL_DELAY: Duration = Duration::from_millis(15);
+const POLL_TIMEOUT: Duration = Duration::from_millis(600);
+/// If the clipboard is still empty after this long while the game holds focus, send one more
+/// `Ctrl+C` (recovers from lifting `Ctrl` mid-tap or a frame hitch dropping the first pulse).
+const RETRY_CTRL_C_AFTER: Duration = Duration::from_millis(180);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -279,7 +282,9 @@ impl Host {
 
         input::send_ctrl_c(&self.conn, self.root)?;
 
-        let deadline = std::time::Instant::now() + POLL_TIMEOUT;
+        let started = std::time::Instant::now();
+        let deadline = started + POLL_TIMEOUT;
+        let mut retried_ctrl_c = false;
         let captured = loop {
             std::thread::sleep(POLL_DELAY);
 
@@ -294,6 +299,14 @@ impl Host {
                     .and_then(|cookie| cookie.reply().ok())
                     .map(|reply| reply.owner);
                 if current_owner == Some(*owner) {
+                    if !retried_ctrl_c
+                        && started.elapsed() >= RETRY_CTRL_C_AFTER
+                        && game::is_focused(&self.conn, self.root, active.id).unwrap_or(false)
+                    {
+                        retried_ctrl_c = true;
+                        tracing::debug!("retrying Ctrl+C after empty clipboard poll");
+                        input::send_ctrl_c(&self.conn, self.root)?;
+                    }
                     if std::time::Instant::now() >= deadline {
                         break None;
                     }
@@ -309,6 +322,15 @@ impl Host {
                     game: game_kind,
                     pointer_side,
                 });
+            }
+
+            if !retried_ctrl_c
+                && started.elapsed() >= RETRY_CTRL_C_AFTER
+                && game::is_focused(&self.conn, self.root, active.id).unwrap_or(false)
+            {
+                retried_ctrl_c = true;
+                tracing::debug!("retrying Ctrl+C after empty clipboard poll");
+                input::send_ctrl_c(&self.conn, self.root)?;
             }
 
             if std::time::Instant::now() >= deadline {

@@ -19,7 +19,8 @@ pub mod pseudo;
 pub mod query;
 
 pub use api::{
-    AccountStatus, CancelToken, Client, Error, Notice, Pricing, SearchOutcome, SearchResult,
+    AccountStatus, CancelToken, Client, Error, Notice, Pricing, SearchOutcome, SearchProgress,
+    SearchResult,
 };
 pub use bulk::{
     BulkListing, BulkOffer, BulkOutcome, ExchangeQuery, ExchangeRequest, ExchangeSort,

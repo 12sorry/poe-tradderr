@@ -85,8 +85,9 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
     }
 }
 
-/// Delay between the injected key events; Proton drops them when they arrive in one batch.
-const KEY_DELAY: Duration = Duration::from_millis(4);
+/// Delay between the injected key events; Proton drops them when they arrive in one batch or
+/// inside a single frame (16.7 ms at 60 FPS).
+const KEY_DELAY: Duration = Duration::from_millis(12);
 
 /// Tracks active XTest injections so the raw-event hotkey listener can ignore synthetic modifier
 /// transitions we generated ourselves.

@@ -94,6 +94,7 @@ poe1_league = "auto"         # overrides `league` for PoE 1
 poe2_league = "auto"         # overrides `league` for PoE 2
 language = "auto"            # "auto", "en", "ru", "ko", "cmn-Hant"
 poe2_status = "available"    # "available" or "securable" (instant buyout)
+# poesessid = ""             # optional: use account-scoped rate limits on GGG trade API (never share this cookie)
 
 [panel]
 anchor = "auto"              # "auto" (opposite cursor), "left", or "right"

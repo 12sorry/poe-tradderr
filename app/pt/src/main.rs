@@ -62,8 +62,12 @@ const LISTINGS_SHOWN: usize = 5;
 const BULK_LISTINGS_SHOWN: usize = 4;
 /// The expanded filter editor scrolls instead of growing past this height.
 const FILTER_SCROLL_HEIGHT: f32 = 240.0;
-/// How long a bound edit waits after the last keystroke before a search runs.
-const DEBOUNCE_MS: u64 = 400;
+/// How long a filter edit (bound typing or checkbox toggle) waits before sending a search.
+const DEBOUNCE_MS: u64 = 350;
+/// Short in-memory cache for identical trade search bodies so toggling a filter back and forth
+/// does not spend another GGG search slot.
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+const SEARCH_CACHE_MAX: usize = 64;
 /// How often the overlay looks for the game / checks that it is still there.
 const WATCHDOG_SECS: u64 = 3;
 
@@ -292,6 +296,7 @@ fn run_price(args: &[String], config: &config::Config) -> anyhow::Result<()> {
     print_item(&item);
 
     let client = pt_trade::Client::new();
+    client.set_poesessid(config.effective_poesessid());
     let league =
         search_league(&client, game, config.league_override(game)).map_err(anyhow::Error::msg)?;
 
@@ -785,6 +790,52 @@ fn ninja_quote_for(
     Err(format!("{} is not listed on poe.ninja", item.info.ref_name))
 }
 
+#[derive(Debug, Clone)]
+struct CachedSearch {
+    outcome: SearchOutcome,
+    at: Instant,
+}
+
+type SearchCacheKey = (Game, String, String);
+
+#[derive(Debug, Default)]
+struct SearchCache {
+    entries: HashMap<SearchCacheKey, CachedSearch>,
+}
+
+impl SearchCache {
+    fn get(&mut self, key: &SearchCacheKey, now: Instant) -> Option<SearchOutcome> {
+        let entry = self.entries.get(key)?;
+        if now.saturating_duration_since(entry.at) < SEARCH_CACHE_TTL {
+            Some(entry.outcome.clone())
+        } else {
+            self.entries.remove(key);
+            None
+        }
+    }
+
+    fn insert(&mut self, key: SearchCacheKey, outcome: SearchOutcome, now: Instant) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.at) < SEARCH_CACHE_TTL);
+        if self.entries.len() >= SEARCH_CACHE_MAX
+            && !self.entries.contains_key(&key)
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, CachedSearch { outcome, at: now });
+    }
+}
+
+fn search_cache() -> &'static Mutex<SearchCache> {
+    static SEARCH_CACHE: OnceLock<Mutex<SearchCache>> = OnceLock::new();
+    SEARCH_CACHE.get_or_init(|| Mutex::new(SearchCache::default()))
+}
+
 /// Market conversion rate for pooling mixed listing currencies into one median.
 #[derive(Debug, Clone, Copy)]
 enum MarketRate {
@@ -876,6 +927,9 @@ struct App {
     /// Whether this is the overlay (`true`) and not a `--preview` workbench. A preview runs next to
     /// the real overlay and must not fight it over the game or the hotkey.
     live: bool,
+    /// Whether to open the panel once the in-flight hotkey capture returns (avoids racing a new
+    /// Wayland `OnDemand` surface against XTest `Ctrl+C` while hidden).
+    reveal_after_capture: bool,
     /// A check of the game window is already in flight.
     probing: bool,
 }
@@ -923,6 +977,12 @@ struct FilterRow {
 enum TradeState {
     /// Nothing to search yet.
     Idle,
+    /// `POST /search` succeeded and returned a match count and URL while `GET /fetch` is still
+    /// downloading the cheapest listings.
+    Matched {
+        total: u32,
+        url: String,
+    },
     Ready(Box<SearchOutcome>),
     /// A stackable, priced by the bulk exchange instead of a listing search.
     Bulk(Box<BulkOutcome>),
@@ -959,6 +1019,10 @@ enum Message {
     Copied,
     /// A search finished; the number is the capture it belongs to.
     Searched(u64, Result<SearchOutcome, String>),
+    /// `POST /search` succeeded before `GET /fetch` finished.
+    SearchMatched(u64, pt_trade::SearchProgress),
+    /// Background cache warm-up completed.
+    Warmed,
     /// A bulk exchange finished; the number is the capture it belongs to.
     Exchanged(u64, Result<BulkOutcome, String>),
     /// A PoE 2 `poe.ninja` quote finished (or missed, triggering a `trade2` fallback).
@@ -1025,6 +1089,8 @@ impl App {
         } else {
             (Some(config_warnings.join("; ")), true)
         };
+        let client = pt_trade::Client::new();
+        client.set_poesessid(config.effective_poesessid());
         let mut app = Self {
             game: initial_game,
             host: None,
@@ -1033,7 +1099,7 @@ impl App {
             hotkey_error: None,
             captured: None,
             parsed: None,
-            client: pt_trade::Client::new(),
+            client,
             filters: Vec::new(),
             pseudo: Vec::new(),
             filters_open: false,
@@ -1055,6 +1121,7 @@ impl App {
             active_anchor: initial_anchor,
             applied_anchor: initial_anchor,
             live: preview.is_none(),
+            reveal_after_capture: false,
             probing: false,
             lang,
             lang_forced: forced.is_some() || config.language.is_some(),
@@ -1197,11 +1264,16 @@ impl App {
     }
 
     fn start_search(&mut self) -> Task<Message> {
+        self.start_search_with(false)
+    }
+
+    fn start_search_with(&mut self, bypass_cache: bool) -> Task<Message> {
         let Some(Ok(item)) = self.parsed.as_ref() else {
             self.cancel_search();
             self.trade = TradeState::Idle;
             return Task::none();
         };
+        // In PoE 2, currency/stackables live on `poe.ninja` instead of `/api/trade2/exchange`.
         if let Some(overview_type) = pt_trade::ninja::overview_type_for(item)
             && item.game == Game::Poe2
         {
@@ -1232,10 +1304,10 @@ impl App {
             }));
         }
 
-        self.start_trade_search()
+        self.start_trade_search(bypass_cache)
     }
 
-    fn start_trade_search(&mut self) -> Task<Message> {
+    fn start_trade_search(&mut self, bypass_cache: bool) -> Task<Message> {
         let Some(Ok(item)) = self.parsed.as_ref() else {
             self.cancel_search();
             self.trade = TradeState::Idle;
@@ -1271,6 +1343,10 @@ impl App {
             };
             let rate_client = client.clone();
             let item_game = item.game;
+            let mut progress_out = output.clone();
+            let on_search = move |progress: pt_trade::SearchProgress| {
+                let _ = progress_out.try_send(Message::SearchMatched(search, progress));
+            };
             let result = price_check(
                 client,
                 item,
@@ -1279,8 +1355,10 @@ impl App {
                 pseudo,
                 status,
                 league_override,
+                bypass_cache,
                 cancel,
                 lang,
+                on_search,
                 notice,
             )
             .await;
@@ -1350,6 +1428,7 @@ impl App {
                     self.lang = lang;
                 }
                 self.config = config;
+                self.client.set_poesessid(self.config.effective_poesessid());
                 self.notice_is_wait = false;
                 if warnings.is_empty() {
                     self.notice = Some(self.lang.text("pt.config_reloaded"));
@@ -1376,7 +1455,7 @@ impl App {
                 self.refresh_tray_status();
                 Task::none()
             }
-            Message::Refresh => self.start_search(),
+            Message::Refresh => self.start_search_with(true),
             Message::Capture => self.start_capture(),
             Message::FilterToggled(index, include) => {
                 let sources = if let Some(row) = self.filters.get_mut(index) {
@@ -1405,8 +1484,12 @@ impl App {
                         }
                     }
                 }
-                // A checkbox is a yes/no question, so it applies at once.
-                self.start_search()
+                // Debounce rapid checkbox clicks the same way as bound edits so toggling several
+                // filters in a row spends one search slot instead of one per click.
+                self.cancel_search();
+                self.filter_revision += 1;
+                let revision = self.filter_revision;
+                Task::perform(debounce(), move |()| Message::BoundSettled(revision))
             }
             Message::BoundChanged(index, upper, text) => {
                 if let Some(row) = self.filters.get_mut(index) {
@@ -1457,14 +1540,13 @@ impl App {
             }
             Message::Hotkey(combo) => {
                 tracing::info!(?combo, "hotkey triggered a capture");
-                // A price check from the game has to reveal the panel, otherwise the result lands in
-                // a surface that draws nothing.
-                let reveal = if self.is_visible() {
-                    Task::none()
-                } else {
-                    self.show()
-                };
-                Task::batch([reveal, self.start_capture()])
+                // Defer opening the panel until capture completes when hidden so mapping a new
+                // `OnDemand` overlay surface cannot race with XTest `Ctrl+C` or jump corners after
+                // `pointer_side` arrives.
+                if !self.is_visible() {
+                    self.reveal_after_capture = true;
+                }
+                self.start_capture()
             }
             Message::CopyCaptured => {
                 let Some(host) = self.host.as_ref().map(Arc::clone) else {
@@ -1516,10 +1598,19 @@ impl App {
                         return self.start_capture();
                     }
                 }
+                if self.host.is_some() {
+                    let game = self.game;
+                    let league_override = self.config.league_override(game).map(str::to_owned);
+                    return Task::perform(
+                        warm_caches(self.client.clone(), game, league_override),
+                        |()| Message::Warmed,
+                    );
+                }
                 Task::none()
             }
             Message::Captured(result) => {
                 self.busy = false;
+                let reveal = std::mem::take(&mut self.reveal_after_capture);
                 match result {
                     Ok(captured) => {
                         let game = host_game_to_data(captured.item.game);
@@ -1554,6 +1645,9 @@ impl App {
                             self.pseudo = pseudo;
                             // A new item starts with the filters as the site would search them.
                             self.filters_open = false;
+                            // Clear the previous item's answer immediately so a new capture never
+                            // shows stale prices under "updating".
+                            self.trade = TradeState::Idle;
                         } else {
                             // Nothing to search; also invalidate a search already in flight.
                             self.cancel_search();
@@ -1562,13 +1656,20 @@ impl App {
                         let ok = parsed.is_ok();
                         self.parsed = Some(parsed);
                         self.captured = Some(captured.item);
-                        if ok {
-                            return self.start_search();
-                        }
+                        let show_task = if reveal { self.show() } else { Task::none() };
+                        let search_task = if ok {
+                            self.start_search()
+                        } else {
+                            Task::none()
+                        };
+                        return Task::batch([show_task, search_task]);
                     }
                     Err(error) => {
                         // Keep the previous item on screen; the error is shown above it.
                         self.capture_error = Some(error);
+                        if reveal {
+                            return self.show();
+                        }
                     }
                 }
                 Task::none()
@@ -1635,12 +1736,28 @@ impl App {
                     Ok(quote) => self.answer(search, Ok(TradeState::Ninja(Box::new(quote)))),
                     Err(error) => {
                         tracing::debug!(%error, "poe.ninja missed; falling back to trade2 search");
-                        self.start_trade_search()
+                        self.start_trade_search(false)
                     }
                 }
             }
             // No state of its own: the view reads the rate out of its cache, so landing it is
             // enough to redraw the median line.
+            Message::SearchMatched(search, progress) => {
+                if search == self.search
+                    && self.searching
+                    && !matches!(
+                        self.trade,
+                        TradeState::Ready(_) | TradeState::Bulk(_) | TradeState::Ninja(_)
+                    )
+                {
+                    self.trade = TradeState::Matched {
+                        total: progress.total,
+                        url: progress.url,
+                    };
+                }
+                Task::none()
+            }
+            Message::Warmed => Task::none(),
             Message::Rate => Task::none(),
             Message::TradeNotice(search, notice) => {
                 if search != self.search {
@@ -1660,6 +1777,7 @@ impl App {
             }
             Message::OpenSearch => {
                 let url = match &self.trade {
+                    TradeState::Matched { url, .. } => Some(url.as_str()),
                     TradeState::Ready(outcome) => Some(outcome.url.as_str()),
                     TradeState::Bulk(outcome) => Some(outcome.url.as_str()),
                     TradeState::Ninja(quote) => Some(quote.url.as_str()),
@@ -2009,6 +2127,15 @@ impl App {
             TradeState::Idle if self.searching => row![
                 text("●").size(8).color(ACCENT),
                 text(self.lang.text("pt.searching")).size(12).color(MUTED),
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into(),
+            TradeState::Matched { total, .. } => row![
+                text("●").size(8).color(ACCENT),
+                text(self.lang.f1("pt.loading_prices", total))
+                    .size(12)
+                    .color(MUTED),
             ]
             .spacing(6)
             .align_y(iced::Alignment::Center)
@@ -2401,7 +2528,10 @@ impl App {
         let can_search = self.parsed.as_ref().is_some_and(Result::is_ok) && !self.searching;
         let can_open = matches!(
             self.trade,
-            TradeState::Ready(_) | TradeState::Bulk(_) | TradeState::Ninja(_)
+            TradeState::Matched { .. }
+                | TradeState::Ready(_)
+                | TradeState::Bulk(_)
+                | TradeState::Ninja(_)
         );
 
         row![
@@ -3086,10 +3216,18 @@ async fn capture(
     ui_lang: Lang,
 ) -> Result<CaptureResult, String> {
     run_blocking(move || {
+        let started = Instant::now();
         let item = lock(&host)
             .capture_item_text(&options)
             .map_err(|error| error.to_string())?;
+        let capture_ms = started.elapsed().as_millis() as u64;
         let game = host_game_to_data(item.game);
+        tracing::info!(
+            capture_ms,
+            game = %game.label(),
+            language = item.language,
+            "item captured"
+        );
         let parsed = if pt_data::is_supported_language(item.language) {
             parse_item_caught(game, &item.text, item.language)
         } else {
@@ -3121,6 +3259,18 @@ async fn host_alive(host: Arc<Mutex<Host>>) -> bool {
 }
 
 /// Runs the whole price check off the UI thread: league, query body, search and first page.
+async fn warm_caches(client: pt_trade::Client, game: Game, league_override: Option<String>) {
+    let _ = run_blocking(move || {
+        let Ok(league) = search_league(&client, game, league_override.as_deref()) else {
+            return;
+        };
+        if game == Game::Poe2 {
+            let _ = poe2_overview_cached(&client, &league, "Currency");
+        }
+    })
+    .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn price_check(
     client: pt_trade::Client,
@@ -3130,8 +3280,10 @@ async fn price_check(
     pseudo: Vec<PseudoChoice>,
     status: ListingStatus,
     league_override: Option<String>,
+    bypass_cache: bool,
     cancel: CancelToken,
     lang: Lang,
+    mut on_search: impl FnMut(pt_trade::SearchProgress) + Send + 'static,
     mut notice: impl FnMut(pt_trade::Notice) + Send + 'static,
 ) -> Result<SearchOutcome, String> {
     run_blocking(move || {
@@ -3145,9 +3297,35 @@ async fn price_check(
             &pseudo,
             status,
         );
-        client
-            .price_check_cancellable(game, &league, &request, &cancel, &mut notice)
-            .map_err(|error| error_text(&error, &lang))
+        let cache_key = serde_json::to_string(&request)
+            .ok()
+            .map(|body| (game, league.clone(), body));
+        if !bypass_cache
+            && let Some(key) = &cache_key
+            && let Some(cached) = search_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(key, Instant::now())
+        {
+            return Ok(cached);
+        }
+        let outcome = client
+            .price_check_progressive(
+                game,
+                &league,
+                &request,
+                &cancel,
+                &mut on_search,
+                &mut notice,
+            )
+            .map_err(|error| error_text(&error, &lang))?;
+        if let Some(key) = cache_key {
+            search_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, outcome.clone(), Instant::now());
+        }
+        Ok(outcome)
     })
     .await
     .and_then(|result| result)
@@ -3431,6 +3609,44 @@ mod tests {
         assert!(
             err.contains("en, ru, ko, cmn-Hant"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn search_cache_hits_expires_and_evicts_oldest() {
+        let now = Instant::now();
+        let mut cache = SearchCache::default();
+        let key = (Game::Poe2, String::from("Test"), String::from("q1"));
+        let outcome = market(vec![priced(10.0, "exalted")]);
+
+        cache.insert(key.clone(), outcome, now);
+        assert!(cache.get(&key, now + Duration::from_secs(30)).is_some());
+        assert!(cache.get(&key, now + SEARCH_CACHE_TTL).is_none());
+
+        for i in 0..=SEARCH_CACHE_MAX {
+            let k = (Game::Poe2, String::from("Test"), format!("k{i}"));
+            cache.insert(k, market(Vec::new()), now + Duration::from_millis(i as u64));
+        }
+        assert_eq!(cache.entries.len(), SEARCH_CACHE_MAX);
+        assert!(
+            cache
+                .get(
+                    &(Game::Poe2, String::from("Test"), String::from("k0")),
+                    now + Duration::from_secs(1)
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(
+                    &(
+                        Game::Poe2,
+                        String::from("Test"),
+                        format!("k{SEARCH_CACHE_MAX}")
+                    ),
+                    now + Duration::from_secs(1)
+                )
+                .is_some()
         );
     }
 }
