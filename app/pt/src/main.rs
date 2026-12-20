@@ -53,10 +53,10 @@ pub(crate) const PANEL_MARGIN: i32 = 8;
 /// Path of Exile 1 & 2 right/left sidebar (Inventory / Stash) width as a fraction of viewport
 /// height (exact `986px` at `1600px` height from Awakened PoE Trade / Exiled Exchange 2).
 const POE_SIDEBAR_RATIO: f64 = 986.0 / 1600.0;
-/// Outer padding of the panel, in logical pixels.
-pub(crate) const PADDING: i32 = 16;
-/// The gap between the panel's blocks. All spacing is a multiple of four.
-pub(crate) const SPACING: i32 = 12;
+/// Outer padding of the panel, in logical pixels (8px Tuff Mono unit grid).
+pub(crate) const PADDING: i32 = 12;
+/// The gap between the panel's blocks.
+pub(crate) const SPACING: i32 = 8;
 /// A price check shows the cheapest few; the browser link is the way to see the rest.
 pub(crate) const LISTINGS_SHOWN: usize = 5;
 /// The exchange has two currency buckets (divine and chaos); each shows this many offers.
@@ -324,6 +324,7 @@ fn main() -> anyhow::Result<()> {
         App::view,
     )
     .theme(iced::Theme::Dark)
+    .default_font(theme::MONO)
     .style(App::style)
     .subscription(App::subscription)
     .wl_settings(wl_settings)

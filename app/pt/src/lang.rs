@@ -553,7 +553,7 @@ const EN: &[(&str, &str)] = &[
     ("pt.not_a_number", "{0} is not a number: {1}"),
     (
         "pt.hint",
-        "Esc  hide  ·  {0}  quick  ·  {1}  pin  ·  {2}  settings  ·  Ctrl+Q  quit",
+        "Esc  hide  ·  {0}  quick  ·  {1}  pin  ·  {2}  settings",
     ),
     ("pt.settings", "Settings"),
     ("pt.settings.section_hotkeys", "Hotkeys"),
@@ -775,7 +775,7 @@ const RU: &[(&str, &str)] = &[
     ("pt.not_a_number", "{0} — не число: {1}"),
     (
         "pt.hint",
-        "Esc  скрыть  ·  {0}  быстр.  ·  {1}  закреп.  ·  {2}  настройки  ·  Ctrl+Q  выход",
+        "Esc  скрыть  ·  {0}  быстр.  ·  {1}  закреп.  ·  {2}  настройки",
     ),
     ("pt.settings", "Настройки"),
     ("pt.settings.section_hotkeys", "Горячие клавиши"),

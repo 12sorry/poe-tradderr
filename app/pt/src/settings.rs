@@ -1,6 +1,6 @@
 //! In-overlay Settings editor and draft validation (`Shift+Space`, header button, or tray menu).
 
-use iced::widget::{button, checkbox, column, container, row, scrollable, space, text, text_input};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Element, Length, Padding};
 use pt_host::hotkey::Combo;
 use pt_trade::{ListingAge, PriceCurrency};
@@ -8,8 +8,8 @@ use pt_trade::{ListingAge, PriceCurrency};
 use crate::config::{ClipboardConfig, Config, CopyMode, PanelAnchor, PanelConfig, PanelOutput};
 use crate::lang::Lang;
 use crate::theme::{
-    ACCENT, DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, button_chip, button_primary,
-    button_secondary, card_style, checkbox_style, input_style, scrollable_style,
+    DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, button_chip, button_chip_inactive, button_plain,
+    button_primary, button_secondary, card_style, input_style, rule_style, scrollable_style,
 };
 use crate::{App, Message};
 
@@ -427,12 +427,28 @@ impl App {
                         .style(input_style(true))
                         .on_input(Message::SettingsOutputChanged),
                 ),
-                checkbox(draft.restore_clipboard)
-                    .label(lang.text("pt.settings.restore_clipboard"))
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style)
-                    .on_toggle(Message::SettingsRestoreClipboardChanged),
+                button(
+                    row![
+                        text(if draft.restore_clipboard {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        })
+                        .size(11)
+                        .font(MONO)
+                        .color(if draft.restore_clipboard { TEXT } else { DIM }),
+                        text(lang.text("pt.settings.restore_clipboard"))
+                            .size(11)
+                            .color(TEXT),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([2, 0])
+                .style(button_plain)
+                .on_press(Message::SettingsRestoreClipboardChanged(
+                    !draft.restore_clipboard,
+                )),
             ]
             .spacing(8),
         );
@@ -449,27 +465,27 @@ impl App {
         let body = scrollable(sections)
             .height(Length::Fill)
             .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new().width(6).scroller_width(6),
+                scrollable::Scrollbar::new().width(8).scroller_width(8),
             ))
             .style(scrollable_style);
 
         let mut footer = column![].spacing(8);
         if let Some(error) = &draft.error {
-            footer = footer.push(text(error.clone()).size(11).color(DANGER));
+            footer = footer.push(text(format!("! {error}")).size(11).color(DANGER));
         }
         footer = footer.push(
             row![
-                button(text(lang.text("pt.settings.save")).size(12))
-                    .padding([7, 16])
+                button(text(format!("[ {} ]", lang.text("pt.settings.save"))).size(11))
+                    .padding([4, 8])
                     .style(button_primary)
                     .on_press(Message::SaveSettings),
-                button(text(lang.text("pt.settings.reset")).size(12))
-                    .padding([7, 12])
+                button(text(format!("[ {} ]", lang.text("pt.settings.reset"))).size(11))
+                    .padding([4, 8])
                     .style(button_secondary)
                     .on_press(Message::ResetSettings),
                 space().width(Length::Fill),
-                button(text(lang.text("pt.settings.cancel")).size(12))
-                    .padding([7, 12])
+                button(text(format!("[ {} ]", lang.text("pt.settings.cancel"))).size(11))
+                    .padding([4, 8])
                     .style(button_secondary)
                     .on_press(Message::CloseSettings),
             ]
@@ -487,13 +503,19 @@ impl App {
 fn card<'a>(title: String, inner: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(
         column![
-            text(title).size(11).font(SEMIBOLD).color(MUTED),
+            text(title.to_uppercase())
+                .size(11)
+                .font(SEMIBOLD)
+                .color(TEXT),
+            container(space().height(Length::Fixed(1.0)))
+                .width(Length::Fill)
+                .style(rule_style),
             inner.into()
         ]
         .spacing(8),
     )
     .width(Length::Fill)
-    .padding([10, 12])
+    .padding([8, 10])
     .style(card_style)
     .into()
 }
@@ -503,7 +525,7 @@ fn setting_row<'a>(
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     row![
-        text(label).size(12).color(TEXT).width(Length::Fill),
+        text(label).size(11).color(MUTED).width(Length::Fill),
         control.into(),
     ]
     .spacing(8)
@@ -512,19 +534,15 @@ fn setting_row<'a>(
 }
 
 fn seg_chip<'a>(label: String, active: bool, on_press: Message) -> Element<'a, Message> {
-    button(
-        text(label)
-            .size(11)
-            .color(if active { ACCENT } else { MUTED }),
-    )
-    .padding([4, 9])
-    .style(if active {
-        button_chip
-    } else {
-        button_secondary
-    })
-    .on_press(on_press)
-    .into()
+    button(text(format!("[ {label} ]")).size(10))
+        .padding([2, 4])
+        .style(if active {
+            button_chip
+        } else {
+            button_chip_inactive
+        })
+        .on_press(on_press)
+        .into()
 }
 
 #[cfg(test)]

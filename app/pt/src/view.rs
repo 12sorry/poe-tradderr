@@ -1,9 +1,7 @@
 //! Panel layout, height estimates, and widget rendering for [`App`].
 
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    Row, button, checkbox, column, container, row, scrollable, space, text, text_input,
-};
+use iced::widget::{Row, button, column, container, row, scrollable, space, text, text_input};
 use iced::{Color, Element, Length, Padding};
 use pt_data::Game;
 use pt_trade::{BulkOutcome, ListingAge, PriceCurrency};
@@ -15,9 +13,9 @@ use crate::format::{
 };
 use crate::lang::Lang;
 use crate::theme::{
-    ACCENT, DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, age_color, button_chip, button_plain,
-    button_primary, button_secondary, card_style, checkbox_style, input_style, panel_style,
-    scrollable_style,
+    ACCENT, DANGER, DIM, MONO, MUTED, SELECT_FG, SEMIBOLD, TEXT, age_color, button_chip,
+    button_chip_inactive, button_plain, button_primary, button_secondary, card_style, input_style,
+    panel_style, rule_strong_style, rule_style, scrollable_style, status_bar_style,
 };
 use crate::{
     App, BULK_LISTINGS_SHOWN, FilterRow, LISTINGS_SHOWN, Message, PADDING, RowKind, SPACING,
@@ -30,24 +28,27 @@ impl App {
             return container(column![]).into();
         }
 
-        let mut content = column![self.title_view()];
+        let mut content = column![self.title_view(), h_rule_strong()];
 
         if self.settings_open {
             content = content.push(self.settings_view());
         } else {
             if let Some(error) = &self.hotkey_error {
                 content = content.push(
-                    text(self.lang.f2("pt.hotkey_error", self.config.hotkey, error))
-                        .size(10)
-                        .color(DANGER)
-                        .wrapping(Wrapping::Word),
+                    text(format!(
+                        "! {}",
+                        self.lang.f2("pt.hotkey_error", self.config.hotkey, error)
+                    ))
+                    .size(11)
+                    .color(DANGER)
+                    .wrapping(Wrapping::Word),
                 );
             }
 
             if let Some(error) = &self.capture_error {
                 content = content.push(
-                    text(error.clone())
-                        .size(10)
+                    text(format!("! {error}"))
+                        .size(11)
                         .color(DANGER)
                         .wrapping(Wrapping::Word),
                 );
@@ -56,9 +57,11 @@ impl App {
             if self.parsed.as_ref().is_some_and(Result::is_ok) {
                 content = content.push(self.price_view());
                 if let Some(listings) = self.listings_view() {
+                    content = content.push(h_rule());
                     content = content.push(listings);
                 }
                 if !self.filters.is_empty() {
+                    content = content.push(h_rule());
                     content = content.push(self.filters_view());
                     if !self.filters_open {
                         content = content.push(space().height(Length::Fill));
@@ -71,28 +74,39 @@ impl App {
                 content = content.push(space().height(Length::Fill));
             }
 
+            content = content.push(h_rule());
             content = content.push(self.actions_view());
         }
 
         if let Some(notice) = &self.notice {
+            let line = if self.notice_is_error {
+                format!("! {notice}")
+            } else {
+                notice.clone()
+            };
             content = content.push(
-                text(notice.clone())
-                    .size(10)
+                text(line)
+                    .size(11)
                     .color(if self.notice_is_error { DANGER } else { MUTED })
                     .wrapping(Wrapping::Word),
             );
         }
 
         content = content.push(
-            text(self.lang.f3(
-                "pt.hint",
-                self.config.hotkey,
-                self.config.lock_hotkey,
-                self.config.settings_hotkey,
-            ))
-            .size(10)
-            .color(DIM)
-            .wrapping(Wrapping::Word),
+            container(
+                text(self.lang.f3(
+                    "pt.hint",
+                    self.config.hotkey,
+                    self.config.lock_hotkey,
+                    self.config.settings_hotkey,
+                ))
+                .size(10)
+                .color(DIM)
+                .wrapping(Wrapping::Word),
+            )
+            .width(Length::Fill)
+            .padding([4, 8])
+            .style(status_bar_style),
         );
 
         container(content.spacing(SPACING as f32).height(Length::Fill))
@@ -149,13 +163,8 @@ impl App {
             }
         };
 
-        let settings_btn =
-            button(
-                text("⚙")
-                    .size(12)
-                    .color(if self.settings_open { ACCENT } else { MUTED }),
-            )
-            .padding([3, 7])
+        let settings_btn = button(text("[ ◎ ]").size(12).font(MONO))
+            .padding([3, 6])
             .style(if self.settings_open {
                 button_chip
             } else {
@@ -165,8 +174,8 @@ impl App {
 
         row![
             column![
-                text(name)
-                    .size(17)
+                text(name.to_uppercase())
+                    .size(15)
                     .font(SEMIBOLD)
                     .color(TEXT)
                     .width(Length::Fill)
@@ -177,18 +186,18 @@ impl App {
                     .width(Length::Fill)
                     .wrapping(Wrapping::Word),
             ]
-            .spacing(3)
+            .spacing(2)
             .width(Length::Fill),
             row![
-                text(format!("Poe Traderr · {}", self.game.label()))
-                    .size(9)
+                text(format!("POE-TRADDERR | {}", self.game.label()))
+                    .size(10)
                     .color(DIM),
                 settings_btn,
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(iced::Alignment::Start)
         .into()
     }
@@ -197,14 +206,14 @@ impl App {
     fn price_view(&self) -> Element<'_, Message> {
         let inner: Element<'_, Message> = match &self.trade {
             TradeState::Idle if self.searching => row![
-                text("●").size(8).color(ACCENT),
+                text("•").size(12).color(ACCENT),
                 text(self.lang.text("pt.searching")).size(12).color(MUTED),
             ]
             .spacing(6)
             .align_y(iced::Alignment::Center)
             .into(),
             TradeState::Matched { total, .. } => row![
-                text("●").size(8).color(ACCENT),
+                text("•").size(12).color(ACCENT),
                 text(self.lang.f1("pt.loading_prices", total))
                     .size(12)
                     .color(MUTED),
@@ -218,13 +227,13 @@ impl App {
                 .into(),
             TradeState::Failed(error) => column![
                 row![
-                    text(self.lang.text("pt.search_failed"))
+                    text(format!("! {}", self.lang.text("pt.search_failed")))
                         .size(12)
                         .font(SEMIBOLD)
                         .color(DANGER),
                     space().width(Length::Fill),
-                    button(text(self.lang.text("Retry")).size(11).color(TEXT))
-                        .padding([4, 10])
+                    button(text(format!("[ {} ]", self.lang.text("Retry"))).size(11))
+                        .padding([3, 6])
                         .style(button_secondary)
                         .on_press(Message::Refresh),
                 ]
@@ -428,8 +437,8 @@ impl App {
     fn loading_badge(&self) -> Element<'_, Message> {
         if self.searching {
             row![
-                text("●").size(7).color(ACCENT),
-                text(self.lang.text("pt.updating")).size(9).color(DIM),
+                text("•").size(10).color(ACCENT),
+                text(self.lang.text("pt.updating")).size(10).color(DIM),
             ]
             .spacing(4)
             .align_y(iced::Alignment::Center)
@@ -449,7 +458,13 @@ impl App {
             return None;
         };
 
-        let mut block = column![text(self.lang.text("pt.cheapest")).size(10).color(DIM)].spacing(6);
+        let mut block = column![
+            text(self.lang.text("pt.cheapest").to_uppercase())
+                .size(10)
+                .font(SEMIBOLD)
+                .color(DIM)
+        ]
+        .spacing(4);
         if outcome.listings.is_empty() {
             block = block.push(
                 column![
@@ -457,8 +472,8 @@ impl App {
                         .size(12)
                         .color(MUTED),
                     text(self.lang.text("pt.widen_hint")).size(10).color(DIM),
-                    button(text(self.lang.text("pt.widen")).size(11))
-                        .padding([5, 10])
+                    button(text(format!("[ {} ]", self.lang.text("pt.widen"))).size(11))
+                        .padding([3, 6])
                         .style(button_secondary)
                         .on_press(Message::LoosenFilters),
                 ]
@@ -572,22 +587,24 @@ impl App {
 
         let toggle = button(
             row![
-                text(if open { "▾" } else { "▸" }).size(10).color(DIM),
-                text(self.lang.text("pt.filters"))
+                text(if open { "▾" } else { "▸" }).size(11).color(DIM),
+                text(self.lang.text("pt.filters").to_uppercase())
                     .size(11)
+                    .font(SEMIBOLD)
                     .color(if open { TEXT } else { MUTED }),
-                text(self.lang.f1("pt.active", active))
+                text(format!("[{}]", self.lang.f1("pt.active", active)))
                     .size(10)
                     .color(ACCENT),
                 space().width(Length::Fill),
-                text(
+                text(format!(
+                    "[{}]",
                     self.lang
                         .text(if open { "widget.hide" } else { "widget.edit" })
-                )
+                ))
                 .size(10)
                 .color(DIM),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(iced::Alignment::Center)
             .width(Length::Fill),
         )
@@ -609,18 +626,14 @@ impl App {
             ListingAge::Months2 => "pt.age_filter.2months",
         };
         let age_active = self.listing_age != ListingAge::Any;
-        let age_button = button(text(self.lang.text(age_key)).size(10).color(if age_active {
-            ACCENT
-        } else {
-            MUTED
-        }))
-        .padding([2, 8])
-        .style(if age_active {
-            button_chip
-        } else {
-            button_secondary
-        })
-        .on_press(Message::CycleListingAge);
+        let age_button = button(text(format!("[ {} ]", self.lang.text(age_key))).size(10))
+            .padding([2, 4])
+            .style(if age_active {
+                button_chip
+            } else {
+                button_chip_inactive
+            })
+            .on_press(Message::CycleListingAge);
 
         let currency_key = match self.price_currency {
             PriceCurrency::Any => "pt.currency.any",
@@ -631,54 +644,38 @@ impl App {
             PriceCurrency::Divine => "pt.currency.divine",
         };
         let currency_active = self.price_currency != PriceCurrency::Any;
-        let currency_button = button(
-            text(self.lang.text(currency_key))
-                .size(10)
-                .color(if currency_active { ACCENT } else { MUTED }),
-        )
-        .padding([2, 8])
-        .style(if currency_active {
-            button_chip
-        } else {
-            button_secondary
-        })
-        .on_press(Message::CyclePriceCurrency);
+        let currency_button =
+            button(text(format!("[ {} ]", self.lang.text(currency_key))).size(10))
+                .padding([2, 4])
+                .style(if currency_active {
+                    button_chip
+                } else {
+                    button_chip_inactive
+                })
+                .on_press(Message::CyclePriceCurrency);
+
+        let buyout_button = || {
+            button(text(format!("[ {} ]", self.lang.text("pt.instant_buyout"))).size(10))
+                .padding([2, 4])
+                .style(if self.instant_buyout {
+                    button_chip
+                } else {
+                    button_chip_inactive
+                })
+                .on_press(Message::ToggleInstantBuyout)
+        };
 
         let header: Element<'_, Message> = if self.compact_filters_header() {
             let mut chips: Vec<Element<'_, Message>> =
                 vec![currency_button.into(), age_button.into()];
             if self.game == Game::Poe2 {
-                let buyout = button(
-                    text(self.lang.text("pt.instant_buyout"))
-                        .size(10)
-                        .color(if self.instant_buyout { ACCENT } else { MUTED }),
-                )
-                .padding([2, 8])
-                .style(if self.instant_buyout {
-                    button_chip
-                } else {
-                    button_secondary
-                })
-                .on_press(Message::ToggleInstantBuyout);
-                chips.push(buyout.into());
+                chips.push(buyout_button().into());
             }
             column![toggle, Row::with_children(chips).spacing(6).wrap()]
                 .spacing(6)
                 .into()
         } else if self.game == Game::Poe2 {
-            let buyout = button(
-                text(self.lang.text("pt.instant_buyout"))
-                    .size(10)
-                    .color(if self.instant_buyout { ACCENT } else { MUTED }),
-            )
-            .padding([2, 8])
-            .style(if self.instant_buyout {
-                button_chip
-            } else {
-                button_secondary
-            })
-            .on_press(Message::ToggleInstantBuyout);
-            row![toggle, currency_button, age_button, buyout]
+            row![toggle, currency_button, age_button, buyout_button()]
                 .spacing(6)
                 .align_y(iced::Alignment::Center)
                 .into()
@@ -696,14 +693,14 @@ impl App {
             }
             let padded = container(rows).padding(Padding {
                 top: 2.0,
-                right: 14.0,
+                right: 12.0,
                 bottom: 2.0,
                 left: 0.0,
             });
             scrollable(padded)
                 .height(Length::Fill)
                 .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(6).scroller_width(6),
+                    scrollable::Scrollbar::new().width(8).scroller_width(8),
                 ))
                 .style(scrollable_style)
                 .into()
@@ -714,12 +711,12 @@ impl App {
                 .filter(|row| row.searchable && row.include)
                 .map(|row| {
                     button(
-                        text(chip_text(row, &self.lang))
+                        text(format!("[ {} ]", chip_text(row, &self.lang)))
                             .size(10)
                             .font(MONO)
-                            .color(ACCENT),
+                            .color(SELECT_FG),
                     )
-                    .padding([3, 8])
+                    .padding([2, 4])
                     .style(button_chip)
                     .on_press(Message::ToggleFilters)
                     .into()
@@ -757,31 +754,34 @@ impl App {
 
         row![
             button(
-                text(if self.busy {
-                    self.lang.text("pt.capturing")
-                } else {
-                    self.lang.f1("pt.capture", self.config.hotkey)
-                })
-                .size(12)
+                text(format!(
+                    "[ {} ]",
+                    if self.busy {
+                        self.lang.text("pt.capturing")
+                    } else {
+                        self.lang.f1("pt.capture", self.config.hotkey)
+                    }
+                ))
+                .size(11)
             )
-            .padding([7, 14])
+            .padding([4, 6])
             .style(button_primary)
             .on_press_maybe(can_capture.then_some(Message::Capture)),
-            button(text(self.lang.text("Refresh")).size(12))
-                .padding([7, 12])
+            button(text(format!("[ {} ]", self.lang.text("Refresh"))).size(11))
+                .padding([4, 6])
                 .style(button_secondary)
                 .on_press_maybe(can_search.then_some(Message::Refresh)),
-            button(text(self.lang.text("pt.open_browser")).size(12))
-                .padding([7, 12])
+            button(text(format!("[ {} ]", self.lang.text("pt.open_browser"))).size(11))
+                .padding([4, 6])
                 .style(button_secondary)
                 .on_press_maybe(can_open.then_some(Message::OpenSearch)),
             space().width(Length::Fill),
-            button(text(self.lang.text("pt.copy_text")).size(12))
-                .padding([7, 12])
+            button(text(format!("[ {} ]", self.lang.text("pt.copy_text"))).size(11))
+                .padding([4, 6])
                 .style(button_secondary)
                 .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured)),
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(iced::Alignment::Center)
         .into()
     }
@@ -813,8 +813,8 @@ impl App {
                     );
                 }
                 card = card.push(
-                    button(text(self.lang.text("pt.try_again")).size(11))
-                        .padding([5, 10])
+                    button(text(format!("[ {} ]", self.lang.text("pt.try_again"))).size(11))
+                        .padding([3, 6])
                         .style(button_secondary)
                         .on_press(Message::Reconnect),
                 );
@@ -845,19 +845,39 @@ impl App {
     }
 }
 
+fn h_rule<'a>() -> Element<'a, Message> {
+    container(space().height(Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .style(rule_style)
+        .into()
+}
+
+fn h_rule_strong<'a>() -> Element<'a, Message> {
+    container(space().height(Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .style(rule_strong_style)
+        .into()
+}
+
 /// One filter line. A long stat name gets its own line so the bounds never squeeze the text or fall
 /// outside the panel; a short one keeps the bounds next to it to save vertical space.
 fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'a, Message> {
+    let next_include = !row.include;
     let marker: Element<'_, Message> = if row.searchable {
-        checkbox(row.include)
-            .size(15)
-            .style(checkbox_style)
-            .on_toggle(move |include| Message::FilterToggled(index, include))
-            .into()
+        button(
+            text(if row.include { "[x]" } else { "[ ]" })
+                .size(11)
+                .font(MONO)
+                .color(if row.include { TEXT } else { DIM }),
+        )
+        .padding([1, 2])
+        .style(button_plain)
+        .on_press(Message::FilterToggled(index, next_include))
+        .into()
     } else {
-        container(text("·").size(12).color(DIM))
-            .width(Length::Fixed(15.0))
-            .center_x(Length::Fixed(15.0))
+        container(text(" · ").size(11).font(MONO).color(DIM))
+            .width(Length::Fixed(28.0))
+            .center_x(Length::Fixed(28.0))
             .into()
     };
 
