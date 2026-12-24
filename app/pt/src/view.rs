@@ -6,16 +6,17 @@ use iced::{Color, Element, Length, Padding};
 use pt_data::Game;
 use pt_trade::{BulkOutcome, ListingAge, PriceCurrency};
 
-use crate::cache::{MarketRate, cached_divine_rate, cached_poe2_rates};
+use crate::cache::{MarketRate, cached_divine_rate, cached_poe2_market_rate};
 use crate::format::{
-    amount_text, bound, format_listing_price, median_with_sellers_text, price_amount_text,
-    rate_text, shorten, stat_name,
+    amount_text, bound, format_listing_price, headline_price, median_with_sellers_text,
+    price_amount_text, rate_text, shorten, stat_name,
 };
 use crate::lang::Lang;
 use crate::theme::{
-    ACCENT, DANGER, DIM, MONO, MUTED, SELECT_FG, SEMIBOLD, TEXT, age_color, button_chip,
-    button_chip_inactive, button_plain, button_primary, button_secondary, card_style, input_style,
-    panel_style, rule_strong_style, rule_style, scrollable_style, status_bar_style,
+    ACCENT, DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, TEXT_SUBTLE, age_color, button_chip,
+    button_chip_inactive, button_filter_summary, button_plain, button_primary, button_secondary,
+    card_style, filter_input_style, filter_row_active_style, panel_style, rule_strong_style,
+    rule_style, scrollable_style,
 };
 use crate::{
     App, BULK_LISTINGS_SHOWN, FilterRow, LISTINGS_SHOWN, Message, PADDING, RowKind, SPACING,
@@ -23,8 +24,8 @@ use crate::{
 };
 
 impl App {
-    pub(crate) fn view(&self, _window: iced::window::Id) -> Element<'_, Message> {
-        if !self.is_visible() {
+    pub(crate) fn view(&self, window: iced::window::Id) -> Element<'_, Message> {
+        if self.window_id != Some(window) {
             return container(column![]).into();
         }
 
@@ -100,13 +101,12 @@ impl App {
                     self.config.lock_hotkey,
                     self.config.settings_hotkey,
                 ))
-                .size(10)
-                .color(DIM)
+                .size(9.5)
+                .color(TEXT_SUBTLE)
                 .wrapping(Wrapping::Word),
             )
             .width(Length::Fill)
-            .padding([4, 8])
-            .style(status_bar_style),
+            .padding([2, 0]),
         );
 
         container(content.spacing(SPACING as f32).height(Length::Fill))
@@ -163,8 +163,8 @@ impl App {
             }
         };
 
-        let settings_btn = button(text("[ ◎ ]").size(12).font(MONO))
-            .padding([3, 6])
+        let settings_btn = button(text("◎").size(12).font(MONO))
+            .padding([3, 7])
             .style(if self.settings_open {
                 button_chip
             } else {
@@ -189,9 +189,7 @@ impl App {
             .spacing(2)
             .width(Length::Fill),
             row![
-                text(format!("POE-TRADDERR | {}", self.game.label()))
-                    .size(10)
-                    .color(DIM),
+                text(self.game.label()).size(10).color(TEXT_SUBTLE),
                 settings_btn,
             ]
             .spacing(8)
@@ -232,8 +230,8 @@ impl App {
                         .font(SEMIBOLD)
                         .color(DANGER),
                     space().width(Length::Fill),
-                    button(text(format!("[ {} ]", self.lang.text("Retry"))).size(11))
-                        .padding([3, 6])
+                    button(text(self.lang.text("Retry")).size(11))
+                        .padding([3, 8])
                         .style(button_secondary)
                         .on_press(Message::Refresh),
                 ]
@@ -368,19 +366,23 @@ impl App {
             TradeState::Ready(outcome) => {
                 let rate = match self.game {
                     Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
-                    Game::Poe2 => cached_poe2_rates(&outcome.league).map(MarketRate::Poe2),
+                    Game::Poe2 => cached_poe2_market_rate(&outcome.league),
                 };
                 let target = self.price_currency.primary_unit(self.game);
-                let cheapest = outcome
-                    .listings
-                    .iter()
-                    .find_map(|listing| format_listing_price(listing, target, rate));
-                let median = median_with_sellers_text(&self.lang, outcome, rate, target);
+                let head = headline_price(
+                    &self.lang,
+                    outcome,
+                    rate.as_ref(),
+                    self.price_currency,
+                    self.game,
+                );
+                let median = median_with_sellers_text(&self.lang, outcome, rate.as_ref(), target);
+                let warning = head.as_ref().and_then(|h| h.warning.clone());
 
-                let headline: Element<'_, Message> = match cheapest {
-                    Some((primary, Some(original))) => row![
-                        text(primary).size(30).font(MONO).color(TEXT),
-                        text(format!("({original})"))
+                let headline: Element<'_, Message> = match head {
+                    Some(h) if h.original.is_some() => row![
+                        text(h.primary).size(30).font(MONO).color(TEXT),
+                        text(format!("({})", h.original.unwrap_or_default()))
                             .size(12)
                             .font(MONO)
                             .color(MUTED),
@@ -390,8 +392,8 @@ impl App {
                     .spacing(8)
                     .align_y(iced::Alignment::Center)
                     .into(),
-                    Some((primary, None)) => row![
-                        text(primary).size(30).font(MONO).color(TEXT),
+                    Some(h) => row![
+                        text(h.primary).size(30).font(MONO).color(TEXT),
                         space().width(Length::Fill),
                         self.loading_badge(),
                     ]
@@ -409,20 +411,23 @@ impl App {
                     .into(),
                 };
 
-                column![
-                    headline,
-                    text(median).size(11).color(MUTED),
-                    text(self.lang.count_with(
-                        "pt.listings",
-                        outcome.total as u64,
-                        &outcome.league,
-                    ))
-                    .size(10)
-                    .color(DIM)
-                    .wrapping(Wrapping::Word),
-                ]
-                .spacing(2)
-                .into()
+                let mut card = column![headline];
+                if let Some(warning) = warning {
+                    card = card.push(text(warning).size(10).color(ACCENT));
+                }
+                card.push(text(median).size(11).color(MUTED))
+                    .push(
+                        text(self.lang.count_with(
+                            "pt.listings",
+                            outcome.total as u64,
+                            &outcome.league,
+                        ))
+                        .size(10)
+                        .color(DIM)
+                        .wrapping(Wrapping::Word),
+                    )
+                    .spacing(2)
+                    .into()
             }
         };
 
@@ -472,8 +477,8 @@ impl App {
                         .size(12)
                         .color(MUTED),
                     text(self.lang.text("pt.widen_hint")).size(10).color(DIM),
-                    button(text(format!("[ {} ]", self.lang.text("pt.widen"))).size(11))
-                        .padding([3, 6])
+                    button(text(self.lang.text("pt.widen")).size(11))
+                        .padding([3, 8])
                         .style(button_secondary)
                         .on_press(Message::LoosenFilters),
                 ]
@@ -482,35 +487,60 @@ impl App {
         } else {
             let rate = match self.game {
                 Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
-                Game::Poe2 => cached_poe2_rates(&outcome.league).map(MarketRate::Poe2),
+                Game::Poe2 => cached_poe2_market_rate(&outcome.league),
             };
             let target = self.price_currency.primary_unit(self.game);
-            for listing in outcome.listings.iter().take(LISTINGS_SHOWN) {
-                let price_row: Element<'_, Message> =
-                    match format_listing_price(listing, target, rate) {
-                        Some((primary, Some(original))) => row![
-                            text(primary).size(12).font(MONO).color(TEXT),
-                            text(format!("({original})")).size(10).font(MONO).color(DIM),
-                        ]
-                        .spacing(6)
-                        .align_y(iced::Alignment::Center)
-                        .into(),
-                        Some((primary, None)) => {
-                            text(primary).size(12).font(MONO).color(TEXT).into()
-                        }
-                        None => text("—").size(12).font(MONO).color(TEXT).into(),
-                    };
+            for grouped in outcome.grouped_listings().into_iter().take(LISTINGS_SHOWN) {
+                let listing = grouped.listing;
+                let dot_color = if listing.is_instant_buyout {
+                    ACCENT
+                } else {
+                    match listing.status {
+                        pt_trade::AccountStatus::Online => MUTED,
+                        pt_trade::AccountStatus::Afk => DIM,
+                        pt_trade::AccountStatus::Offline => DANGER,
+                    }
+                };
+                let mut price_row = row![text("●").size(8).color(dot_color)].spacing(6);
+                match format_listing_price(listing, target, rate.as_ref()) {
+                    Some((primary, Some(original))) => {
+                        price_row = price_row
+                            .push(text(primary).size(12).font(MONO).color(TEXT))
+                            .push(text(format!("({original})")).size(10).font(MONO).color(DIM));
+                    }
+                    Some((primary, None)) => {
+                        price_row = price_row.push(text(primary).size(12).font(MONO).color(TEXT));
+                    }
+                    None => {
+                        price_row = price_row.push(text("—").size(12).font(MONO).color(TEXT));
+                    }
+                }
+                if grouped.count > 1 {
+                    price_row = price_row.push(
+                        text(format!("×{}", grouped.count))
+                            .size(10)
+                            .font(MONO)
+                            .color(ACCENT),
+                    );
+                }
+                let mut meta = row![].spacing(8).align_y(iced::Alignment::Center);
+                if let Some(ilvl) = listing.item_level {
+                    meta = meta.push(text(format!("ilvl {ilvl}")).size(10).font(MONO).color(DIM));
+                }
+                meta = meta.push(
+                    text(self.lang.age(listing.age_seconds()))
+                        .size(10)
+                        .color(age_color(listing.age_seconds())),
+                );
                 block = block.push(
                     container(
                         row![
-                            price_row,
+                            price_row.align_y(iced::Alignment::Center),
                             space().width(Length::Fill),
-                            text(self.lang.age(listing.age_seconds()))
-                                .size(10)
-                                .color(age_color(listing.age_seconds())),
+                            meta,
                         ]
                         .align_y(iced::Alignment::Center)
-                        .height(Length::Fixed(24.0)),
+                        .height(Length::Fixed(22.0)),
                     )
                     .padding([0, 4]),
                 );
@@ -561,7 +591,7 @@ impl App {
                                 .color(age_color(listing.age_seconds())),
                         ]
                         .align_y(iced::Alignment::Center)
-                        .height(Length::Fixed(24.0)),
+                        .height(Length::Fixed(22.0)),
                     );
                 }
             }
@@ -587,22 +617,25 @@ impl App {
 
         let toggle = button(
             row![
-                text(if open { "▾" } else { "▸" }).size(11).color(DIM),
-                text(self.lang.text("pt.filters").to_uppercase())
+                text(if open { "▾" } else { "▸" })
                     .size(11)
+                    .color(TEXT_SUBTLE),
+                text(self.lang.text("pt.filters").to_uppercase())
+                    .size(10)
                     .font(SEMIBOLD)
                     .color(if open { TEXT } else { MUTED }),
-                text(format!("[{}]", self.lang.f1("pt.active", active)))
-                    .size(10)
-                    .color(ACCENT),
+                text(active.to_string()).size(10).color(if active > 0 {
+                    ACCENT
+                } else {
+                    TEXT_SUBTLE
+                }),
                 space().width(Length::Fill),
-                text(format!(
-                    "[{}]",
+                text(
                     self.lang
                         .text(if open { "widget.hide" } else { "widget.edit" })
-                ))
+                )
                 .size(10)
-                .color(DIM),
+                .color(TEXT_SUBTLE),
             ]
             .spacing(6)
             .align_y(iced::Alignment::Center)
@@ -626,14 +659,22 @@ impl App {
             ListingAge::Months2 => "pt.age_filter.2months",
         };
         let age_active = self.listing_age != ListingAge::Any;
-        let age_button = button(text(format!("[ {} ]", self.lang.text(age_key))).size(10))
-            .padding([2, 4])
-            .style(if age_active {
-                button_chip
+        let age_label = self.lang.text(age_key);
+        let age_button = button(
+            text(if age_active {
+                format!("• {age_label}")
             } else {
-                button_chip_inactive
+                age_label
             })
-            .on_press(Message::CycleListingAge);
+            .size(10),
+        )
+        .padding([2, 6])
+        .style(if age_active {
+            button_chip
+        } else {
+            button_chip_inactive
+        })
+        .on_press(Message::CycleListingAge);
 
         let currency_key = match self.price_currency {
             PriceCurrency::Any => "pt.currency.any",
@@ -644,63 +685,111 @@ impl App {
             PriceCurrency::Divine => "pt.currency.divine",
         };
         let currency_active = self.price_currency != PriceCurrency::Any;
-        let currency_button =
-            button(text(format!("[ {} ]", self.lang.text(currency_key))).size(10))
-                .padding([2, 4])
-                .style(if currency_active {
-                    button_chip
-                } else {
-                    button_chip_inactive
-                })
-                .on_press(Message::CyclePriceCurrency);
+        let currency_label = self.lang.text(currency_key);
+        let currency_button = button(
+            text(if currency_active {
+                format!("• {currency_label}")
+            } else {
+                currency_label
+            })
+            .size(10),
+        )
+        .padding([2, 6])
+        .style(if currency_active {
+            button_chip
+        } else {
+            button_chip_inactive
+        })
+        .on_press(Message::CyclePriceCurrency);
 
         let buyout_button = || {
-            button(text(format!("[ {} ]", self.lang.text("pt.instant_buyout"))).size(10))
-                .padding([2, 4])
-                .style(if self.instant_buyout {
-                    button_chip
+            let label = self.lang.text("pt.instant_buyout");
+            button(
+                text(if self.instant_buyout {
+                    format!("• {label}")
                 } else {
-                    button_chip_inactive
+                    label
                 })
-                .on_press(Message::ToggleInstantBuyout)
+                .size(10),
+            )
+            .padding([2, 6])
+            .style(if self.instant_buyout {
+                button_chip
+            } else {
+                button_chip_inactive
+            })
+            .on_press(Message::ToggleInstantBuyout)
+        };
+
+        let can_relax_base = self
+            .parsed
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(pt_trade::query::uses_category_search);
+        let base_button = || {
+            let key = if self.exact_base {
+                "pt.exact_base"
+            } else {
+                "pt.category"
+            };
+            let label = self.lang.text(key);
+            button(
+                text(if self.exact_base {
+                    format!("• {label}")
+                } else {
+                    label
+                })
+                .size(10),
+            )
+            .padding([2, 6])
+            .style(if self.exact_base {
+                button_chip
+            } else {
+                button_chip_inactive
+            })
+            .on_press(Message::ToggleExactBase)
         };
 
         let header: Element<'_, Message> = if self.compact_filters_header() {
             let mut chips: Vec<Element<'_, Message>> =
                 vec![currency_button.into(), age_button.into()];
+            if can_relax_base {
+                chips.push(base_button().into());
+            }
             if self.game == Game::Poe2 {
                 chips.push(buyout_button().into());
             }
             column![toggle, Row::with_children(chips).spacing(6).wrap()]
                 .spacing(6)
                 .into()
-        } else if self.game == Game::Poe2 {
-            row![toggle, currency_button, age_button, buyout_button()]
-                .spacing(6)
-                .align_y(iced::Alignment::Center)
-                .into()
         } else {
-            row![toggle, currency_button, age_button]
+            let mut top = row![toggle, currency_button, age_button]
                 .spacing(6)
-                .align_y(iced::Alignment::Center)
-                .into()
+                .align_y(iced::Alignment::Center);
+            if can_relax_base {
+                top = top.push(base_button());
+            }
+            if self.game == Game::Poe2 {
+                top = top.push(buyout_button());
+            }
+            top.into()
         };
 
         let body: Element<'_, Message> = if open {
-            let mut rows = column![].spacing(4);
+            let mut rows = column![].spacing(2);
             for (index, row) in self.filters.iter().enumerate() {
-                rows = rows.push(filter_row(index, row, &self.lang));
+                rows = rows.push(filter_row(index, row, &self.lang, self.panel_width));
             }
             let padded = container(rows).padding(Padding {
                 top: 2.0,
-                right: 12.0,
+                right: 10.0,
                 bottom: 2.0,
                 left: 0.0,
             });
             scrollable(padded)
                 .height(Length::Fill)
                 .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::new().width(8).scroller_width(8),
+                    scrollable::Scrollbar::new().width(6).scroller_width(6),
                 ))
                 .style(scrollable_style)
                 .into()
@@ -710,23 +799,18 @@ impl App {
                 .iter()
                 .filter(|row| row.searchable && row.include)
                 .map(|row| {
-                    button(
-                        text(format!("[ {} ]", chip_text(row, &self.lang)))
-                            .size(10)
-                            .font(MONO)
-                            .color(SELECT_FG),
-                    )
-                    .padding([2, 4])
-                    .style(button_chip)
-                    .on_press(Message::ToggleFilters)
-                    .into()
+                    button(text(chip_text(row, &self.lang)).size(10).font(MONO))
+                        .padding([2, 6])
+                        .style(button_filter_summary)
+                        .on_press(Message::ToggleFilters)
+                        .into()
                 })
                 .collect();
 
             if chips.is_empty() {
                 text(self.lang.text("pt.no_filters"))
                     .size(10)
-                    .color(DIM)
+                    .color(TEXT_SUBTLE)
                     .into()
             } else {
                 Row::with_children(chips).spacing(6).wrap().into()
@@ -752,38 +836,56 @@ impl App {
                 | TradeState::Ninja(_)
         );
 
-        row![
-            button(
-                text(format!(
-                    "[ {} ]",
-                    if self.busy {
-                        self.lang.text("pt.capturing")
-                    } else {
-                        self.lang.f1("pt.capture", self.config.hotkey)
-                    }
-                ))
-                .size(11)
-            )
-            .padding([4, 6])
+        let capture_label = if self.busy {
+            self.lang.text("pt.capturing")
+        } else if self.panel_width < 430 {
+            self.config.hotkey.to_string()
+        } else {
+            self.lang.f1("pt.capture", self.config.hotkey)
+        };
+        let capture_btn = button(text(capture_label).size(11))
+            .padding([4, 8])
             .style(button_primary)
-            .on_press_maybe(can_capture.then_some(Message::Capture)),
-            button(text(format!("[ {} ]", self.lang.text("Refresh"))).size(11))
-                .padding([4, 6])
-                .style(button_secondary)
-                .on_press_maybe(can_search.then_some(Message::Refresh)),
-            button(text(format!("[ {} ]", self.lang.text("pt.open_browser"))).size(11))
-                .padding([4, 6])
-                .style(button_secondary)
-                .on_press_maybe(can_open.then_some(Message::OpenSearch)),
-            space().width(Length::Fill),
-            button(text(format!("[ {} ]", self.lang.text("pt.copy_text"))).size(11))
-                .padding([4, 6])
-                .style(button_secondary)
-                .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured)),
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .into()
+            .on_press_maybe(can_capture.then_some(Message::Capture));
+
+        let refresh_btn = button(text(self.lang.text("Refresh")).size(11))
+            .padding([4, 8])
+            .style(button_secondary)
+            .on_press_maybe(can_search.then_some(Message::Refresh));
+
+        let open_btn = button(text(self.lang.text("pt.open_browser_short")).size(11))
+            .padding([4, 8])
+            .style(button_secondary)
+            .on_press_maybe(can_open.then_some(Message::OpenSearch));
+
+        let copy_btn = button(text(self.lang.text("pt.copy_short")).size(11))
+            .padding([4, 8])
+            .style(button_secondary)
+            .on_press_maybe(self.captured.as_ref().map(|_| Message::CopyCaptured));
+
+        if self.panel_width < 380 {
+            column![
+                row![capture_btn, refresh_btn]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+                row![open_btn, space().width(Length::Fill), copy_btn]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            row![
+                capture_btn,
+                refresh_btn,
+                open_btn,
+                space().width(Length::Fill),
+                copy_btn,
+            ]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into()
+        }
     }
 
     /// The details the title block has no room for: why the last capture failed, why the game is
@@ -813,8 +915,8 @@ impl App {
                     );
                 }
                 card = card.push(
-                    button(text(format!("[ {} ]", self.lang.text("pt.try_again"))).size(11))
-                        .padding([3, 6])
+                    button(text(self.lang.text("pt.try_again")).size(11))
+                        .padding([3, 8])
                         .style(button_secondary)
                         .on_press(Message::Reconnect),
                 );
@@ -859,81 +961,94 @@ fn h_rule_strong<'a>() -> Element<'a, Message> {
         .into()
 }
 
-/// One filter line. A long stat name gets its own line so the bounds never squeeze the text or fall
-/// outside the panel; a short one keeps the bounds next to it to save vertical space.
-fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'a, Message> {
+/// One filter line. Clicking anywhere on the marker or label toggles the filter; `min`/`max`
+/// sit inside the inputs as placeholders so more stat names fit on a single row.
+fn filter_row<'a>(
+    index: usize,
+    row: &'a FilterRow,
+    lang: &'a Lang,
+    panel_width: i32,
+) -> Element<'a, Message> {
     let next_include = !row.include;
-    let marker: Element<'_, Message> = if row.searchable {
-        button(
-            text(if row.include { "[x]" } else { "[ ]" })
-                .size(11)
-                .font(MONO)
-                .color(if row.include { TEXT } else { DIM }),
-        )
-        .padding([1, 2])
-        .style(button_plain)
-        .on_press(Message::FilterToggled(index, next_include))
-        .into()
-    } else {
-        container(text(" · ").size(11).font(MONO).color(DIM))
-            .width(Length::Fixed(28.0))
-            .center_x(Length::Fixed(28.0))
-            .into()
+    let active = row.searchable && row.include;
+    let marker = || {
+        text(if active { "■" } else { "□" })
+            .size(11)
+            .font(MONO)
+            .color(if active { ACCENT } else { TEXT_SUBTLE })
     };
 
     let label = || {
         text(row.label.clone())
             .size(11)
             .font(MONO)
-            .color(if row.searchable && row.include {
-                TEXT
-            } else {
-                DIM
-            })
+            .color(if active { TEXT } else { TEXT_SUBTLE })
             .wrapping(Wrapping::Word)
             .width(Length::Fill)
+    };
+
+    let wrap_row = |inner: Element<'a, Message>| -> Element<'a, Message> {
+        let styled = container(inner).width(Length::Fill).padding([3, 4]);
+        if active {
+            styled.style(filter_row_active_style).into()
+        } else {
+            styled.into()
+        }
     };
 
     if !row.searchable {
         // The line is shown so the item is complete, but the site has no id for it; saying so is
         // better than an empty row that looks broken.
-        return row![
-            marker,
-            label(),
-            space().width(Length::Fill),
-            text(lang.text("pt.not_searchable")).size(9).color(DIM),
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center)
-        .into();
-    }
-
-    if !row.ranged {
-        // No roll to widen: the checkbox is the only control the line needs.
-        return row![marker, label()]
+        return wrap_row(
+            row![
+                container(text("·").size(11).font(MONO).color(TEXT_SUBTLE))
+                    .width(Length::Fixed(12.0))
+                    .center_x(Length::Fixed(12.0)),
+                label(),
+                text(lang.text("pt.not_searchable"))
+                    .size(9)
+                    .color(TEXT_SUBTLE),
+            ]
             .spacing(6)
             .align_y(iced::Alignment::Center)
-            .into();
+            .into(),
+        );
+    }
+
+    let toggle_label = button(
+        row![marker(), label()]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([1, 0])
+    .style(button_plain)
+    .on_press(Message::FilterToggled(index, next_include));
+
+    if !row.ranged {
+        // No roll to widen: the toggleable label is the only control the line needs.
+        return wrap_row(toggle_label.into());
     }
 
     let valid_min = bound(&row.min, &row.label, lang).is_ok();
     let valid_max = bound(&row.max, &row.label, lang).is_ok();
+    let min_placeholder = lang.text("min");
+    let max_placeholder = lang.text("max");
     let bounds = || {
         row![
-            text(lang.text("min")).size(9).color(DIM),
-            text_input("", &row.min)
+            text_input(&min_placeholder, &row.min)
                 .size(11)
-                .padding([4, 6])
-                .width(Length::Fixed(58.0))
-                .style(input_style(valid_min))
+                .padding([3, 5])
+                .width(Length::Fixed(48.0))
+                .style(filter_input_style(valid_min, active))
                 .on_input(move |text| Message::BoundChanged(index, false, text))
                 .on_submit(Message::ApplyFilters),
-            text(lang.text("max")).size(9).color(DIM),
-            text_input("", &row.max)
+            text_input(&max_placeholder, &row.max)
                 .size(11)
-                .padding([4, 6])
-                .width(Length::Fixed(58.0))
-                .style(input_style(valid_max))
+                .padding([3, 5])
+                .width(Length::Fixed(48.0))
+                .style(filter_input_style(valid_max, active))
                 .on_input(move |text| Message::BoundChanged(index, true, text))
                 .on_submit(Message::ApplyFilters),
         ]
@@ -941,26 +1056,29 @@ fn filter_row<'a>(index: usize, row: &'a FilterRow, lang: &'a Lang) -> Element<'
         .align_y(iced::Alignment::Center)
     };
 
-    if row_inline(row) {
-        row![marker, label(), bounds()]
-            .spacing(6)
-            .align_y(iced::Alignment::Center)
-            .into()
-    } else {
-        column![
-            row![marker, label()]
+    if row_inline(row, panel_width) {
+        wrap_row(
+            row![toggle_label, bounds()]
                 .spacing(6)
-                .align_y(iced::Alignment::Center),
-            row![space().width(Length::Fixed(21.0)), bounds()],
-        ]
-        .spacing(3)
-        .into()
+                .align_y(iced::Alignment::Center)
+                .into(),
+        )
+    } else {
+        wrap_row(
+            column![
+                toggle_label,
+                row![space().width(Length::Fixed(18.0)), bounds()],
+            ]
+            .spacing(3)
+            .into(),
+        )
     }
 }
 
 /// Whether a row's label and bounds fit on one line of the expanded editor.
-fn row_inline(row: &FilterRow) -> bool {
-    row.label.chars().count() <= 30
+fn row_inline(row: &FilterRow, panel_width: i32) -> bool {
+    let max_chars = ((panel_width - 175).max(160) / 7) as usize;
+    row.label.chars().count() <= max_chars
 }
 
 /// The chip text for an active filter: the stat's name and the bound it is searched with.

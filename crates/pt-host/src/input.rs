@@ -103,8 +103,10 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
     }
 }
 
-/// Step between pressing/releasing separate modifier keys.
+/// Step between pressing separate modifier keys.
 const MODIFIER_STEP_DELAY: Duration = Duration::from_millis(6);
+/// Step between releasing separate modifier keys after `C` has already been released.
+const MODIFIER_RELEASE_DELAY: Duration = Duration::from_millis(2);
 /// Settle time after pressing modifier(s) before pressing `C` (crosses a 60 FPS frame).
 const MODIFIER_SETTLE_DELAY: Duration = Duration::from_millis(18);
 /// Hold time between pressing `C` and releasing `C` (crosses a 60 FPS frame).
@@ -296,11 +298,11 @@ pub fn send_copy(conn: &RustConnection, root: Window, advanced: bool) -> Result<
     fake_key(conn, root, KEY_RELEASE_EVENT, c)?;
 
     if let Some(alt) = pressed_alt {
-        std::thread::sleep(MODIFIER_STEP_DELAY);
+        std::thread::sleep(MODIFIER_RELEASE_DELAY);
         fake_key(conn, root, KEY_RELEASE_EVENT, alt)?;
     }
     if pressed_ctrl {
-        std::thread::sleep(MODIFIER_STEP_DELAY);
+        std::thread::sleep(MODIFIER_RELEASE_DELAY);
         fake_key(conn, root, KEY_RELEASE_EVENT, ctrl_l)?;
     }
 

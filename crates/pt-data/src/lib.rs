@@ -329,6 +329,7 @@ pub struct Data {
     items_by_ref: HashMap<String, Vec<u32>>,
     stats_by_match: HashMap<String, Vec<u32>>,
     stats_by_ref: HashMap<String, u32>,
+    pseudo_by_ref: HashMap<String, u32>,
 }
 
 impl Data {
@@ -371,6 +372,7 @@ impl Data {
             items_by_ref: HashMap::new(),
             stats_by_match: HashMap::new(),
             stats_by_ref: HashMap::new(),
+            pseudo_by_ref: HashMap::new(),
         };
         data.build_indexes();
         Ok(data)
@@ -396,11 +398,21 @@ impl Data {
             match entry {
                 StatEntry::Stat(stat) => {
                     self.stats_by_ref.insert(stat.ref_name.clone(), index);
+                    if !stat.filter_ids("pseudo").is_empty() {
+                        self.pseudo_by_ref
+                            .entry(stat.ref_name.clone())
+                            .or_insert(index);
+                    }
                     index_stat(&mut self.stats_by_match, stat, index);
                 }
                 StatEntry::Group(group) => {
                     for stat in &group.stats {
                         self.stats_by_ref.insert(stat.ref_name.clone(), index);
+                        if !stat.filter_ids("pseudo").is_empty() {
+                            self.pseudo_by_ref
+                                .entry(stat.ref_name.clone())
+                                .or_insert(index);
+                        }
                     }
                     for stat in &group.stats {
                         index_stat(&mut self.stats_by_match, stat, index);
@@ -727,6 +739,25 @@ impl Data {
             StatEntry::Group(group) => group.stats.iter().find(|stat| stat.ref_name == ref_name),
         }
     }
+
+    /// Looks up a stat that carries a `pseudo.*` trade id, preferring the first matching entry so
+    /// later non-pseudo groups with the same `ref` (e.g. PoE 2's sanctum-only Movement Speed) do
+    /// not shadow the pseudo id.
+    pub fn pseudo_stat_by_ref(&self, ref_name: &str) -> Option<&Stat> {
+        let trimmed = ref_name.trim_start_matches('+');
+        let (key, id) = self
+            .pseudo_by_ref
+            .get_key_value(ref_name)
+            .or_else(|| self.pseudo_by_ref.get_key_value(trimmed))?;
+        match &self.stats[*id as usize] {
+            StatEntry::Stat(stat) if !stat.filter_ids("pseudo").is_empty() => Some(stat),
+            StatEntry::Group(group) => group
+                .stats
+                .iter()
+                .find(|stat| stat.ref_name == *key && !stat.filter_ids("pseudo").is_empty()),
+            _ => None,
+        }
+    }
 }
 
 /// Adds every printed form of one stat to the matcher index.
@@ -1050,6 +1081,28 @@ mod tests {
             assert!(
                 !is_supported_language(lang),
                 "{lang} should not be supported"
+            );
+        }
+    }
+
+    #[test]
+    fn pseudo_stat_by_ref_resolves_movement_speed_in_poe2() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
+        for lang in ["en", "ru"] {
+            if !snapshot_dir(root, Game::Poe2, lang)
+                .join("stats.ndjson")
+                .exists()
+            {
+                continue;
+            }
+            let data = Data::load_for(root, Game::Poe2, lang).expect("poe2 snapshot loads");
+            let ms = data
+                .pseudo_stat_by_ref("#% increased Movement Speed")
+                .expect("movement speed pseudo stat found");
+            assert_eq!(
+                ms.filter_ids("pseudo").first().map(String::as_str),
+                Some("pseudo.pseudo_increased_movement_speed"),
+                "lang={lang}"
             );
         }
     }

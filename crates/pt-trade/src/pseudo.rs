@@ -10,8 +10,8 @@
 //! the total and every line at once would only find the rare that rolled all of them, and no two
 //! rares roll alike. The lines stay in the panel, switched off, so they can be turned back on.
 
-use pt_data::{Data, Stat};
-use pt_item::{Influence, Item, Rarity, Roll};
+use pt_data::{Data, Game, Stat};
+use pt_item::{Influence, Item, ModifierType, Rarity, Roll};
 
 use crate::query::default_range;
 
@@ -132,6 +132,8 @@ fn matches_any(reference: &str, list: &[&str]) -> bool {
 /// total — but it is off by default there too.
 pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
     let mut choices = Vec::new();
+    let game = item.game;
+    let attr_mult = if game == Game::Poe2 { 2.0 } else { 0.5 };
 
     total(
         &mut choices,
@@ -140,7 +142,7 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
         "+#% total Elemental Resistance",
         None,
         |reference| {
-            let count = elements_of(reference)?
+            let count = elements_of(reference, game)?
                 .iter()
                 .filter(|element| **element != Element::Chaos)
                 .count();
@@ -153,7 +155,6 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
         (Element::Fire, "+#% total to Fire Resistance"),
         (Element::Cold, "+#% total to Cold Resistance"),
         (Element::Lightning, "+#% total to Lightning Resistance"),
-        (Element::Chaos, "+#% total to Chaos Resistance"),
     ] {
         total(
             &mut choices,
@@ -161,12 +162,43 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
             data,
             pseudo,
             None,
-            |reference| elements_of(reference)?.contains(&element).then_some(1.0),
+            |reference| {
+                elements_of(reference, game)?
+                    .contains(&element)
+                    .then_some(1.0)
+            },
             false,
         );
     }
 
+    // Chaos Resistance is not part of the elemental sum; like EE2, start it enabled unless every
+    // contributing line comes from a socketed rune/augment.
+    let before_chaos = choices.len();
+    total(
+        &mut choices,
+        item,
+        data,
+        "+#% total to Chaos Resistance",
+        None,
+        |reference| {
+            elements_of(reference, game)?
+                .contains(&Element::Chaos)
+                .then_some(1.0)
+        },
+        true,
+    );
+    if let Some(chaos) = choices.get_mut(before_chaos)
+        && !chaos.sources.is_empty()
+        && chaos
+            .sources
+            .iter()
+            .all(|s| item.mods[s.modifier].kind == ModifierType::Rune)
+    {
+        chaos.include = false;
+    }
+
     // The life rule needs a life line to exist at all: strength alone is not "maximum life".
+    // PoE 2 grants 2 life per Strength (PoE 1 grants 0.5).
     total(
         &mut choices,
         item,
@@ -178,7 +210,7 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
             if reference == "# to maximum Life" {
                 Some(1.0)
             } else if matches_any(reference, &LIFE_ATTRIBUTES) {
-                Some(0.5)
+                Some(attr_mult)
             } else {
                 None
             }
@@ -223,7 +255,7 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
             if trimmed == "# to maximum Mana" {
                 Some(1.0)
             } else if matches_any(trimmed, &MANA_ATTRIBUTES) {
-                Some(0.5)
+                Some(attr_mult)
             } else {
                 None
             }
@@ -274,6 +306,53 @@ pub fn pseudo_choices(item: &Item, data: &Data) -> Vec<PseudoChoice> {
         false,
     );
 
+    // Movement Speed drives boot pricing in both games; enable by default unless it is a single
+    // implicit line (matching EE2).
+    let before_ms = choices.len();
+    total(
+        &mut choices,
+        item,
+        data,
+        "#% increased Movement Speed",
+        None,
+        |reference| {
+            (reference.trim_start_matches('+') == "#% increased Movement Speed").then_some(1.0)
+        },
+        true,
+    );
+    if let Some(ms) = choices.get_mut(before_ms)
+        && ms.sources.len() == 1
+        && item.mods[ms.sources[0].modifier].kind == ModifierType::Implicit
+    {
+        ms.include = false;
+    }
+
+    // PoE 2 Precursor Tablet `# uses remaining` pseudo total (exact minimum).
+    if game == Game::Poe2 {
+        let before_uses = choices.len();
+        total(
+            &mut choices,
+            item,
+            data,
+            "# uses remaining",
+            None,
+            |reference| {
+                (reference.ends_with("# use remaining") || reference.ends_with("# uses remaining"))
+                    .then_some(1.0)
+            },
+            true,
+        );
+        if let Some(uses) = choices.get_mut(before_uses) {
+            let exact: f64 = uses
+                .sources
+                .iter()
+                .filter_map(|s| item.mods[s.modifier].stats[s.stat].roll.map(|r| r.value))
+                .sum();
+            uses.min = Some(exact);
+            uses.max = None;
+        }
+    }
+
     // Influences are pseudo stats too, but they are not sums: `Has Shaper Influence` is a yes/no
     // question. Upstream leaves them switched off in the default preset, and so does this; the row
     // is visible so an influenced item can be narrowed with one click.
@@ -320,10 +399,7 @@ fn total(
     weight: impl Fn(&str) -> Option<f64>,
     include: bool,
 ) {
-    let Some(pseudo) = data
-        .stat_by_ref(pseudo_ref)
-        .or_else(|| data.stat_by_ref(pseudo_ref.trim_start_matches('+')))
-    else {
+    let Some(pseudo) = data.pseudo_stat_by_ref(pseudo_ref) else {
         return;
     };
     let Some(id) = pseudo.filter_ids("pseudo").first() else {
@@ -395,8 +471,17 @@ fn total(
 
 /// The elements a resistance line adds, or `None` when the line is not a resistance.
 /// Leading `+` is ignored so both PoE 1 (`+#% to ...`) and PoE 2 (`#% to ...`) match.
-fn elements_of(reference: &str) -> Option<&'static [Element]> {
+/// In PoE 2, `+#% to All Resistances` includes Chaos Resistance as well.
+fn elements_of(reference: &str, game: Game) -> Option<&'static [Element]> {
     let reference = reference.trim_start_matches('+');
+    if game == Game::Poe2 && reference == "#% to All Resistances" {
+        return Some(&[
+            Element::Fire,
+            Element::Cold,
+            Element::Lightning,
+            Element::Chaos,
+        ]);
+    }
     RESISTANCES.iter().find_map(|(printed, elements)| {
         (printed.trim_start_matches('+') == reference).then_some(*elements)
     })
@@ -439,14 +524,25 @@ mod tests {
     #[test]
     fn a_resistance_line_lists_the_elements_it_adds() {
         assert_eq!(
-            elements_of("+#% to All Resistances"),
+            elements_of("+#% to All Resistances", Game::Poe1),
             Some(&[Element::Fire, Element::Cold, Element::Lightning][..])
         );
         assert_eq!(
-            elements_of("+#% to Lightning and Chaos Resistances"),
+            elements_of("+#% to All Resistances", Game::Poe2),
+            Some(
+                &[
+                    Element::Fire,
+                    Element::Cold,
+                    Element::Lightning,
+                    Element::Chaos
+                ][..]
+            )
+        );
+        assert_eq!(
+            elements_of("+#% to Lightning and Chaos Resistances", Game::Poe1),
             Some(&[Element::Lightning, Element::Chaos][..])
         );
-        assert_eq!(elements_of("+# to maximum Life"), None);
+        assert_eq!(elements_of("+# to maximum Life", Game::Poe1), None);
     }
 
     #[test]

@@ -1309,10 +1309,20 @@ pub struct Pricing {
     pub account: String,
     pub character: Option<String>,
     pub status: AccountStatus,
+    pub is_instant_buyout: bool,
+    pub gone: bool,
+    pub in_demand: bool,
     pub item_level: Option<u32>,
     pub stack_size: Option<u32>,
     pub corrupted: bool,
     pub indexed: String,
+}
+
+/// One deduplicated row of listings with its duplicate count (`listedTimes` in EE2).
+#[derive(Debug, Clone, Copy)]
+pub struct GroupedListing<'a> {
+    pub listing: &'a Pricing,
+    pub count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1340,9 +1350,9 @@ impl SearchOutcome {
     /// divine rate, so converting one here would mean inventing a number. With a rate,
     /// [`SearchOutcome::median_chaos`] pools the two currencies instead.
     pub fn median_price(&self) -> Option<(f64, &str)> {
-        let currency = self.listings.first()?.currency.as_deref()?;
-        let amounts: Vec<f64> = self
-            .listings
+        let active = self.active_listings();
+        let currency = active.first()?.currency.as_deref()?;
+        let amounts: Vec<f64> = active
             .iter()
             .filter(|listing| listing.currency.as_deref() == Some(currency))
             .filter_map(|listing| listing.amount)
@@ -1350,11 +1360,11 @@ impl SearchOutcome {
         median(amounts).map(|median| (median, currency))
     }
 
-    /// The median of listings converted by `convert` into a common currency.
+    /// The median of active (`!gone`) listings converted by `convert` into a common currency.
     pub fn median_converted(&self, convert: impl Fn(f64, &str) -> Option<f64>) -> Option<f64> {
         let amounts: Vec<f64> = self
-            .listings
-            .iter()
+            .active_listings()
+            .into_iter()
             .filter_map(|listing| {
                 let amount = listing.amount?;
                 let currency = listing.currency.as_deref()?;
@@ -1377,14 +1387,71 @@ impl SearchOutcome {
         })
     }
 
-    /// Number of distinct non-empty seller accounts represented on this page of listings.
+    /// Number of distinct non-empty seller accounts represented on active listings.
     pub fn unique_sellers(&self) -> usize {
-        self.listings
-            .iter()
+        self.active_listings()
+            .into_iter()
             .map(|listing| listing.account.trim())
             .filter(|account| !account.is_empty())
             .collect::<std::collections::HashSet<_>>()
             .len()
+    }
+
+    /// Active listings, falling back to all listings only if every fetched item is marked `gone`.
+    pub fn active_listings(&self) -> Vec<&Pricing> {
+        let live: Vec<&Pricing> = self.listings.iter().filter(|l| !l.gone).collect();
+        if live.is_empty() {
+            self.listings.iter().collect()
+        } else {
+            live
+        }
+    }
+
+    /// Groups repeated identical listings from the same seller (`×N`), skipping `gone` entries.
+    pub fn grouped_listings(&self) -> Vec<GroupedListing<'_>> {
+        let mut out: Vec<GroupedListing<'_>> = Vec::new();
+        for listing in self.active_listings() {
+            let duplicate_pos = out.iter().enumerate().position(|(idx, added)| {
+                let same_seller =
+                    !listing.account.is_empty() && added.listing.account == listing.account;
+                let same_price = added.listing.currency == listing.currency
+                    && added.listing.amount == listing.amount;
+                (same_seller && same_price) || (same_seller && out.len() - idx <= 2)
+            });
+            if let Some(pos) = duplicate_pos {
+                out[pos].count += 1;
+            } else {
+                out.push(GroupedListing { listing, count: 1 });
+            }
+        }
+        out
+    }
+
+    /// Heuristic detector for bait/price-fixing listings (mirroring EE2 plus outlier ratio check).
+    pub fn is_likely_price_fixed(&self, convert: impl Fn(f64, &str) -> Option<f64>) -> bool {
+        let active = self.active_listings();
+        if active.len() >= 8 {
+            let common = active
+                .iter()
+                .filter(|l| matches!(l.currency.as_deref(), Some("exalted" | "chaos" | "divine")))
+                .count();
+            if common * 5 < active.len() * 2 {
+                return true;
+            }
+        }
+        let converted: Vec<f64> = active
+            .iter()
+            .filter_map(|l| convert(l.amount?, l.currency.as_deref()?))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if converted.len() >= 4
+            && let Some(med) = median(converted.clone())
+            && med > 0.0
+            && converted[0] < med * 0.5
+        {
+            return true;
+        }
+        false
     }
 
     /// The median of PoE 2 `exalted`, `chaos`, and `divine` listings converted into exalted orbs.
@@ -1433,7 +1500,8 @@ impl Pricing {
     }
 
     fn from_listing(listing: Listing) -> Self {
-        let status = if listing.listing.fee.is_some() {
+        let is_instant_buyout = listing.listing.fee.is_some();
+        let status = if is_instant_buyout {
             // Instantly buyable listings are always online.
             AccountStatus::Online
         } else {
@@ -1454,6 +1522,9 @@ impl Pricing {
             account: listing.listing.account.name,
             character: listing.listing.account.last_character_name,
             status,
+            is_instant_buyout,
+            gone: listing.gone,
+            in_demand: listing.listing.in_demand,
             // Gems and currency answer `ilvl: 0`, which says nothing; the panel leaves it out.
             item_level: listing.item.ilvl.filter(|level| *level > 0),
             stack_size: listing.item.stack_size,
@@ -1516,6 +1587,8 @@ struct FetchResponse {
 struct Listing {
     listing: ListingInfo,
     item: ListedItem,
+    #[serde(default)]
+    gone: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1526,6 +1599,8 @@ struct ListingInfo {
     price: Option<Price>,
     #[serde(default)]
     fee: Option<f64>,
+    #[serde(default)]
+    in_demand: bool,
     account: Account,
 }
 
@@ -1572,6 +1647,9 @@ mod tests {
             account: String::from("seller"),
             character: None,
             status: AccountStatus::Online,
+            is_instant_buyout: false,
+            gone: false,
+            in_demand: false,
             item_level: None,
             stack_size: None,
             corrupted: false,
@@ -2020,6 +2098,9 @@ mod tests {
             account: String::from("someone"),
             character: None,
             status: AccountStatus::Online,
+            is_instant_buyout: false,
+            gone: false,
+            in_demand: false,
             item_level: None,
             stack_size: None,
             corrupted: false,
@@ -2073,6 +2154,9 @@ mod tests {
                     account: String::new(),
                     character: None,
                     status: AccountStatus::Online,
+                    is_instant_buyout: false,
+                    gone: false,
+                    in_demand: false,
                     item_level: None,
                     stack_size: None,
                     corrupted: false,
@@ -2084,6 +2168,9 @@ mod tests {
                     account: String::new(),
                     character: None,
                     status: AccountStatus::Online,
+                    is_instant_buyout: false,
+                    gone: false,
+                    in_demand: false,
                     item_level: None,
                     stack_size: None,
                     corrupted: false,
@@ -2095,6 +2182,9 @@ mod tests {
                     account: String::new(),
                     character: None,
                     status: AccountStatus::Online,
+                    is_instant_buyout: false,
+                    gone: false,
+                    in_demand: false,
                     item_level: None,
                     stack_size: None,
                     corrupted: false,
@@ -2276,5 +2366,36 @@ mod tests {
         );
         assert_eq!(outcome.total, 42);
         assert_eq!(outcome.listings.len(), 1);
+    }
+
+    #[test]
+    fn gone_listings_grouping_and_price_fix_detector() {
+        let mut stale = priced(1.0, "exalted");
+        stale.gone = true;
+        let mut a1 = priced(10.0, "exalted");
+        a1.account = String::from("alice");
+        let mut a2 = priced(10.0, "exalted");
+        a2.account = String::from("alice");
+        let mut b = priced(12.0, "exalted");
+        b.account = String::from("bob");
+        let mut c = priced(12.0, "exalted");
+        c.account = String::from("carol");
+        let outcome = page(vec![stale, a1, a2, b, c]);
+
+        assert_eq!(outcome.median_price(), Some((11.0, "exalted")));
+        assert_eq!(outcome.unique_sellers(), 3);
+        let grouped = outcome.grouped_listings();
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].count, 2);
+
+        // Classic bait listing: 1 ex vs median 10 ex.
+        let baited = page(vec![
+            priced(1.0, "exalted"),
+            priced(9.0, "exalted"),
+            priced(10.0, "exalted"),
+            priced(10.0, "exalted"),
+            priced(11.0, "exalted"),
+        ]);
+        assert!(baited.is_likely_price_fixed(|a, c| (c == "exalted").then_some(a)));
     }
 }

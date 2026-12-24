@@ -19,14 +19,14 @@ pub mod pseudo;
 pub mod query;
 
 pub use api::{
-    AccountStatus, CancelToken, Client, Error, Notice, Pricing, SearchOutcome, SearchProgress,
-    SearchResult,
+    AccountStatus, CancelToken, Client, Error, GroupedListing, Notice, Pricing, SearchOutcome,
+    SearchProgress, SearchResult,
 };
 pub use bulk::{
     BulkListing, BulkOffer, BulkOutcome, ExchangeQuery, ExchangeRequest, ExchangeSort,
     build_exchange_request, build_rate_request,
 };
-pub use ninja::{NinjaQuote, Poe2Overview, Poe2Rates};
+pub use ninja::{NinjaQuote, Poe2Overview, Poe2Rates, short_currency_label};
 pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
     FilterOption, Filters, ListingAge, ListingStatus, PriceCurrency, PropertyChoice, PropertyKind,

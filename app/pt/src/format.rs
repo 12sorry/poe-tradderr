@@ -1,6 +1,7 @@
 //! Pure text formatting and filter-bound helpers for the overlay panel and CLI.
 
-use pt_trade::SearchOutcome;
+use pt_data::Game;
+use pt_trade::{PriceCurrency, SearchOutcome, short_currency_label};
 
 use crate::cache::MarketRate;
 use crate::lang::Lang;
@@ -82,11 +83,133 @@ pub(crate) fn shorten(text: &str, limit: usize) -> String {
     short
 }
 
+/// Smart headline price matching EE2's `autoCurrency` plus price-fix outlier guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeadlinePrice {
+    pub(crate) primary: String,
+    pub(crate) original: Option<String>,
+    pub(crate) warning: Option<String>,
+}
+
+/// Formats an amount already expressed in `target` currency, promoting values near or above
+/// 1 divine (≥ 0.94 div) to `divine` when `auto_divine` is enabled (matching EE2 `autoCurrency`).
+pub(crate) fn format_auto_price(
+    amount_in_target: f64,
+    target: &str,
+    auto_divine: bool,
+    rate: Option<&MarketRate>,
+    prefix: &str,
+) -> (String, Option<String>) {
+    if auto_divine
+        && target != "divine"
+        && let Some(rate) = rate
+        && rate.is_valid()
+        && let Some(per_divine) = rate.convert(1.0, "divine", target)
+        && per_divine > 0.0
+    {
+        let divines = amount_in_target / per_divine;
+        if divines >= 0.94 {
+            let display_div = if divines <= 1.06 {
+                String::from("1")
+            } else {
+                price_amount_text(divines)
+            };
+            return (
+                format!("{prefix}{display_div} divine"),
+                Some(format!("~{} {target}", price_amount_text(amount_in_target))),
+            );
+        }
+    }
+    (
+        format!("{prefix}{} {target}", price_amount_text(amount_in_target)),
+        None,
+    )
+}
+
+/// Builds the headline price block: uses EE2 `autoCurrency` on the cheapest active listing, or
+/// promotes the median when an extreme outlier / non-standard currency flood looks price-fixed.
+pub(crate) fn headline_price(
+    lang: &Lang,
+    outcome: &SearchOutcome,
+    rate: Option<&MarketRate>,
+    currency: PriceCurrency,
+    game: Game,
+) -> Option<HeadlinePrice> {
+    let target = currency.primary_unit(game);
+    let auto_divine = matches!(
+        currency,
+        PriceCurrency::ExaltedDivine | PriceCurrency::ChaosDivine
+    );
+    let active = outcome.active_listings();
+    let cheapest_listing = active
+        .iter()
+        .find(|l| l.amount.is_some() && l.currency.is_some())?;
+    let cheapest_formatted = format_listing_price(cheapest_listing, target, rate)?;
+
+    let valid_rate = rate.filter(|r| r.is_valid());
+    let price_fixed = outcome.is_likely_price_fixed(|amount, cur| {
+        valid_rate
+            .and_then(|r| r.convert(amount, cur, target))
+            .or_else(|| (cur == target).then_some(amount))
+    });
+
+    if price_fixed
+        && let Some(med) = valid_rate
+            .and_then(|r| outcome.median_converted(|amount, cur| r.convert(amount, cur, target)))
+            .or_else(|| {
+                outcome
+                    .median_price()
+                    .filter(|(_, cur)| *cur == target)
+                    .map(|(v, _)| v)
+            })
+    {
+        let (primary, original) = format_auto_price(med, target, auto_divine, valid_rate, "~");
+        let warning = Some(lang.f1("pt.price_fix_hint", &cheapest_formatted.0));
+        return Some(HeadlinePrice {
+            primary,
+            original,
+            warning,
+        });
+    }
+
+    if let Some(rate_ref) = valid_rate
+        && let Some(amount) = cheapest_listing.amount
+        && let Some(cur) = cheapest_listing.currency.as_deref()
+        && let Some(in_target) = rate_ref.convert(amount, cur, target)
+    {
+        let prefix = if cur == target { "" } else { "~" };
+        let (primary, auto_orig) =
+            format_auto_price(in_target, target, auto_divine, Some(rate_ref), prefix);
+        let original = if cur == "divine" && primary.ends_with(" divine") {
+            auto_orig
+        } else if cur != target {
+            Some(format!(
+                "{} {}",
+                price_amount_text(amount),
+                short_currency_label(cur)
+            ))
+        } else {
+            auto_orig
+        };
+        return Some(HeadlinePrice {
+            primary,
+            original,
+            warning: None,
+        });
+    }
+
+    Some(HeadlinePrice {
+        primary: cheapest_formatted.0,
+        original: cheapest_formatted.1,
+        warning: None,
+    })
+}
+
 /// The median line under the cheapest price, with unique seller count appended when known.
 pub(crate) fn median_with_sellers_text(
     lang: &Lang,
     outcome: &SearchOutcome,
-    rate: Option<MarketRate>,
+    rate: Option<&MarketRate>,
     target: &str,
 ) -> String {
     let median = median_text(lang, outcome, rate, target);
@@ -110,7 +233,7 @@ pub(crate) fn median_with_sellers_text(
 pub(crate) fn median_text(
     lang: &Lang,
     outcome: &SearchOutcome,
-    rate: Option<MarketRate>,
+    rate: Option<&MarketRate>,
     target: &str,
 ) -> String {
     if let Some(rate) = rate
@@ -133,7 +256,11 @@ pub(crate) fn median_text(
     }
 
     match outcome.median_price() {
-        Some((amount, currency)) => lang.f2("pt.median", price_amount_text(amount), currency),
+        Some((amount, currency)) => lang.f2(
+            "pt.median",
+            price_amount_text(amount),
+            short_currency_label(currency),
+        ),
         // Too few listings of one currency to say anything useful; the count line already tells the
         // player how thin the market is.
         None => String::new(),
@@ -145,20 +272,21 @@ pub(crate) fn median_text(
 pub(crate) fn format_listing_price(
     listing: &pt_trade::Pricing,
     target: &str,
-    rate: Option<MarketRate>,
+    rate: Option<&MarketRate>,
 ) -> Option<(String, Option<String>)> {
     let amount = listing.amount?;
-    let currency = listing.currency.as_deref()?;
-    if currency == target {
-        return Some((format!("{} {currency}", price_amount_text(amount)), None));
+    let raw_currency = listing.currency.as_deref()?;
+    let label = short_currency_label(raw_currency);
+    if raw_currency == target {
+        return Some((format!("{} {label}", price_amount_text(amount)), None));
     }
-    if let Some(converted) = rate.and_then(|rate| rate.convert(amount, currency, target)) {
+    if let Some(converted) = rate.and_then(|rate| rate.convert(amount, raw_currency, target)) {
         return Some((
             format!("~{} {target}", price_amount_text(converted)),
-            Some(format!("{} {currency}", price_amount_text(amount))),
+            Some(format!("{} {label}", price_amount_text(amount))),
         ));
     }
-    Some((format!("{} {currency}", price_amount_text(amount)), None))
+    Some((format!("{} {label}", price_amount_text(amount)), None))
 }
 
 /// Formats a price amount, keeping extra precision for small converted fractions (e.g. `0.0055`).
@@ -231,6 +359,9 @@ mod tests {
             account: String::from("seller"),
             character: None,
             status: pt_trade::AccountStatus::Online,
+            is_instant_buyout: false,
+            gone: false,
+            in_demand: false,
             item_level: None,
             stack_size: None,
             corrupted: false,
@@ -257,22 +388,13 @@ mod tests {
             priced(2.0, "divine"),
             priced(1.0, "divine"),
         ]);
+        let r180 = MarketRate::Poe1(180.0);
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &mixed,
-                Some(MarketRate::Poe1(180.0)),
-                "chaos"
-            ),
+            median_text(&Lang::english(), &mixed, Some(&r180), "chaos"),
             "~180 chaos median (1 divine)"
         );
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &mixed,
-                Some(MarketRate::Poe1(180.0)),
-                "divine"
-            ),
+            median_text(&Lang::english(), &mixed, Some(&r180), "divine"),
             "~1 divine median"
         );
 
@@ -290,12 +412,7 @@ mod tests {
             "~2 divine median"
         );
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &divines,
-                Some(MarketRate::Poe1(180.0)),
-                "chaos"
-            ),
+            median_text(&Lang::english(), &divines, Some(&r180), "chaos"),
             "~360 chaos median (2 divine)"
         );
 
@@ -304,35 +421,20 @@ mod tests {
             priced(20.0, "chaos"),
             priced(1.0, "divine"),
         ]);
-        let rates = Poe2Rates {
+        let rates = MarketRate::Poe2(Poe2Rates {
             exalted_per_divine: 200.0,
             chaos_per_divine: 20.0,
-        };
+        });
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &poe2,
-                Some(MarketRate::Poe2(rates)),
-                "exalted"
-            ),
+            median_text(&Lang::english(), &poe2, Some(&rates), "exalted"),
             "~200 exalted median (1 divine)"
         );
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &poe2,
-                Some(MarketRate::Poe2(rates)),
-                "chaos"
-            ),
+            median_text(&Lang::english(), &poe2, Some(&rates), "chaos"),
             "~20 chaos median (1 divine)"
         );
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &poe2,
-                Some(MarketRate::Poe2(rates)),
-                "divine"
-            ),
+            median_text(&Lang::english(), &poe2, Some(&rates), "divine"),
             "~1 divine median"
         );
     }
@@ -344,15 +446,15 @@ mod tests {
             chaos_per_divine: 20.0,
         });
         assert_eq!(
-            format_listing_price(&priced(50.0, "exalted"), "exalted", Some(rates)),
+            format_listing_price(&priced(50.0, "exalted"), "exalted", Some(&rates)),
             Some((String::from("50 exalted"), None))
         );
         assert_eq!(
-            format_listing_price(&priced(2.0, "divine"), "exalted", Some(rates)),
+            format_listing_price(&priced(2.0, "divine"), "exalted", Some(&rates)),
             Some((String::from("~400 exalted"), Some(String::from("2 divine"))))
         );
         assert_eq!(
-            format_listing_price(&priced(10.0, "exalted"), "divine", Some(rates)),
+            format_listing_price(&priced(10.0, "exalted"), "divine", Some(&rates)),
             Some((
                 String::from("~0.05 divine"),
                 Some(String::from("10 exalted"))
@@ -363,7 +465,7 @@ mod tests {
             Some((String::from("2 divine"), None))
         );
         assert_eq!(
-            format_listing_price(&priced(1.0, "alch"), "exalted", Some(rates)),
+            format_listing_price(&priced(1.0, "alch"), "exalted", Some(&rates)),
             Some((String::from("1 alch"), None))
         );
     }
@@ -375,14 +477,12 @@ mod tests {
             priced(10.0, "chaos"),
             priced(12.0, "chaos"),
         ]);
+        let r180 = MarketRate::Poe1(180.0);
+        let r0 = MarketRate::Poe1(0.0);
+        let rnan = MarketRate::Poe1(f64::NAN);
         // Only two listings are in a currency the rate converts, which is not a market.
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &thin,
-                Some(MarketRate::Poe1(180.0)),
-                "chaos"
-            ),
+            median_text(&Lang::english(), &thin, Some(&r180), "chaos"),
             ""
         );
 
@@ -394,21 +494,11 @@ mod tests {
         ]);
         // A zero or nonsensical rate must not produce a division by zero or a fake median.
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &alchemy,
-                Some(MarketRate::Poe1(0.0)),
-                "chaos"
-            ),
+            median_text(&Lang::english(), &alchemy, Some(&r0), "chaos"),
             "~12 chaos median"
         );
         assert_eq!(
-            median_text(
-                &Lang::english(),
-                &alchemy,
-                Some(MarketRate::Poe1(f64::NAN)),
-                "chaos"
-            ),
+            median_text(&Lang::english(), &alchemy, Some(&rnan), "chaos"),
             "~12 chaos median"
         );
     }
@@ -443,5 +533,61 @@ mod tests {
         assert_eq!(stat_name("[T1] +72 to maximum Life"), "T1 Maximum Life");
         assert_eq!(stat_name("[T2] +40 к уклонению"), "T2 Уклонению");
         assert_eq!(stat_name("+35% to Fire Resistance"), "Fire Resistance");
+    }
+
+    #[test]
+    fn headline_price_uses_auto_currency_and_guards_price_fixing() {
+        let rates = MarketRate::Poe2(Poe2Rates {
+            exalted_per_divine: 290.0,
+            chaos_per_divine: 24.0,
+        });
+        let near_div = market(vec![
+            priced(285.0, "exalted"),
+            priced(290.0, "exalted"),
+            priced(300.0, "exalted"),
+        ]);
+        let h = headline_price(
+            &Lang::english(),
+            &near_div,
+            Some(&rates),
+            PriceCurrency::ExaltedDivine,
+            Game::Poe2,
+        )
+        .unwrap();
+        assert_eq!(h.primary, "1 divine");
+        assert_eq!(h.original.as_deref(), Some("~285 exalted"));
+        assert!(h.warning.is_none());
+
+        let exact_ex = headline_price(
+            &Lang::english(),
+            &near_div,
+            Some(&rates),
+            PriceCurrency::Exalted,
+            Game::Poe2,
+        )
+        .unwrap();
+        assert_eq!(exact_ex.primary, "285 exalted");
+
+        let baited = market(vec![
+            priced(3.0, "exalted"),
+            priced(9.0, "exalted"),
+            priced(10.0, "exalted"),
+            priced(10.0, "exalted"),
+            priced(10.0, "exalted"),
+        ]);
+        let b = headline_price(
+            &Lang::english(),
+            &baited,
+            Some(&rates),
+            PriceCurrency::ExaltedDivine,
+            Game::Poe2,
+        )
+        .unwrap();
+        assert_eq!(b.primary, "~10 exalted");
+        assert!(
+            b.warning.as_deref().unwrap_or("").contains("price-fix"),
+            "expected price-fix warning: {:?}",
+            b.warning
+        );
     }
 }

@@ -107,6 +107,44 @@ impl Poe2Overview {
         self.quotes_by_name.get(ref_name)
     }
 
+    /// Converts `amount` between any currencies known to this `poe.ninja` overview (including
+    /// `exalted`, `chaos`, `divine`, `annul`, `regal`, `alch`, `greater-exalted-orb`, etc.).
+    pub fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
+        if !amount.is_finite() {
+            return None;
+        }
+        let from_id = normalize_currency_id(from);
+        let to_id = normalize_currency_id(to);
+        if from_id == to_id {
+            return Some(amount);
+        }
+        if let Some(converted) = self.rates.convert(amount, from_id, to_id) {
+            return Some(converted);
+        }
+        let divines = if from_id == "divine" {
+            amount
+        } else if let Some(d) = self.rates.convert(amount, from_id, "divine") {
+            d
+        } else {
+            let quote = self.quotes_by_id.get(from_id)?;
+            if !quote.divine.is_finite() || quote.divine <= 0.0 {
+                return None;
+            }
+            amount * quote.divine
+        };
+        if to_id == "divine" {
+            return Some(divines);
+        }
+        if let Some(converted) = self.rates.convert(divines, "divine", to_id) {
+            return Some(converted);
+        }
+        let target = self.quotes_by_id.get(to_id)?;
+        if !target.divine.is_finite() || target.divine <= 0.0 {
+            return None;
+        }
+        Some(divines / target.divine)
+    }
+
     /// Parses the JSON body of `/poe2/api/economy/exchange/current/overview`.
     pub fn parse_json(
         league: &str,
@@ -283,6 +321,33 @@ pub fn overview_type_for(item: &Item) -> Option<&'static str> {
     } else {
         "Currency"
     })
+}
+
+fn normalize_currency_id(currency: &str) -> &str {
+    match currency {
+        "exalt" | "ex" => "exalted",
+        "div" => "divine",
+        "c" => "chaos",
+        "alchemy" => "alch",
+        other => other,
+    }
+}
+
+/// Concise display label for verbose PoE 2 currency ids (matching EE2 `CONVERT_CURRENCY`).
+pub fn short_currency_label(currency: &str) -> &str {
+    match currency {
+        "greater-orb-of-transmutation" => "G. transmute",
+        "perfect-orb-of-transmutation" => "P. transmute",
+        "greater-orb-of-augmentation" => "G. aug",
+        "perfect-orb-of-augmentation" => "P. aug",
+        "greater-chaos-orb" => "G. chaos",
+        "perfect-chaos-orb" => "P. chaos",
+        "greater-regal-orb" => "G. regal",
+        "perfect-regal-orb" => "P. regal",
+        "greater-exalted-orb" => "G. exalted",
+        "perfect-exalted-orb" => "P. exalted",
+        other => other,
+    }
 }
 
 /// Matches the slug format returned by `/poe2/api/data/index-state`.
@@ -498,5 +563,19 @@ mod tests {
             overview_type_for(&dummy_item(Game::Poe2, None, "Omen", "Omen of Whittling")),
             Some("Ritual")
         );
+    }
+
+    #[test]
+    fn overview_converts_secondary_currencies_and_shortens_labels() {
+        let overview =
+            Poe2Overview::parse_json("Conquerors of Wraeclast", "Currency", SAMPLE).unwrap();
+        // alch is 0.005 div = 1.25 ex at 250 ex/div
+        let ex = overview.convert(2.0, "alch", "exalted").unwrap();
+        assert!((ex - 2.5).abs() < 1e-6);
+        let div = overview.convert(250.0, "exalt", "div").unwrap();
+        assert!((div - 1.0).abs() < 1e-6);
+        assert_eq!(overview.convert(1.0, "unknown-orb", "exalted"), None);
+        assert_eq!(short_currency_label("greater-exalted-orb"), "G. exalted");
+        assert_eq!(short_currency_label("exalted"), "exalted");
     }
 }

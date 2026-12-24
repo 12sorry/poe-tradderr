@@ -5,6 +5,7 @@
 
 mod cache;
 mod cli;
+mod compositor;
 mod config;
 mod format;
 mod instance;
@@ -38,6 +39,7 @@ use pt_trade::{
 
 use cache::game_data;
 use cli::{Preview, preview_item, run_headless, run_parse, run_price};
+use compositor::CompositorWindow;
 use format::{bound, bound_text, loosened, sentence_case};
 use lang::Lang;
 use workers::{
@@ -57,8 +59,8 @@ const POE_SIDEBAR_RATIO: f64 = 986.0 / 1600.0;
 pub(crate) const PADDING: i32 = 12;
 /// The gap between the panel's blocks.
 pub(crate) const SPACING: i32 = 8;
-/// A price check shows the cheapest few; the browser link is the way to see the rest.
-pub(crate) const LISTINGS_SHOWN: usize = 5;
+/// A price check shows the cheapest few deduplicated listings; the browser link shows the rest.
+pub(crate) const LISTINGS_SHOWN: usize = 8;
 /// The exchange has two currency buckets (divine and chaos); each shows this many offers.
 pub(crate) const BULK_LISTINGS_SHOWN: usize = 4;
 /// How long a filter edit (bound typing or checkbox toggle) waits before sending a search.
@@ -70,22 +72,43 @@ pub(crate) const WATCHDOG_SECS: u64 = 3;
 ///
 /// Opening a surface on show and destroying it on hide (P1-6) prevents an invisible overlay from
 /// interfering with direct scanout/VRR or swallowing clicks on the game (P0-2).
-fn panel_shell_settings(
-    width: i32,
-    anchor: Anchor,
-    margin: Margin,
-    output_option: OutputOption,
-) -> NewLayerShellSettings {
+fn panel_shell_settings(layout: PanelLayout, output_option: OutputOption) -> NewLayerShellSettings {
+    let keyboard_interactivity = if std::env::var_os("PT_KEYBOARD_NONE").is_some() {
+        KeyboardInteractivity::None
+    } else {
+        KeyboardInteractivity::OnDemand
+    };
+    let size = match layout.height {
+        Some(height) => LayerSize::px(layout.width as u32, height as u32),
+        None => LayerSize::fill_height(layout.width as u32),
+    };
     NewLayerShellSettings {
-        size: LayerSize::fill_height(width as u32),
+        size,
         layer: Layer::Overlay,
-        anchor,
-        // `0` respects compositor top bars instead of drawing behind/over them.
-        exclusive_zone: Some(0),
-        margin: Some(margin),
-        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+        anchor: layout.anchor,
+        // `0` respects compositor top bars; `-1` uses output-relative coordinates when docking to
+        // a compositor-positioned window whose `(x, y)` already includes the bar offset.
+        exclusive_zone: Some(layout.exclusive_zone),
+        margin: Some(layout.margin),
+        keyboard_interactivity,
         output_option,
         namespace: Some(App::namespace()),
+        ..NewLayerShellSettings::default()
+    }
+}
+
+/// Invisible 1×1 background surface opened once at startup and closed as soon as Wayland maps it,
+/// so `iced_wgpu` initializes Vulkan/EGL and font atlases before the user's first hotkey press.
+/// Because `ExWlSettings::default().keep_compositor_alive == true`, the GPU context stays warm.
+fn warmup_shell_settings() -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: LayerSize::px(1, 1),
+        layer: Layer::Background,
+        anchor: Anchor::Top | Anchor::Left,
+        exclusive_zone: Some(-1),
+        keyboard_interactivity: KeyboardInteractivity::None,
+        output_option: OutputOption::Active,
+        namespace: Some(format!("{}-warmup", App::namespace())),
         ..NewLayerShellSettings::default()
     }
 }
@@ -94,8 +117,12 @@ fn panel_shell_settings(
 pub(crate) struct OutputMetrics {
     pub(crate) id: u32,
     pub(crate) name: Option<String>,
+    pub(crate) logical_x: i32,
+    pub(crate) logical_y: i32,
     pub(crate) logical_width: i32,
     pub(crate) logical_height: i32,
+    pub(crate) physical_width: i32,
+    pub(crate) physical_height: i32,
     pub(crate) scale_factor: f64,
 }
 
@@ -130,20 +157,96 @@ fn output_metrics_from(output: &ExWlOutputInfo) -> Option<OutputMetrics> {
             }
         })
         .unwrap_or(fallback_scale);
+    let (logical_x, logical_y) = info.logical_position.unwrap_or(info.location);
+    let (physical_width, physical_height) = current_mode.unwrap_or_else(|| {
+        (
+            (f64::from(logical_width) * scale_factor).round() as i32,
+            (f64::from(logical_height) * scale_factor).round() as i32,
+        )
+    });
     Some(OutputMetrics {
         id: info.id,
         name: info.name.clone(),
+        logical_x,
+        logical_y,
         logical_width,
         logical_height,
+        physical_width,
+        physical_height,
         scale_factor,
     })
+}
+
+fn rect_overlap_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+    let (ax, ay, aw, ah) = a;
+    let (bx, by, bw, bh) = b;
+    let x0 = i64::from(ax).max(i64::from(bx));
+    let y0 = i64::from(ay).max(i64::from(by));
+    let x1 = (i64::from(ax) + i64::from(aw)).min(i64::from(bx) + i64::from(bw));
+    let y1 = (i64::from(ay) + i64::from(ah)).min(i64::from(by) + i64::from(bh));
+    if x1 > x0 && y1 > y0 {
+        (x1 - x0) * (y1 - y0)
+    } else {
+        0
+    }
+}
+
+/// Picks the Wayland output holding the largest area of the X11 game window.
+fn output_for_game(outputs: &[OutputMetrics], game: WindowGeometry) -> Option<&OutputMetrics> {
+    if outputs.is_empty() || game.width == 0 || game.height == 0 {
+        return None;
+    }
+    let game_rect = (
+        game.x,
+        game.y,
+        i32::try_from(game.width).unwrap_or(i32::MAX),
+        i32::try_from(game.height).unwrap_or(i32::MAX),
+    );
+    let best_phys = outputs
+        .iter()
+        .map(|o| {
+            (
+                o,
+                rect_overlap_area(
+                    game_rect,
+                    (
+                        o.logical_x,
+                        o.logical_y,
+                        o.physical_width,
+                        o.physical_height,
+                    ),
+                ),
+            )
+        })
+        .filter(|(_, area)| *area > 0)
+        .max_by_key(|(_, area)| *area)
+        .map(|(o, _)| o);
+    if best_phys.is_some() {
+        return best_phys;
+    }
+    outputs
+        .iter()
+        .map(|o| {
+            (
+                o,
+                rect_overlap_area(
+                    game_rect,
+                    (o.logical_x, o.logical_y, o.logical_width, o.logical_height),
+                ),
+            )
+        })
+        .filter(|(_, area)| *area > 0)
+        .max_by_key(|(_, area)| *area)
+        .map(|(o, _)| o)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PanelLayout {
     width: i32,
+    height: Option<i32>,
     anchor: Anchor,
     margin: Margin,
+    exclusive_zone: i32,
 }
 
 fn compute_panel_layout(
@@ -151,6 +254,7 @@ fn compute_panel_layout(
     pointer: Option<ScreenSide>,
     output: Option<(i32, i32, f64)>,
     game: Option<WindowGeometry>,
+    compositor: Option<&CompositorWindow>,
 ) -> PanelLayout {
     let (out_w, out_h, scale) = output.unwrap_or((1920, 1080, 1.0));
     let scale = if scale.is_finite() && scale > 0.25 {
@@ -158,9 +262,98 @@ fn compute_panel_layout(
     } else {
         1.0
     };
+
+    // Case A: compositor reports exact logical placement (e.g. floating/windowed game under niri).
+    if let Some(cw) = compositor
+        && let (Some(wx), Some(wy)) = (cw.x, cw.y)
+        && cw.width >= 320
+        && cw.height >= 240
+    {
+        let left = wx.clamp(0, (out_w - 320).max(0));
+        let top = wy.clamp(0, (out_h - 240).max(0));
+        let right_edge = (wx + cw.width).clamp(left + 320, out_w);
+        let bottom_edge = (wy + cw.height).clamp(top + 240, out_h);
+        let vis_w = right_edge - left;
+        let vis_h = bottom_edge - top;
+
+        let width = target_panel_width(vis_w);
+        let right_gap = (out_w - right_edge).max(0);
+        let left_gap = left.max(0);
+        let raw_sidebar = (f64::from(vis_h) * POE_SIDEBAR_RATIO).round() as i32;
+
+        let (anchor, margin) = match panel_anchor {
+            config::PanelAnchor::Inventory => (
+                Anchor::Top | Anchor::Right,
+                Margin {
+                    top,
+                    right: (right_gap + raw_sidebar)
+                        .clamp(right_gap, (out_w - width - left_gap).max(right_gap)),
+                    bottom: 0,
+                    left: 0,
+                },
+            ),
+            config::PanelAnchor::Auto => match pointer {
+                Some(ScreenSide::Left) => (
+                    Anchor::Top | Anchor::Left,
+                    Margin {
+                        top,
+                        right: 0,
+                        bottom: 0,
+                        left: (left_gap + raw_sidebar)
+                            .clamp(left_gap, (out_w - width - right_gap).max(left_gap)),
+                    },
+                ),
+                Some(ScreenSide::Right) | None => (
+                    Anchor::Top | Anchor::Right,
+                    Margin {
+                        top,
+                        right: (right_gap + raw_sidebar)
+                            .clamp(right_gap, (out_w - width - left_gap).max(right_gap)),
+                        bottom: 0,
+                        left: 0,
+                    },
+                ),
+            },
+            config::PanelAnchor::Left => (
+                Anchor::Top | Anchor::Left,
+                Margin {
+                    top,
+                    right: 0,
+                    bottom: 0,
+                    left: left_gap + PANEL_MARGIN,
+                },
+            ),
+            config::PanelAnchor::Right => (
+                Anchor::Top | Anchor::Right,
+                Margin {
+                    top,
+                    right: right_gap + PANEL_MARGIN,
+                    bottom: 0,
+                    left: 0,
+                },
+            ),
+        };
+
+        return PanelLayout {
+            width,
+            height: Some(vis_h),
+            anchor,
+            margin,
+            exclusive_zone: -1,
+        };
+    }
+
+    // Case B: unpositioned window (tiled/fullscreen or compositor without window-position IPC).
     let (mut avail_w, mut avail_h) = (out_w, out_h);
     let mut game_w = out_w;
-    if let Some(geom) = game
+    if let Some(cw) = compositor
+        && cw.width >= 320
+        && cw.height >= 240
+    {
+        game_w = cw.width;
+        avail_w = out_w.min(cw.width).max(360);
+        avail_h = out_h.min(cw.height).max(300);
+    } else if let Some(geom) = game
         && geom.width >= 320
         && geom.height >= 240
     {
@@ -180,14 +373,28 @@ fn compute_panel_layout(
     let max_sidebar = (out_w - width - PANEL_MARGIN).max(PANEL_MARGIN);
     let sidebar_margin = (edge_inset + raw_sidebar).clamp(PANEL_MARGIN, max_sidebar);
 
-    let vert = Anchor::Top | Anchor::Bottom;
+    let (vert, height, top_margin, bottom_margin) = if avail_h < out_h - 64 {
+        (
+            Anchor::Top,
+            Some(avail_h),
+            ((out_h - avail_h) / 2).max(PANEL_MARGIN),
+            0,
+        )
+    } else {
+        (
+            Anchor::Top | Anchor::Bottom,
+            None,
+            PANEL_MARGIN,
+            PANEL_MARGIN,
+        )
+    };
     let (anchor, margin) = match panel_anchor {
         config::PanelAnchor::Inventory => (
             vert | Anchor::Right,
             Margin {
-                top: PANEL_MARGIN,
+                top: top_margin,
                 right: sidebar_margin,
-                bottom: PANEL_MARGIN,
+                bottom: bottom_margin,
                 left: PANEL_MARGIN,
             },
         ),
@@ -195,18 +402,18 @@ fn compute_panel_layout(
             Some(ScreenSide::Left) => (
                 vert | Anchor::Left,
                 Margin {
-                    top: PANEL_MARGIN,
+                    top: top_margin,
                     right: PANEL_MARGIN,
-                    bottom: PANEL_MARGIN,
+                    bottom: bottom_margin,
                     left: sidebar_margin,
                 },
             ),
             Some(ScreenSide::Right) | None => (
                 vert | Anchor::Right,
                 Margin {
-                    top: PANEL_MARGIN,
+                    top: top_margin,
                     right: sidebar_margin,
-                    bottom: PANEL_MARGIN,
+                    bottom: bottom_margin,
                     left: PANEL_MARGIN,
                 },
             ),
@@ -214,18 +421,18 @@ fn compute_panel_layout(
         config::PanelAnchor::Left => (
             vert | Anchor::Left,
             Margin {
-                top: PANEL_MARGIN,
+                top: top_margin,
                 right: PANEL_MARGIN,
-                bottom: PANEL_MARGIN,
+                bottom: bottom_margin,
                 left: PANEL_MARGIN,
             },
         ),
         config::PanelAnchor::Right => (
             vert | Anchor::Right,
             Margin {
-                top: PANEL_MARGIN,
+                top: top_margin,
                 right: PANEL_MARGIN,
-                bottom: PANEL_MARGIN,
+                bottom: bottom_margin,
                 left: PANEL_MARGIN,
             },
         ),
@@ -233,8 +440,10 @@ fn compute_panel_layout(
 
     PanelLayout {
         width,
+        height,
         anchor,
         margin,
+        exclusive_zone: 0,
     }
 }
 
@@ -261,6 +470,7 @@ pub(crate) struct CaptureResult {
     pub(crate) item: CapturedItem,
     pub(crate) parsed: Result<Item, String>,
     pub(crate) hold_still_down: bool,
+    pub(crate) compositor_window: Option<CompositorWindow>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -271,6 +481,8 @@ fn main() -> anyhow::Result<()> {
         Some("--status" | "--capture-once") => return run_headless(&args),
         Some("--parse") => return run_parse(&args),
         Some("--price") => return run_price(&args, &config),
+        Some("--doctor") => return cli::run_doctor(&args, &config, &config_warnings),
+        Some("--ctl") => return cli::run_ctl(&args),
         Some("--preview") => preview = Some(preview_item(&args)?),
         Some(other) => anyhow::bail!("unknown argument {other:?}"),
         None => {}
@@ -371,6 +583,8 @@ pub(crate) struct App {
     active_cancel: Option<CancelToken>,
     /// PoE 2 filter toggle: `securable` (instant buyout only) vs `available` (instant + online).
     pub(crate) instant_buyout: bool,
+    /// When `true`, search the exact item base type (`type`) instead of relaxing to its category.
+    pub(crate) exact_base: bool,
     /// Optional listing freshness cap (`trade_filters.filters.indexed`).
     pub(crate) listing_age: ListingAge,
     /// Active buyout price currency filter and primary display currency.
@@ -391,8 +605,18 @@ pub(crate) struct App {
     capture_when_connected: bool,
     /// The active layer surface id while the panel is open, or `None` when hidden/destroyed (P1-6).
     window_id: Option<iced::window::Id>,
+    /// One-shot invisible startup surface used to pre-initialize `wgpu` before the first show.
+    warmup_window_id: Option<iced::window::Id>,
+    /// Monotonically incremented whenever a capture starts, is superseded, or is cancelled.
+    capture_gen: u64,
+    /// Latest hotkey capture requested while another capture was already in flight.
+    pending_capture: Option<(Option<u32>, Option<Combo>)>,
     /// Logical width the surface is currently sized to.
     pub(crate) panel_width: i32,
+    /// Fixed logical height currently applied to the surface, or `None` when stretching vertically.
+    applied_height: Option<i32>,
+    /// Exclusive zone currently applied to the open layer surface (`0` or `-1`).
+    applied_exclusive_zone: i32,
     /// Horizontal half of the game window holding the cursor on the last capture (`Auto` mode).
     last_pointer_side: Option<ScreenSide>,
     /// Anchor currently applied to the open layer surface.
@@ -405,6 +629,8 @@ pub(crate) struct App {
     active_output_id: Option<u32>,
     /// Latest X11 geometry of the game window (refreshed on connect, capture, and watchdog ticks).
     game_geometry: Option<WindowGeometry>,
+    /// Latest Wayland compositor window placement (e.g. `niri` floating coordinates + output).
+    compositor_window: Option<CompositorWindow>,
     /// Broadcast receiver for Wayland output additions, updates, and removals.
     shell_events: ShellReceiver,
     /// Whether this is the overlay (`true`) and not a `--preview` workbench. A preview runs next to
@@ -492,7 +718,9 @@ pub(crate) enum Message {
     Refresh,
     Capture,
     CopyCaptured,
-    Captured(Result<CaptureResult, String>),
+    Captured(u64, Result<CaptureResult, String>),
+    /// A layer surface finished opening on the compositor (used to close the startup warmup surface).
+    WindowOpened(iced::window::Id),
     /// The compositor or app closed the panel layer surface.
     WindowClosed(iced::window::Id),
     /// The global hotkey listener registered successfully or reported an error.
@@ -502,7 +730,7 @@ pub(crate) enum Message {
     /// the window once it is (the game may be restarted, or XWayland may come back).
     Watchdog,
     /// Latest game window geometry returned by the watchdog probe (`None` if the game is gone).
-    HostChecked(Option<WindowGeometry>),
+    HostChecked((Option<WindowGeometry>, Option<CompositorWindow>)),
     /// A Wayland monitor was added or changed resolution / scale.
     OutputUpdated(OutputMetrics),
     /// The active panel surface moved onto `OutputMetrics`.
@@ -511,7 +739,7 @@ pub(crate) enum Message {
     OutputRemoved(u32),
     /// The host found the game (or did not); the connection runs off the UI thread because
     /// scanning every X window can take a while on a busy server.
-    Connected(Result<Arc<Host>, String>),
+    Connected(Result<(Arc<Host>, Option<CompositorWindow>), String>),
     /// The item text was written to the clipboard by a worker.
     Copied,
     /// A search finished; the number is the capture it belongs to.
@@ -534,6 +762,8 @@ pub(crate) enum Message {
     ToggleFilters,
     /// Switches PoE 2 searches between `available` and `securable` (instant buyout only).
     ToggleInstantBuyout,
+    /// Switches craftable searches between category-relaxed (EE2 default) and exact base type.
+    ToggleExactBase,
     /// Cycles the listing freshness filter (`Any -> 1d -> 3d -> 1w -> Any`).
     CycleListingAge,
     /// Cycles the buyout price / display currency filter for the current game.
@@ -579,6 +809,7 @@ pub(crate) enum Message {
     SettingsAnchorChanged(config::PanelAnchor),
     SettingsOutputChanged(String),
     SettingsRestoreClipboardChanged(bool),
+    Control(instance::ControlCommand, instance::ControlReply),
     Quit,
 }
 
@@ -610,7 +841,7 @@ impl App {
         } else {
             None
         };
-        let initial_layout = compute_panel_layout(config.panel.anchor, None, None, None);
+        let initial_layout = compute_panel_layout(config.panel.anchor, None, None, None, None);
         let (notice, notice_is_error) = if config_warnings.is_empty() {
             (None, false)
         } else {
@@ -629,13 +860,14 @@ impl App {
             client,
             filters: Vec::new(),
             pseudo: Vec::new(),
-            filters_open: false,
+            filters_open: true,
             filter_revision: 0,
             trade: TradeState::Idle,
             searching: false,
             search: 0,
             active_cancel: None,
             instant_buyout: config.poe2_instant_buyout,
+            exact_base: false,
             listing_age: config.listing_age,
             price_currency: config.currency_for(initial_game),
             pending_trigger_keysym: None,
@@ -647,13 +879,19 @@ impl App {
             connecting: false,
             capture_when_connected: false,
             window_id: None,
+            warmup_window_id: None,
+            capture_gen: 0,
+            pending_capture: None,
             panel_width: initial_layout.width,
+            applied_height: initial_layout.height,
+            applied_exclusive_zone: initial_layout.exclusive_zone,
             last_pointer_side: None,
             applied_anchor: initial_layout.anchor,
             applied_margin: initial_layout.margin,
             outputs: Vec::new(),
             active_output_id: None,
             game_geometry: None,
+            compositor_window: None,
             shell_events,
             live: preview.is_none(),
             reveal_after_capture: false,
@@ -675,12 +913,19 @@ impl App {
             app.filters = filter_rows(&preview.item, stats, &pseudo, &app.lang);
             app.pseudo = pseudo;
             app.parsed = Some(Ok(preview.item));
-            // The layout workbench: `--preview` with this set opens the editor without a click, so
-            // the expanded panel can be screenshotted.
-            app.filters_open = std::env::var_os("PT_FILTERS_OPEN").is_some();
+            // The layout workbench: filters start open unless `PT_FILTERS_OPEN=0` is set explicitly.
+            app.filters_open = std::env::var("PT_FILTERS_OPEN")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            app.compositor_window = compositor::query_game_window();
             tasks.push(app.start_search());
             tasks.push(app.show());
         } else {
+            if std::env::var_os("PT_NO_WARMUP").is_none() {
+                let (id, warmup_task) = Message::layershell_open(warmup_shell_settings());
+                app.warmup_window_id = Some(id);
+                tasks.push(warmup_task);
+            }
             tasks.push(app.connect());
         }
         (app, Task::batch(tasks))
@@ -720,17 +965,21 @@ impl App {
             _ => None,
         });
 
-        let hotkeys = match &self.display {
-            Some(display) => Subscription::run_with(
-                (
-                    display.clone(),
-                    self.config.hotkey,
-                    self.config.lock_hotkey,
-                    self.config.settings_hotkey,
+        let hotkeys = if std::env::var_os("PT_NO_HOTKEYS").is_some() {
+            Subscription::none()
+        } else {
+            match &self.display {
+                Some(display) => Subscription::run_with(
+                    (
+                        display.clone(),
+                        self.config.hotkey,
+                        self.config.lock_hotkey,
+                        self.config.settings_hotkey,
+                    ),
+                    hotkey_stream,
                 ),
-                hotkey_stream,
-            ),
-            None => Subscription::none(),
+                None => Subscription::none(),
+            }
         };
 
         // Without the game there is nothing to watch, but there is something to wait for: a
@@ -754,13 +1003,20 @@ impl App {
             _ => None,
         });
 
+        let tray_sub = if std::env::var_os("PT_NO_TRAY").is_some() {
+            Subscription::none()
+        } else {
+            tray::subscription()
+        };
+
         Subscription::batch([
-            tray::subscription(),
+            tray_sub,
             keys,
             hotkeys,
             watchdog,
             shell,
             instance::subscription(),
+            iced::window::open_events().map(Message::WindowOpened),
             iced::window::close_events().map(Message::WindowClosed),
         ])
     }
@@ -890,6 +1146,7 @@ impl App {
             status,
             max_age: self.listing_age,
             price_currency: Some(self.price_currency),
+            exact_base: self.exact_base,
         };
         let league_override = self.config.league_override(item.game).map(str::to_owned);
         let (search, cancel) = self.next_search();
@@ -956,8 +1213,12 @@ impl App {
             return Task::none();
         };
         if self.busy {
+            self.capture_gen += 1;
+            self.pending_capture = Some((trigger_keysym, hold_combo));
             return Task::none();
         }
+        self.capture_gen += 1;
+        let capture_gen = self.capture_gen;
         self.busy = true;
         self.capture_error = None;
         self.notice = None;
@@ -969,10 +1230,9 @@ impl App {
             trigger_keysym,
         };
         let ui_lang = self.lang.clone();
-        Task::perform(
-            capture(host, options, hold_combo, ui_lang),
-            Message::Captured,
-        )
+        Task::perform(capture(host, options, hold_combo, ui_lang), move |res| {
+            Message::Captured(capture_gen, res)
+        })
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1012,9 +1272,20 @@ impl App {
                 }
                 Task::none()
             }
+            Message::WindowOpened(id) => {
+                if self.warmup_window_id == Some(id) {
+                    self.warmup_window_id = None;
+                    return Task::done(Message::RemoveWindow(id));
+                }
+                Task::none()
+            }
             Message::WindowClosed(id) => {
+                if self.warmup_window_id == Some(id) {
+                    self.warmup_window_id = None;
+                }
                 if self.window_id == Some(id) {
                     self.window_id = None;
+                    self.active_output_id = None;
                     self.settings_open = false;
                     self.hide_after_settings = false;
                 }
@@ -1125,6 +1396,11 @@ impl App {
                 self.instant_buyout = !self.instant_buyout;
                 self.start_search()
             }
+            Message::ToggleExactBase => {
+                self.quick_mode = None;
+                self.exact_base = !self.exact_base;
+                self.start_search()
+            }
             Message::CycleListingAge => {
                 self.quick_mode = None;
                 self.listing_age = self.listing_age.next_preset();
@@ -1145,6 +1421,13 @@ impl App {
                     return self.open_settings();
                 }
                 let is_pin = combo == self.config.lock_hotkey;
+                if !is_pin
+                    && self.quick_mode == Some(combo)
+                    && (self.busy || self.is_visible() || self.reveal_after_capture)
+                {
+                    tracing::debug!(?combo, "ignoring duplicate quick-mode hold press");
+                    return Task::none();
+                }
                 let hold_combo = (!is_pin).then_some(combo);
                 self.quick_mode = hold_combo;
                 tracing::info!(
@@ -1173,6 +1456,8 @@ impl App {
                     tracing::debug!(?combo, "closing quick-mode panel on key release");
                     self.quick_mode = None;
                     self.reveal_after_capture = false;
+                    self.capture_gen += 1;
+                    self.pending_capture = None;
                     self.cancel_search();
                     return self.hide();
                 }
@@ -1189,6 +1474,8 @@ impl App {
                     );
                     self.quick_mode = None;
                     self.reveal_after_capture = false;
+                    self.capture_gen += 1;
+                    self.pending_capture = None;
                     self.cancel_search();
                     return self.hide();
                 }
@@ -1214,7 +1501,7 @@ impl App {
             Message::Connected(result) => {
                 self.connecting = false;
                 match result {
-                    Ok(host) => {
+                    Ok((host, compositor_window)) => {
                         self.display = Some(host.display().to_owned());
                         if let Some(kind) = host.game_kind() {
                             let new_game = host_game_to_data(kind);
@@ -1224,6 +1511,7 @@ impl App {
                             }
                         }
                         self.game_geometry = host.game_geometry();
+                        self.compositor_window = compositor_window;
                         self.connection_error = None;
                         // This message is the only owner of the connection.
                         let host =
@@ -1241,29 +1529,49 @@ impl App {
                         }
                         self.connection_error = Some(error);
                         self.host = None;
+                        self.compositor_window = None;
                         self.refresh_tray_status();
                     }
                 }
+                let relayout_task = self.relayout();
                 if self.capture_when_connected {
                     self.capture_when_connected = false;
                     let trigger = self.pending_trigger_keysym.take();
                     if self.host.is_some() {
                         let hold = self.quick_mode;
-                        return self.start_capture(trigger, hold);
+                        return Task::batch([relayout_task, self.start_capture(trigger, hold)]);
                     }
                 }
                 if self.host.is_some() {
                     let game = self.game;
                     let league_override = self.config.league_override(game).map(str::to_owned);
-                    return Task::perform(
-                        warm_caches(self.client.clone(), game, league_override),
-                        |()| Message::Warmed,
-                    );
+                    let preferred_lang = lang::forced().or_else(|| self.config.language.clone());
+                    return Task::batch([
+                        relayout_task,
+                        Task::perform(
+                            warm_caches(self.client.clone(), game, league_override, preferred_lang),
+                            |()| Message::Warmed,
+                        ),
+                    ]);
                 }
-                Task::none()
+                relayout_task
             }
-            Message::Captured(result) => {
+            Message::Captured(capture_gen, result) => {
                 self.busy = false;
+                if let Some((trig, hold)) = self.pending_capture.take() {
+                    if hold.is_none() || self.quick_mode == hold {
+                        return self.start_capture(trig, hold);
+                    }
+                    return Task::none();
+                }
+                if capture_gen != self.capture_gen {
+                    tracing::debug!(
+                        capture_gen,
+                        current = self.capture_gen,
+                        "discarding stale capture result"
+                    );
+                    return Task::none();
+                }
                 let reveal = std::mem::take(&mut self.reveal_after_capture);
                 match result {
                     Ok(captured) => {
@@ -1286,6 +1594,7 @@ impl App {
                             self.price_currency = self.config.currency_for(game);
                         }
                         self.game_geometry = Some(captured.item.game_geometry);
+                        self.compositor_window = captured.compositor_window;
                         self.last_pointer_side = captured.item.pointer_side;
                         self.refresh_tray_status();
                         let language = captured.item.language;
@@ -1310,8 +1619,9 @@ impl App {
                             let (stats, pseudo) = pt_trade::default_choices(item, &data);
                             self.filters = filter_rows(item, stats, &pseudo, &self.lang);
                             self.pseudo = pseudo;
-                            // A new item starts with the filters as the site would search them.
-                            self.filters_open = false;
+                            // A new item starts with the filters open (matching EE2).
+                            self.filters_open = true;
+                            self.exact_base = false;
                             // Clear the previous item's answer immediately so a new capture never
                             // shows stale prices under "updating".
                             self.trade = TradeState::Idle;
@@ -1323,7 +1633,7 @@ impl App {
                         let ok = parsed.is_ok();
                         self.parsed = Some(parsed);
                         self.captured = Some(captured.item);
-                        let show_task = if reveal { self.show() } else { Task::none() };
+                        let show_task = if reveal { self.show() } else { self.relayout() };
                         let search_task = if ok {
                             self.start_search()
                         } else {
@@ -1344,7 +1654,7 @@ impl App {
             Message::Watchdog => self.watch_game(),
             Message::OutputUpdated(metrics) => {
                 self.upsert_output(metrics);
-                Task::none()
+                self.relayout()
             }
             Message::WindowOutputChanged(id, metrics) => {
                 let output_id = metrics.id;
@@ -1352,26 +1662,34 @@ impl App {
                 if self.window_id == Some(id) {
                     self.active_output_id = Some(output_id);
                 }
-                Task::none()
+                self.relayout()
             }
             Message::OutputRemoved(id) => {
                 self.outputs.retain(|output| output.id != id);
                 if self.active_output_id == Some(id) {
                     self.active_output_id = None;
                 }
-                Task::none()
+                self.relayout()
             }
-            Message::HostChecked(geom) => {
+            Message::HostChecked((geom, compositor_window)) => {
                 self.probing = false;
                 if let Some(geom) = geom {
+                    let changed = self.game_geometry != Some(geom)
+                        || self.compositor_window != compositor_window;
                     self.game_geometry = Some(geom);
-                    return Task::none();
+                    self.compositor_window = compositor_window;
+                    return if changed {
+                        self.relayout()
+                    } else {
+                        Task::none()
+                    };
                 }
                 // The game was restarted (or XWayland came back): drop the stale connection and
                 // wait for the next tick to find the new window.
                 tracing::info!("the game window is gone; waiting for it");
                 self.host = None;
                 self.game_geometry = None;
+                self.compositor_window = None;
                 self.capture_when_connected = false;
                 self.connection_error = Some(String::from("the game window is gone"));
                 self.refresh_tray_status();
@@ -1657,7 +1975,11 @@ impl App {
                 };
                 Task::batch([search_task, hide_task])
             }
-            Message::Quit => iced::exit(),
+            Message::Control(command, reply) => self.handle_control(command, reply),
+            Message::Quit => {
+                instance::cleanup();
+                iced::exit()
+            }
             // Layer-shell actions (input regions, activation tokens, ...) are consumed by the
             // runtime; they never reach the application.
             other => {
@@ -1721,12 +2043,46 @@ impl App {
         {
             return Some(output);
         }
+        if let Some(cw) = &self.compositor_window
+            && let Some(name) = cw.output_name.as_deref()
+            && let Some(output) = self
+                .outputs
+                .iter()
+                .find(|output| output.name.as_deref() == Some(name))
+        {
+            return Some(output);
+        }
         if let Some(active_id) = self.active_output_id
             && let Some(output) = self.outputs.iter().find(|output| output.id == active_id)
         {
             return Some(output);
         }
+        if let Some(game) = self.game_geometry
+            && let Some(output) = output_for_game(&self.outputs, game)
+        {
+            return Some(output);
+        }
         self.outputs.first()
+    }
+
+    fn effective_output_option(&self) -> OutputOption {
+        if let config::PanelOutput::Named(_) = &self.config.panel.output {
+            return self.config.panel.output_option();
+        }
+        if !self.settings_open {
+            if let Some(cw) = &self.compositor_window
+                && let Some(name) = &cw.output_name
+            {
+                return OutputOption::OutputName(name.clone());
+            }
+            if let Some(game) = self.game_geometry
+                && let Some(output) = output_for_game(&self.outputs, game)
+                && let Some(name) = &output.name
+            {
+                return OutputOption::OutputName(name.clone());
+            }
+        }
+        OutputOption::Active
     }
 
     fn desired_layout(&self) -> PanelLayout {
@@ -1738,24 +2094,22 @@ impl App {
             self.last_pointer_side,
             output,
             self.game_geometry,
+            self.compositor_window.as_ref(),
         )
     }
 
-    /// Opens a fresh layer surface docked to the configured edge/sidebar with full vertical height.
+    /// Opens a fresh layer surface docked to the configured edge/sidebar or exact game window rect.
     fn show(&mut self) -> Task<Message> {
         if self.window_id.is_some() {
             return Task::none();
         }
         let layout = self.desired_layout();
         self.panel_width = layout.width;
+        self.applied_height = layout.height;
+        self.applied_exclusive_zone = layout.exclusive_zone;
         self.applied_anchor = layout.anchor;
         self.applied_margin = layout.margin;
-        let settings = panel_shell_settings(
-            layout.width,
-            layout.anchor,
-            layout.margin,
-            self.config.panel.output_option(),
-        );
+        let settings = panel_shell_settings(layout, self.effective_output_option());
         let (id, task) = Message::layershell_open(settings);
         self.window_id = Some(id);
         task
@@ -1766,24 +2120,292 @@ impl App {
         let Some(id) = self.window_id.take() else {
             return Task::none();
         };
+        self.active_output_id = None;
         Task::done(Message::RemoveWindow(id))
     }
 
-    /// Updates width, anchor, and sidebar margin whenever the monitor or game window changes.
+    fn handle_control(
+        &mut self,
+        command: instance::ControlCommand,
+        reply: instance::ControlReply,
+    ) -> Task<Message> {
+        use instance::ControlCommand;
+
+        match command {
+            ControlCommand::Toggle => {
+                self.quick_mode = None;
+                let task = if self.is_visible() {
+                    self.hide()
+                } else {
+                    self.show()
+                };
+                reply.send("ok");
+                task
+            }
+            ControlCommand::Show => {
+                self.quick_mode = None;
+                let task = self.show();
+                reply.send("ok");
+                task
+            }
+            ControlCommand::Hide => {
+                self.quick_mode = None;
+                self.settings_open = false;
+                self.hide_after_settings = false;
+                let task = self.hide();
+                reply.send("ok");
+                task
+            }
+            ControlCommand::OpenSettings => {
+                let task = self.open_settings();
+                reply.send("ok");
+                task
+            }
+            ControlCommand::CloseSettings => {
+                let task = self.close_settings();
+                reply.send("ok");
+                task
+            }
+            ControlCommand::SetFiltersOpen(open) => {
+                self.quick_mode = None;
+                self.filters_open = open;
+                reply.send("ok");
+                Task::none()
+            }
+            ControlCommand::Feed {
+                game,
+                lang,
+                path,
+                search,
+            } => match std::fs::read_to_string(&path) {
+                Ok(text) => match game_data(game, &lang).and_then(|data| {
+                    pt_item::parse(&text, &data)
+                        .map(|item| (data, item))
+                        .map_err(|error| error.to_string())
+                }) {
+                    Ok((data, item)) => {
+                        let game_changed = self.game != game;
+                        self.game = game;
+                        if game_changed {
+                            self.price_currency = self.config.currency_for(game);
+                        }
+                        if !self.lang_forced {
+                            let ui_lang = lang::cached_for(game, &lang);
+                            self.lang = ui_lang;
+                            lang::set_current(self.lang.clone());
+                        }
+                        let (stats, pseudo) = pt_trade::default_choices(&item, &data);
+                        self.filters = filter_rows(&item, stats, &pseudo, &self.lang);
+                        self.pseudo = pseudo;
+                        self.filters_open = true;
+                        self.exact_base = false;
+                        self.compositor_window = compositor::query_game_window();
+                        self.settings_open = false;
+                        self.hide_after_settings = false;
+                        self.quick_mode = None;
+                        self.capture_error = None;
+                        self.trade = TradeState::Idle;
+                        self.captured = Some(CapturedItem {
+                            text,
+                            language: match lang.as_str() {
+                                "ru" => "ru",
+                                "ko" => "ko",
+                                "cmn-Hant" => "cmn-Hant",
+                                _ => "en",
+                            },
+                            game: match game {
+                                Game::Poe1 => GameKind::Poe1,
+                                Game::Poe2 => GameKind::Poe2,
+                            },
+                            pointer_side: None,
+                            game_geometry: self.game_geometry.unwrap_or(WindowGeometry {
+                                x: 0,
+                                y: 0,
+                                width: 1920,
+                                height: 1080,
+                            }),
+                        });
+                        self.parsed = Some(Ok(item));
+                        let show_task = self.show();
+                        let search_task = if search {
+                            self.start_search()
+                        } else {
+                            self.cancel_search();
+                            Task::none()
+                        };
+                        reply.send("ok");
+                        Task::batch([show_task, search_task])
+                    }
+                    Err(error) => {
+                        reply.send(format!("error: {error}"));
+                        Task::none()
+                    }
+                },
+                Err(error) => {
+                    reply.send(format!("error: {error}"));
+                    Task::none()
+                }
+            },
+            ControlCommand::State => {
+                let state = self.control_state_json();
+                reply.send(state);
+                Task::none()
+            }
+            ControlCommand::Quit => {
+                reply.send("ok");
+                instance::cleanup();
+                iced::exit()
+            }
+        }
+    }
+
+    fn control_state_json(&self) -> String {
+        let outputs: Vec<serde_json::Value> = self
+            .outputs
+            .iter()
+            .map(|o| {
+                serde_json::json!({
+                    "id": o.id,
+                    "name": o.name,
+                    "logical_x": o.logical_x,
+                    "logical_y": o.logical_y,
+                    "logical_width": o.logical_width,
+                    "logical_height": o.logical_height,
+                    "physical_width": o.physical_width,
+                    "physical_height": o.physical_height,
+                    "scale_factor": o.scale_factor,
+                })
+            })
+            .collect();
+        let game_geometry = self.game_geometry.map(|g| {
+            serde_json::json!({
+                "x": g.x,
+                "y": g.y,
+                "width": g.width,
+                "height": g.height,
+            })
+        });
+        let compositor_window = self.compositor_window.as_ref().map(|cw| {
+            serde_json::json!({
+                "output_name": cw.output_name,
+                "x": cw.x,
+                "y": cw.y,
+                "width": cw.width,
+                "height": cw.height,
+                "is_floating": cw.is_floating,
+            })
+        });
+        let trade_state = match &self.trade {
+            TradeState::Idle => serde_json::json!({"kind": "idle"}),
+            TradeState::Matched { total, url } => {
+                serde_json::json!({"kind": "matched", "total": total, "url": url})
+            }
+            TradeState::Ready(outcome) => serde_json::json!({
+                "kind": "ready",
+                "league": outcome.league,
+                "total": outcome.total,
+                "fetched": outcome.listings.len(),
+                "url": outcome.url,
+            }),
+            TradeState::Bulk(outcome) => serde_json::json!({
+                "kind": "bulk",
+                "league": outcome.league,
+                "total": outcome.total,
+                "offers": outcome.offers.len(),
+                "url": outcome.url,
+            }),
+            TradeState::Ninja(quote) => serde_json::json!({
+                "kind": "ninja",
+                "league": quote.league,
+                "exalted": quote.exalted,
+                "divine": quote.divine,
+                "url": quote.url,
+            }),
+            TradeState::Failed(error) => serde_json::json!({"kind": "failed", "error": error}),
+        };
+        let item_name = self
+            .parsed
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|i| i.name.clone());
+        let filters_active = self
+            .filters
+            .iter()
+            .filter(|r| r.searchable && r.include)
+            .count();
+        serde_json::json!({
+            "visible": self.is_visible(),
+            "settings_open": self.settings_open,
+            "filters_open": self.filters_open,
+            "exact_base": self.exact_base,
+            "searching": self.searching,
+            "busy": self.busy,
+            "game": self.game.dir_name(),
+            "lang": self.lang.code(),
+            "panel_width": self.panel_width,
+            "applied_height": self.applied_height,
+            "applied_exclusive_zone": self.applied_exclusive_zone,
+            "applied_margin": {
+                "top": self.applied_margin.top,
+                "right": self.applied_margin.right,
+                "bottom": self.applied_margin.bottom,
+                "left": self.applied_margin.left,
+            },
+            "active_output_id": self.active_output_id,
+            "resolved_output": self.current_output().and_then(|o| o.name.clone()),
+            "outputs": outputs,
+            "game_geometry": game_geometry,
+            "compositor_window": compositor_window,
+            "filters_total": self.filters.len(),
+            "filters_active": filters_active,
+            "item_name": item_name,
+            "trade_state": trade_state,
+            "connection_error": self.connection_error,
+            "hotkey_error": self.hotkey_error,
+            "capture_error": self.capture_error,
+        })
+        .to_string()
+    }
+
+    /// Updates width, height, anchor, exclusive zone, and sidebar margin whenever the monitor or
+    /// game window changes.
     fn relayout(&mut self) -> Task<Message> {
         let layout = self.desired_layout();
         let prev_width = self.panel_width;
+        let prev_height = self.applied_height;
         self.panel_width = layout.width;
         let Some(id) = self.window_id else {
+            self.applied_height = layout.height;
+            self.applied_exclusive_zone = layout.exclusive_zone;
+            self.applied_anchor = layout.anchor;
+            self.applied_margin = layout.margin;
             return Task::none();
         };
-        let mut tasks = Vec::new();
-        if layout.width != prev_width || layout.anchor != self.applied_anchor {
+        if layout.exclusive_zone != self.applied_exclusive_zone {
+            self.applied_height = layout.height;
+            self.applied_exclusive_zone = layout.exclusive_zone;
             self.applied_anchor = layout.anchor;
+            self.applied_margin = layout.margin;
+            let settings = panel_shell_settings(layout, self.effective_output_option());
+            let (new_id, open_task) = Message::layershell_open(settings);
+            self.window_id = Some(new_id);
+            return Task::batch([Task::done(Message::RemoveWindow(id)), open_task]);
+        }
+        let mut tasks = Vec::new();
+        if layout.width != prev_width
+            || layout.height != prev_height
+            || layout.anchor != self.applied_anchor
+        {
+            self.applied_height = layout.height;
+            self.applied_anchor = layout.anchor;
+            let size = match layout.height {
+                Some(height) => LayerSize::px(layout.width as u32, height as u32),
+                None => LayerSize::fill_height(layout.width as u32),
+            };
             tasks.push(Task::done(Message::LayoutChange {
                 id,
                 anchor: layout.anchor,
-                size: LayerSize::fill_height(layout.width as u32),
+                size,
             }));
         }
         if layout.margin != self.applied_margin {
@@ -1977,18 +2599,19 @@ mod tests {
 
     #[test]
     fn panel_shell_settings_use_overlay_layer_margins_and_output() {
-        let margin = Margin {
-            top: PANEL_MARGIN,
-            right: 684,
-            bottom: PANEL_MARGIN,
-            left: PANEL_MARGIN,
+        let layout = PanelLayout {
+            width: PANEL_WIDTH,
+            height: None,
+            anchor: Anchor::Top | Anchor::Bottom | Anchor::Right,
+            margin: Margin {
+                top: PANEL_MARGIN,
+                right: 684,
+                bottom: PANEL_MARGIN,
+                left: PANEL_MARGIN,
+            },
+            exclusive_zone: 0,
         };
-        let settings = panel_shell_settings(
-            PANEL_WIDTH,
-            Anchor::Top | Anchor::Bottom | Anchor::Right,
-            margin,
-            OutputOption::OutputName(String::from("DP-1")),
-        );
+        let settings = panel_shell_settings(layout, OutputOption::OutputName(String::from("DP-1")));
         assert_eq!(settings.layer, Layer::Overlay);
         assert_eq!(
             settings.anchor,
@@ -1996,11 +2619,29 @@ mod tests {
         );
         assert_eq!(settings.exclusive_zone, Some(0));
         assert_eq!(settings.size, LayerSize::fill_height(PANEL_WIDTH as u32));
-        assert_eq!(settings.margin, Some(margin));
+        assert_eq!(settings.margin, Some(layout.margin));
         assert_eq!(
             settings.output_option,
             OutputOption::OutputName(String::from("DP-1"))
         );
+
+        let floating = PanelLayout {
+            width: 461,
+            height: Some(810),
+            anchor: Anchor::Top | Anchor::Right,
+            margin: Margin {
+                top: 235,
+                right: 813,
+                bottom: 0,
+                left: 0,
+            },
+            exclusive_zone: -1,
+        };
+        let floating_settings =
+            panel_shell_settings(floating, OutputOption::OutputName(String::from("HDMI-A-2")));
+        assert_eq!(floating_settings.exclusive_zone, Some(-1));
+        assert_eq!(floating_settings.size, LayerSize::px(461, 810));
+        assert_eq!(floating_settings.anchor, Anchor::Top | Anchor::Right);
     }
 
     #[test]
@@ -2016,8 +2657,11 @@ mod tests {
             None,
             Some((2048, 1152, 1.25)),
             Some(full_poe2),
+            None,
         );
         assert_eq!(layout.width, 520);
+        assert_eq!(layout.height, None);
+        assert_eq!(layout.exclusive_zone, 0);
         assert_eq!(layout.anchor, Anchor::Top | Anchor::Bottom | Anchor::Right);
         assert_eq!(layout.margin.top, PANEL_MARGIN);
         assert_eq!(layout.margin.bottom, PANEL_MARGIN);
@@ -2027,6 +2671,7 @@ mod tests {
             config::PanelAnchor::Inventory,
             None,
             Some((1920, 1080, 1.0)),
+            None,
             None,
         );
         assert_eq!(hd.width, 520);
@@ -2043,6 +2688,7 @@ mod tests {
             None,
             Some((2048, 1152, 1.25)),
             Some(half_tile),
+            None,
         );
         assert_eq!(half.width, 420);
 
@@ -2051,6 +2697,7 @@ mod tests {
             Some(ScreenSide::Left),
             Some((2048, 1152, 1.25)),
             Some(full_poe2),
+            None,
         );
         assert_eq!(
             auto_left.anchor,
@@ -2058,6 +2705,38 @@ mod tests {
         );
         assert_eq!(auto_left.margin.left, 684);
         assert_eq!(auto_left.margin.right, PANEL_MARGIN);
+    }
+
+    #[test]
+    fn panel_layout_fits_floating_compositor_window_exactly() {
+        let cw = CompositorWindow {
+            output_name: Some(String::from("HDMI-A-2")),
+            x: Some(326),
+            y: Some(235),
+            width: 1280,
+            height: 810,
+            is_floating: true,
+        };
+        let layout = compute_panel_layout(
+            config::PanelAnchor::Inventory,
+            None,
+            Some((1920, 1080, 1.0)),
+            Some(WindowGeometry {
+                x: 1600,
+                y: 0,
+                width: 1280,
+                height: 810,
+            }),
+            Some(&cw),
+        );
+        assert_eq!(layout.width, 461);
+        assert_eq!(layout.height, Some(810));
+        assert_eq!(layout.anchor, Anchor::Top | Anchor::Right);
+        assert_eq!(layout.margin.top, 235);
+        assert_eq!(layout.margin.bottom, 0);
+        assert_eq!(layout.margin.right, 813);
+        assert_eq!(layout.margin.left, 0);
+        assert_eq!(layout.exclusive_zone, -1);
     }
 
     #[test]
@@ -2104,5 +2783,136 @@ mod tests {
         let _ = app.handle(Message::CloseSettings);
         assert!(app.is_visible());
         assert!(!app.settings_open);
+    }
+
+    #[test]
+    fn dual_monitor_selects_game_output_not_first_listed_tv() {
+        let hdmi_tv = OutputMetrics {
+            id: 1,
+            name: Some(String::from("HDMI-A-1")),
+            logical_x: 2048,
+            logical_y: 0,
+            logical_width: 1280,
+            logical_height: 720,
+            physical_width: 3840,
+            physical_height: 2160,
+            scale_factor: 3.0,
+        };
+        let dp1_monitor = OutputMetrics {
+            id: 2,
+            name: Some(String::from("DP-1")),
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 2048,
+            logical_height: 1152,
+            physical_width: 2560,
+            physical_height: 1440,
+            scale_factor: 1.25,
+        };
+        let poe2_geom = WindowGeometry {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1380,
+        };
+
+        let (mut app, _task) = App::boot(
+            None,
+            config::Config::default(),
+            Vec::new(),
+            shell::channel().1,
+        );
+        // Simulate HDMI-A-1 listed first by compositor.
+        app.outputs = vec![hdmi_tv, dp1_monitor];
+        app.game_geometry = Some(poe2_geom);
+
+        let chosen = app.current_output().expect("an output matches");
+        assert_eq!(chosen.name.as_deref(), Some("DP-1"));
+        assert_eq!(
+            app.effective_output_option(),
+            OutputOption::OutputName(String::from("DP-1"))
+        );
+
+        let layout = app.desired_layout();
+        assert_eq!(layout.width, 520);
+        assert_eq!(layout.margin.right, 688);
+
+        // Stale active_output_id pointing at HDMI-A-1 must clear on hide.
+        app.active_output_id = Some(1);
+        let _ = app.handle(Message::ShowPanel);
+        let _ = app.handle(Message::HidePanel);
+        assert_eq!(app.active_output_id, None);
+        assert_eq!(
+            app.current_output().and_then(|o| o.name.as_deref()),
+            Some("DP-1")
+        );
+    }
+
+    #[test]
+    fn warmup_window_closes_on_open_without_showing_panel() {
+        let (mut app, _task) = App::boot(
+            None,
+            config::Config::default(),
+            Vec::new(),
+            shell::channel().1,
+        );
+        assert!(!app.is_visible());
+        let warmup_id = app
+            .warmup_window_id
+            .expect("live boot opens warmup surface");
+
+        let _ = app.handle(Message::WindowOpened(warmup_id));
+        assert!(app.warmup_window_id.is_none());
+        assert!(!app.is_visible());
+    }
+
+    #[test]
+    fn hotkey_repress_while_busy_queues_followup_capture() {
+        let (mut app, _task) = App::boot(
+            None,
+            config::Config::default(),
+            Vec::new(),
+            shell::channel().1,
+        );
+        let backtick = Combo::new(0, 0x0060);
+        app.config.hotkey = backtick;
+        app.config.lock_hotkey = Combo::new(Combo::ALT, 0x0060);
+
+        let Ok(host) = Host::connect(GAME_TITLE) else {
+            // Test works even without an X11 game window by verifying the queueing branch directly.
+            app.busy = true;
+            let gen_before = app.capture_gen;
+            let _ = app.start_capture(None, Some(backtick));
+            assert!(app.capture_gen > gen_before);
+            assert_eq!(app.pending_capture, Some((None, Some(backtick))));
+            return;
+        };
+        app.host = Some(Arc::new(Mutex::new(host)));
+        app.busy = true;
+        let stale_gen = app.capture_gen;
+        app.quick_mode = Some(backtick);
+        let _ = app.handle(Message::Hotkey(HotkeyPress {
+            combo: backtick,
+            consumed: true,
+        }));
+        assert_eq!(app.pending_capture, None);
+
+        // Simulate releasing quick mode and pressing again while the first capture is still in flight.
+        app.quick_mode = None;
+        let _ = app.handle(Message::Hotkey(HotkeyPress {
+            combo: backtick,
+            consumed: true,
+        }));
+        assert_eq!(app.pending_capture, Some((None, Some(backtick))));
+        assert!(app.capture_gen > stale_gen);
+
+        // Delivering the stale capture discards it and launches the queued follow-up capture.
+        let _ = app.handle(Message::Captured(
+            stale_gen,
+            Err(String::from("stale timeout")),
+        ));
+        assert!(app.busy);
+        assert!(app.pending_capture.is_none());
+        assert!(app.capture_error.is_none());
     }
 }

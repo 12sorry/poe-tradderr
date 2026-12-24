@@ -19,14 +19,14 @@ use x11rb::rust_connection::RustConnection;
 pub use game::{GameKind, GameWindow, ScreenSide, WindowGeometry};
 
 /// How long to wait for the game to put the item text into the clipboard.
-const POLL_DELAY: Duration = Duration::from_millis(8);
+const POLL_DELAY: Duration = Duration::from_millis(5);
 const POLL_TIMEOUT: Duration = Duration::from_millis(600);
 /// If the clipboard is still empty after this long while the game holds focus, send one more
 /// copy chord in the configured mode (by then the player's fingers are off the hotkey).
-const RETRY_SAME_MODE_AFTER: Duration = Duration::from_millis(160);
+const RETRY_SAME_MODE_AFTER: Duration = Duration::from_millis(55);
 /// If the clipboard is still empty after this long, fall back to plain `Ctrl+C` so an item or UI
 /// state that ignores `Ctrl+Alt+C` still captures instead of timing out.
-const RETRY_PLAIN_AFTER: Duration = Duration::from_millis(340);
+const RETRY_PLAIN_AFTER: Duration = Duration::from_millis(130);
 /// How long to wait for the hotkey trigger key (e.g. `D` or `F`) to be released before injecting
 /// `C`, so X11 ends the passive grab with the trigger bit cleared and the game does not see
 /// `Ctrl+<trigger>+C`.
@@ -254,6 +254,11 @@ impl Host {
         input::is_combo_held(&self.conn, combo)
     }
 
+    /// Resolves `keysym` to the X11 physical keycode used for hotkey grabs and injection.
+    pub fn resolve_keysym(&self, keysym: u32) -> Result<u8> {
+        input::game_keycode(&self.conn, keysym)
+    }
+
     /// Reads the clipboard, leaving the selection untouched.
     pub fn read_clipboard(&self) -> Result<Option<String>> {
         clipboard::read(&self.conn, self.clipboard_window, &self.clipboard_atoms)
@@ -334,6 +339,10 @@ impl Host {
         let release_started = std::time::Instant::now();
         if let Some(keysym) = options.trigger_keysym {
             input::wait_key_released(&self.conn, keysym, TRIGGER_RELEASE_WAIT);
+        } else {
+            // Standalone consumed hotkeys already released the X11 passive grab; give Wine a brief
+            // settle window to process `FocusIn(NotifyUngrab)` before `Ctrl+Alt+C`.
+            std::thread::sleep(Duration::from_millis(6));
         }
         let release_ms = release_started.elapsed().as_millis() as u64;
 
@@ -479,18 +488,18 @@ mod tests {
 
     #[test]
     fn next_copy_retry_schedules_same_mode_then_plain_fallback() {
-        assert_eq!(next_copy_retry(Duration::from_millis(100), true, 1), None);
+        assert_eq!(next_copy_retry(Duration::from_millis(40), true, 1), None);
         assert_eq!(
-            next_copy_retry(Duration::from_millis(160), true, 1),
+            next_copy_retry(Duration::from_millis(55), true, 1),
             Some(true)
         );
         assert_eq!(
-            next_copy_retry(Duration::from_millis(200), false, 1),
+            next_copy_retry(Duration::from_millis(90), false, 1),
             Some(false)
         );
-        assert_eq!(next_copy_retry(Duration::from_millis(339), true, 2), None);
+        assert_eq!(next_copy_retry(Duration::from_millis(129), true, 2), None);
         assert_eq!(
-            next_copy_retry(Duration::from_millis(340), true, 2),
+            next_copy_retry(Duration::from_millis(130), true, 2),
             Some(false)
         );
         assert_eq!(next_copy_retry(Duration::from_millis(500), true, 3), None);

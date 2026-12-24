@@ -1,4 +1,5 @@
-//! Headless CLI subcommands (`--status`, `--capture-once`, `--parse`, `--price`, `--preview`).
+//! Headless CLI subcommands (`--status`, `--capture-once`, `--parse`, `--price`, `--preview`,
+//! `--doctor`, `--ctl`).
 
 use std::sync::Arc;
 
@@ -66,6 +67,267 @@ pub(crate) fn preview_item(args: &[String]) -> anyhow::Result<Preview> {
         item,
         lang: lang.to_owned(),
     })
+}
+
+/// `--ctl <command...>`: sends a control command to the running overlay over its Unix socket.
+pub(crate) fn run_ctl(args: &[String]) -> anyhow::Result<()> {
+    if args.len() < 2 {
+        anyhow::bail!(
+            "usage: poetradderr --ctl <toggle|show|hide|settings|close-settings|filters-open|filters-close|feed|feed-offline|state|quit> [args...]"
+        );
+    }
+    let command = args[1..].join(" ");
+    let reply = crate::instance::send_control(&command)?;
+    println!("{reply}");
+    Ok(())
+}
+
+/// `--doctor [--offline]`: non-intrusive health check across config, data snapshots, fonts,
+/// Wayland/X11 host, XKB keycodes, clipboard, and live trade APIs.
+pub(crate) fn run_doctor(
+    args: &[String],
+    config: &config::Config,
+    config_warnings: &[String],
+) -> anyhow::Result<()> {
+    let offline = args.iter().skip(1).any(|a| a == "--offline");
+    let mut passed = 0usize;
+    let mut warnings = 0usize;
+    let mut failed = 0usize;
+
+    let mut report = |status: &str, label: &str, detail: String| {
+        println!("[{status}] {label}: {detail}");
+        match status {
+            "PASS" => passed += 1,
+            "WARN" => warnings += 1,
+            _ => failed += 1,
+        }
+    };
+
+    // 1. Config
+    let cfg_path = config::config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| String::from("<none>"));
+    if config_warnings.is_empty() {
+        report(
+            "PASS",
+            "config",
+            format!(
+                "{cfg_path} (hotkey={}, lock={}, settings={}, copy={:?}, anchor={:?}, output={:?}, poe1_currency={:?}, poe2_currency={:?}, poesessid={})",
+                config.hotkey,
+                config.lock_hotkey,
+                config.settings_hotkey,
+                config.copy_mode,
+                config.panel.anchor,
+                config.panel.output,
+                config.poe1_currency,
+                config.poe2_currency,
+                if config.effective_poesessid().is_some() {
+                    "set"
+                } else {
+                    "unset"
+                }
+            ),
+        );
+    } else {
+        report(
+            "WARN",
+            "config",
+            format!("{cfg_path}: {}", config_warnings.join("; ")),
+        );
+    }
+
+    // 2. Game data snapshots
+    let mut ok_snaps = Vec::new();
+    let mut bad_snaps = Vec::new();
+    for game in [Game::Poe1, Game::Poe2] {
+        for lang in ["en", "ru", "ko", "cmn-Hant"] {
+            match game_data(game, lang) {
+                Ok(_) => ok_snaps.push(format!("{}/{lang}", game.dir_name())),
+                Err(error) => bad_snaps.push(format!("{}/{lang}: {error}", game.dir_name())),
+            }
+        }
+    }
+    if bad_snaps.is_empty() {
+        report(
+            "PASS",
+            "snapshots",
+            format!("{}/8 loaded ({})", ok_snaps.len(), ok_snaps.join(", ")),
+        );
+    } else {
+        report(
+            "FAIL",
+            "snapshots",
+            format!(
+                "{}/8 loaded; errors: {}",
+                ok_snaps.len(),
+                bad_snaps.join("; ")
+            ),
+        );
+    }
+
+    // 3. Wayland env & socket
+    let wl_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let sock = crate::instance::socket_path();
+    match (&wl_display, &sock) {
+        (Some(d), Some(s)) => report(
+            "PASS",
+            "wayland",
+            format!(
+                "WAYLAND_DISPLAY={d}, socket={} (exists={})",
+                s.display(),
+                s.exists()
+            ),
+        ),
+        _ => report(
+            "WARN",
+            "wayland",
+            format!(
+                "WAYLAND_DISPLAY={wl_display:?}, socket={}",
+                sock.as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| String::from("<none>"))
+            ),
+        ),
+    }
+
+    // 4. Font check
+    match std::process::Command::new("fc-match")
+        .args(["-f", "%{family}\n", "JetBrains Mono"])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let family = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if family.to_ascii_lowercase().contains("jetbrains") {
+                report("PASS", "font", format!("JetBrains Mono -> {family}"));
+            } else {
+                report(
+                    "WARN",
+                    "font",
+                    format!("JetBrains Mono fallback -> {family}"),
+                );
+            }
+        }
+        Ok(out) => report("WARN", "font", format!("fc-match exited {}", out.status)),
+        Err(error) => report("WARN", "font", format!("fc-match unavailable: {error}")),
+    }
+
+    // 5. X11 host, live game window, XKB keycodes, non-destructive clipboard probe
+    let mut detected_game = Game::Poe2;
+    match Host::connect(GAME_TITLE) {
+        Ok(mut host) => {
+            let display = host.display().to_owned();
+            match host.game().cloned() {
+                Ok(game) => {
+                    detected_game = host_game_to_data(game.game);
+                    let focused = host.is_game_focused().unwrap_or(false);
+                    report(
+                        "PASS",
+                        "game_window",
+                        format!(
+                            "display {display} {:#x} {:?} class={:?} game={} geom={}x{}+{}+{} focused={focused}",
+                            game.id,
+                            game.title,
+                            game.class,
+                            detected_game.label(),
+                            game.geometry.width,
+                            game.geometry.height,
+                            game.geometry.x,
+                            game.geometry.y,
+                        ),
+                    );
+                }
+                Err(error) => report("FAIL", "game_window", error.to_string()),
+            }
+
+            let mut key_details = Vec::new();
+            let mut key_failed = false;
+            for (name, keysym) in [
+                ("hotkey", config.hotkey.keysym),
+                ("lock_hotkey", config.lock_hotkey.keysym),
+                ("settings_hotkey", config.settings_hotkey.keysym),
+                ("copy_C", 0x0063),
+            ] {
+                match host.resolve_keysym(keysym) {
+                    Ok(code) => key_details.push(format!("{name}={code}")),
+                    Err(error) => {
+                        key_failed = true;
+                        key_details.push(format!("{name}=ERR({error})"));
+                    }
+                }
+            }
+            report(
+                if key_failed { "FAIL" } else { "PASS" },
+                "xkb_keycodes",
+                key_details.join(", "),
+            );
+
+            match host.read_clipboard() {
+                Ok(Some(text)) => report(
+                    "PASS",
+                    "clipboard",
+                    format!("readable ({} bytes, untouched)", text.len()),
+                ),
+                Ok(None) => report(
+                    "PASS",
+                    "clipboard",
+                    String::from("empty / non-text (untouched)"),
+                ),
+                Err(error) => report("WARN", "clipboard", format!("read error: {error}")),
+            }
+        }
+        Err(error) => {
+            report("WARN", "game_window", format!("not found: {error}"));
+        }
+    }
+
+    // 6. Live trade API & currency rate
+    if !offline {
+        let client = pt_trade::Client::new();
+        client.set_poesessid(config.effective_poesessid());
+        match search_league(
+            &client,
+            detected_game,
+            config.league_override(detected_game),
+        ) {
+            Ok(league) => {
+                report(
+                    "PASS",
+                    "league",
+                    format!("{} -> {league}", detected_game.label()),
+                );
+                if detected_game == Game::Poe2 {
+                    match client.poe2_rates(&league) {
+                        Ok(rates) => report(
+                            "PASS",
+                            "rates",
+                            format!(
+                                "poe.ninja {league}: {} ex/div, {} c/div",
+                                amount_text(rates.exalted_per_divine),
+                                amount_text(rates.chaos_per_divine)
+                            ),
+                        ),
+                        Err(error) => report("WARN", "rates", format!("poe.ninja: {error}")),
+                    }
+                } else {
+                    match client.chaos_per_divine(&league) {
+                        Ok(rate) => report(
+                            "PASS",
+                            "rates",
+                            format!("poe.ninja {league}: {} c/div", amount_text(rate)),
+                        ),
+                        Err(error) => report("WARN", "rates", format!("poe.ninja: {error}")),
+                    }
+                }
+            }
+            Err(error) => report("FAIL", "league", error),
+        }
+    }
+
+    println!("summary: {passed} passed, {warnings} warnings, {failed} failed");
+    if failed > 0 {
+        anyhow::bail!("doctor reported {failed} failure(s)");
+    }
+    Ok(())
 }
 
 /// Command line entry points that exercise the host without starting the overlay.
@@ -205,6 +467,7 @@ pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Res
             status,
             max_age: config.listing_age,
             price_currency: Some(currency),
+            exact_base: false,
         },
     );
     println!("--- query ---");
@@ -226,15 +489,11 @@ pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Res
     if game == Game::Poe1 {
         match client.chaos_per_divine(&league) {
             Ok(rate) => {
+                let mr = MarketRate::Poe1(rate);
                 println!("rate       {} chaos per divine", amount_text(rate));
                 println!(
                     "median     {}",
-                    median_text(
-                        &Lang::english(),
-                        &outcome,
-                        Some(MarketRate::Poe1(rate)),
-                        target,
-                    )
+                    median_text(&Lang::english(), &outcome, Some(&mr), target)
                 );
             }
             Err(error) => {
@@ -246,21 +505,17 @@ pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Res
             }
         }
     } else {
-        match client.poe2_rates(&league) {
-            Ok(rates) => {
+        match client.poe2_overview(&league, "Currency") {
+            Ok(overview) => {
+                let mr = MarketRate::Poe2Overview(std::sync::Arc::new(overview.clone()));
                 println!(
                     "rate       {} exalted / {} chaos per divine",
-                    amount_text(rates.exalted_per_divine),
-                    amount_text(rates.chaos_per_divine)
+                    amount_text(overview.rates.exalted_per_divine),
+                    amount_text(overview.rates.chaos_per_divine)
                 );
                 println!(
                     "median     {}",
-                    median_text(
-                        &Lang::english(),
-                        &outcome,
-                        Some(MarketRate::Poe2(rates)),
-                        target,
-                    )
+                    median_text(&Lang::english(), &outcome, Some(&mr), target)
                 );
             }
             Err(error) => {

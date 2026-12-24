@@ -625,3 +625,67 @@ fn poe2_advanced_copy_extracts_modifier_tiers() {
         "missing T5 cold res: {tiers:?}"
     );
 }
+
+#[test]
+fn catalyzed_advanced_copy_scales_rolls_in_en_and_ru() {
+    let root = data_root();
+    if snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        let data = Data::load_for(&root, Game::Poe2, "en").expect("poe2 en loads");
+        let text = "\
+Item Class: Rings
+Rarity: Rare
+Rapture Coil
+Gold Ring
+--------
+Item Level: 82
+--------
+{ Suffix Modifier \"of the Drake\" (Tier: 2) — Elemental, Fire, Resistance — 20% Increased }
++30(26-30)% to Fire Resistance";
+        let item = pt_item::parse(text, &data).expect("en catalyzed ring parses");
+        let stat = item
+            .mods
+            .iter()
+            .flat_map(|m| &m.stats)
+            .find(|s| s.stat == "#% to Fire Resistance")
+            .expect("fire res stat");
+        let roll = stat.roll.expect("roll present");
+        assert_eq!(roll.value, 36.0);
+        assert_eq!(roll.min, 31.0);
+        assert_eq!(roll.max, 36.0);
+        assert_eq!(stat.display_localized(), "36% to Fire Resistance");
+    }
+
+    if snapshot_dir(&root, Game::Poe2, "ru")
+        .join("items.ndjson")
+        .exists()
+    {
+        let data = Data::load_for(&root, Game::Poe2, "ru").expect("poe2 ru loads");
+        let text = "\
+Класс предмета: Кольца
+Редкость: Редкий
+Буря Греха
+Золотое кольцо
+--------
+Уровень предмета: 82
+--------
+{ Свойство-суффикс \"дракона\" (Уровень: 2) — Стихии, Огонь, Сопротивление — 20% увеличение }
++30(26-30)% к сопротивлению огню";
+        let item = pt_item::parse(text, &data).expect("ru catalyzed ring parses");
+        let stat = item
+            .mods
+            .iter()
+            .flat_map(|m| &m.stats)
+            .find(|s| s.stat == "#% to Fire Resistance")
+            .expect("fire res stat");
+        let roll = stat.roll.expect("roll present");
+        assert_eq!(roll.value, 36.0);
+        assert!(
+            stat.display_localized().contains("36"),
+            "localized display should reflect scaled roll: {}",
+            stat.display_localized()
+        );
+    }
+}

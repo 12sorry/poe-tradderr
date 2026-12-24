@@ -53,7 +53,7 @@ impl Default for Config {
             poe1_currency: PriceCurrency::ChaosDivine,
             poe2_currency: PriceCurrency::ExaltedDivine,
             language: None,
-            poe2_instant_buyout: false,
+            poe2_instant_buyout: true,
             poesessid: None,
             panel: PanelConfig::default(),
             clipboard: ClipboardConfig::default(),
@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(cfg.poe1_league, None);
         assert_eq!(cfg.poe2_league, None);
         assert_eq!(cfg.language, None);
-        assert!(!cfg.poe2_instant_buyout);
+        assert!(cfg.poe2_instant_buyout);
         assert_eq!(cfg.panel.anchor, PanelAnchor::Inventory);
         assert_eq!(cfg.panel.output, PanelOutput::Active);
         assert!(cfg.clipboard.restore);

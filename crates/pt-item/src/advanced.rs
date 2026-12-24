@@ -20,11 +20,13 @@ use pt_data::ClientStrings;
 
 use crate::stats::ModifierType;
 
-/// One modifier group of an advanced section: its type, optional tier, and printed lines.
+/// One modifier group of an advanced section: its type, optional tier, optional catalyst /
+/// magnitude roll scaling percentage, and printed lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdvancedGroup {
     pub kind: ModifierType,
     pub tier: Option<u8>,
+    pub roll_incr: Option<f64>,
     pub lines: Vec<String>,
 }
 
@@ -49,6 +51,7 @@ pub fn split_section(section: &[String], strings: &ClientStrings) -> Option<Vec<
             groups.push(AdvancedGroup {
                 kind: kind_of(line, strings),
                 tier: tier_of(line),
+                roll_incr: roll_incr_of(line, strings),
                 lines: Vec::new(),
             });
         } else if let Some(group) = groups.last_mut() {
@@ -162,6 +165,51 @@ pub(crate) fn tier_of(header: &str) -> Option<u8> {
         }
     }
     fallback
+}
+
+/// Extracts a modifier magnitude increase percentage (`— 20% Increased`, `— 20% увеличение`,
+/// `— 增加 20%`, …) from an advanced (`Ctrl+Alt+C`) header using `CLIENT_STRINGS.MODIFIER_INCREASED`.
+pub(crate) fn roll_incr_of(header: &str, strings: &ClientStrings) -> Option<f64> {
+    let (source, _) = strings.pattern("MODIFIER_INCREASED").ok()?;
+    let body = source
+        .strip_prefix('^')
+        .unwrap_or(source)
+        .strip_suffix('$')
+        .unwrap_or(source);
+    let (prefix, suffix) = body
+        .split_once("(.*)")
+        .or_else(|| body.split_once("(.+?)"))?;
+
+    let inner = header
+        .strip_prefix('{')
+        .and_then(|line| line.strip_suffix('}'))
+        .unwrap_or(header);
+    for part in inner.split('\u{2014}').skip(1).map(str::trim) {
+        let Some(rest) = part.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some(num) = rest.strip_suffix(suffix) else {
+            continue;
+        };
+        if let Ok(pct) = num.trim().parse::<f64>()
+            && pct.is_finite()
+            && pct != 0.0
+        {
+            return Some(pct);
+        }
+    }
+    None
+}
+
+/// Applies catalyst / magnitude scaling to a roll value, matching upstream's truncation behavior.
+pub(crate) fn incr_roll(value: f64, pct: f64, dp: bool) -> f64 {
+    let scaled = value + value * pct / 100.0;
+    let nudged = scaled + scaled.signum() * 1e-9;
+    if dp {
+        (nudged * 100.0).trunc() / 100.0
+    } else {
+        nudged.trunc()
+    }
 }
 
 /// The label part of a header: the quoted mod name and the tier/rank in parentheses are removed.
@@ -332,5 +380,51 @@ mod tests {
         );
         assert_eq!(tier_of("{ Implicit Modifier — Elemental }"), None);
         assert_eq!(tier_of("{ Prefix Modifier (Rank: 2) }"), None);
+    }
+
+    #[test]
+    fn roll_incr_of_parses_catalyst_scaling_across_locales() {
+        let en =
+            ClientStrings::parse(r#"export default { MODIFIER_INCREASED: /^(.*)% Increased$/ }"#)
+                .expect("en strings");
+        assert_eq!(
+            roll_incr_of(
+                "{ Suffix Modifier \"of the Drake\" (Tier: 2) — Elemental, Fire, Resistance — 20% Increased }",
+                &en
+            ),
+            Some(20.0)
+        );
+        assert_eq!(
+            roll_incr_of("{ Implicit Modifier — 20% Increased }", &en),
+            Some(20.0)
+        );
+        assert_eq!(roll_incr_of("{ Implicit Modifier — Elemental }", &en), None);
+
+        let ru =
+            ClientStrings::parse(r#"export default { MODIFIER_INCREASED: /^(.*)% увеличение$/ }"#)
+                .expect("ru strings");
+        assert_eq!(
+            roll_incr_of(
+                "{ Свойство-суффикс \"дракона\" (Уровень: 2) — Стихии, Огонь — 20% увеличение }",
+                &ru
+            ),
+            Some(20.0)
+        );
+
+        let tw = ClientStrings::parse(r#"export default { MODIFIER_INCREASED: /^增加 (.*)%$/ }"#)
+            .expect("tw strings");
+        assert_eq!(
+            roll_incr_of("{ Implicit Modifier — 增加 20% }", &tw),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn incr_roll_truncates_integer_and_decimal_rolls() {
+        assert_eq!(incr_roll(30.0, 20.0, false), 36.0);
+        assert_eq!(incr_roll(26.0, 20.0, false), 31.0);
+        assert_eq!(incr_roll(1.5, 20.0, true), 1.8);
+        assert_eq!(incr_roll(0.35, 20.0, true), 0.42);
+        assert_eq!(incr_roll(-10.0, 20.0, false), -12.0);
     }
 }

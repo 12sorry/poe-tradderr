@@ -333,7 +333,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
                 } else {
                     group.lines
                 };
-                let (matched, unknown) = stats::match_lines_with(
+                let (mut matched, unknown) = stats::match_lines_with(
                     &lines,
                     group.kind,
                     data,
@@ -341,6 +341,17 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
                     rarity_label,
                     ref_name,
                 );
+                if let Some(pct) = group.roll_incr {
+                    for stat in &mut matched {
+                        if let Some(roll) = &mut stat.roll
+                            && !roll.unscalable
+                        {
+                            roll.value = advanced::incr_roll(roll.value, pct, roll.dp);
+                            roll.min = advanced::incr_roll(roll.min, pct, roll.dp);
+                            roll.max = advanced::incr_roll(roll.max, pct, roll.dp);
+                        }
+                    }
+                }
                 if matched.is_empty() {
                     // A line that no stat matched is still item text; the header itself is only
                     // metadata and is not shown.

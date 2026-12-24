@@ -97,7 +97,9 @@ fn a_rare_ring_searches_its_base_and_its_mods() {
     let request = build_query(&item, "Covens", &data);
     let query = &request.query;
 
-    assert_eq!(query.base_type.as_deref(), Some("Gold Ring"));
+    // Craftable rares default to category-relaxed search (matching EE2); `exact_base: true`
+    // restores the base type filter.
+    assert!(query.base_type.is_none());
     assert!(query.name.is_none());
     assert_eq!(query.status.option, "available");
 
@@ -307,7 +309,7 @@ fn the_body_serialises_the_way_the_trade_site_expects() {
 
     assert_eq!(json["sort"]["price"], "asc");
     assert_eq!(json["query"]["status"]["option"], "available");
-    assert_eq!(json["query"]["type"], "Gold Ring");
+    assert!(json["query"]["type"].is_null());
     assert!(json["query"].get("name").is_none());
     assert_eq!(
         json["query"]["filters"]["type_filters"]["filters"]["category"]["option"],
@@ -632,8 +634,9 @@ fn the_property_block_becomes_defence_filters() {
     let request = build_query(&item, "Covens", &data);
     let armour = &request.query.filters.groups["armour_filters"].filters;
 
-    assert_eq!(armour["ar"].min, Some(378.0));
-    assert_eq!(armour["ev"].min, Some(475.0));
+    // 0% quality body armour is normalized to 20% quality (420 * 1.2 * 0.9 = 453, 528 * 1.2 * 0.9 = 570).
+    assert_eq!(armour["ar"].min, Some(453.0));
+    assert_eq!(armour["ev"].min, Some(570.0));
     assert!(armour["ar"].max.is_none());
     assert!(!armour.contains_key("es"));
 }
@@ -649,9 +652,10 @@ fn a_weapon_searches_its_dps() {
     let weapon = &request.query.filters.groups["weapon_filters"].filters;
 
     // (250 + 50) * 1.5 = 450, and 250 * 1.5 = 375, both relaxed by 10%.
+    // eDPS = 75 (16.7% >= 15%), so EE2 includes it too (75 * 0.9 = 67).
     assert_eq!(weapon["dps"].min, Some(405.0));
     assert_eq!(weapon["pdps"].min, Some(337.0));
-    assert!(!weapon.contains_key("edps"));
+    assert_eq!(weapon["edps"].min, Some(67.0));
     assert!(!weapon.contains_key("aps"));
     assert!(!weapon.contains_key("crit"));
 }
@@ -958,8 +962,9 @@ Item Level: 82
             .iter()
             .find(|p| p.id == "pseudo.pseudo_total_mana")
             .unwrap();
-        // 40 mana + 0.5 * 20 int = 50 mana
-        assert_eq!(mana_total.min, Some(50.0));
+        // PoE 1: 40 mana + 0.5 * 20 int = 50 mana; PoE 2: 40 mana + 2.0 * 20 int = 80 mana.
+        let expected_mana = if game == Game::Poe2 { 80.0 } else { 50.0 };
+        assert_eq!(mana_total.min, Some(expected_mana), "game={game}");
     }
 }
 
@@ -969,24 +974,23 @@ fn poe2_tablet_charm_jewel_flask_rune_and_unique_ring_queries() {
         return;
     };
     let req = build_query(&tablet, "Standard", &data);
-    assert_eq!(
-        req.query.filters.groups["type_filters"].filters["category"]
-            .option
-            .as_ref()
-            .and_then(pt_trade::FilterOption::as_str),
-        Some("map.tablet")
+    // Tablets and charms search by exact base type rather than relaxed category (matching EE2).
+    assert_eq!(req.query.base_type.as_deref(), Some("Breach Tablet"));
+    assert!(
+        !req.query.filters.groups["type_filters"]
+            .filters
+            .contains_key("category")
     );
 
     let Some((data, charm)) = item_poe2("en", "charm.txt") else {
         return;
     };
     let req = build_query(&charm, "Standard", &data);
-    assert_eq!(
-        req.query.filters.groups["type_filters"].filters["category"]
-            .option
-            .as_ref()
-            .and_then(pt_trade::FilterOption::as_str),
-        Some("flask.charm")
+    assert_eq!(req.query.base_type.as_deref(), Some("Amethyst Charm"));
+    assert!(
+        !req.query.filters.groups["type_filters"]
+            .filters
+            .contains_key("category")
     );
 
     let Some((data, jewel)) = item_poe2("en", "jewel.txt") else {
@@ -1027,7 +1031,7 @@ fn poe2_tablet_charm_jewel_flask_rune_and_unique_ring_queries() {
 }
 
 #[test]
-fn advanced_copy_enables_t1_t2_explicits_and_deduplicates_pseudos() {
+fn advanced_copy_keeps_plain_explicits_off_and_enables_pseudos() {
     let Some((data, ring)) = item_poe2("en", "rare_ring_advanced.txt") else {
         return;
     };
@@ -1039,24 +1043,23 @@ fn advanced_copy_enables_t1_t2_explicits_and_deduplicates_pseudos() {
             .expect("stat choice present")
     };
 
-    // T1 Mana is NOT covered by any enabled pseudo total, so smart defaults turn it on.
+    // Matching EE2's `initUiModFilters`, plain explicit rolls stay off on a regular price check
+    // even when Ctrl+Alt+C labels them T1 or T2.
     assert!(
-        choice_for("maximum Mana").include,
-        "T1 explicit Mana should start enabled"
+        !choice_for("maximum Mana").include,
+        "T1 explicit Mana should start disabled (EE2 parity)"
     );
-    // T5 Cold Resistance starts off.
     assert!(
         !choice_for("Cold Resistance").include,
         "T5 explicit Cold Resistance should start disabled"
     );
-    // T1 Life and T2 Fire Resistance are folded into enabled pseudo totals, so raw lines stay off.
     assert!(
         !choice_for("maximum Life").include,
-        "T1 Life absorbed into pseudo total should be deduplicated"
+        "T1 Life absorbed into pseudo total should be disabled"
     );
     assert!(
         !choice_for("Fire Resistance").include,
-        "T2 Fire Res absorbed into pseudo total should be deduplicated"
+        "T2 Fire Res absorbed into pseudo total should be disabled"
     );
     assert!(
         pseudo
@@ -1090,6 +1093,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
             status: pt_trade::ListingStatus::Available,
             max_age: pt_trade::ListingAge::Any,
             price_currency: None,
+            exact_base: false,
         },
     );
     assert!(
@@ -1108,6 +1112,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
             status: pt_trade::ListingStatus::Securable,
             max_age: pt_trade::ListingAge::Days3,
             price_currency: None,
+            exact_base: false,
         },
     );
     assert_eq!(three_days.query.status.option, "securable");
@@ -1153,6 +1158,7 @@ fn price_currency_option_applies_per_game_filter() {
                 status: pt_trade::ListingStatus::Available,
                 max_age: pt_trade::ListingAge::Any,
                 price_currency: Some(currency),
+                exact_base: false,
             },
         );
         assert_eq!(price_opt(&req).as_deref(), expected, "poe1 {currency:?}");
@@ -1185,8 +1191,222 @@ fn price_currency_option_applies_per_game_filter() {
                 status: pt_trade::ListingStatus::Available,
                 max_age: pt_trade::ListingAge::Any,
                 price_currency: Some(currency),
+                exact_base: false,
             },
         );
         assert_eq!(price_opt(&req).as_deref(), expected, "poe2 {currency:?}");
     }
+}
+
+#[test]
+fn single_tier_jewel_does_not_auto_enable_explicit_mods() {
+    let root = data_root();
+    if !snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        return;
+    }
+    let data = Data::load_for(root, Game::Poe2, "en").expect("poe2 en loads");
+    let text = "\
+Item Class: Jewels
+Rarity: Rare
+Grim Shard
+Emerald
+--------
+Item Level: 78
+--------
+{ Prefix Modifier \"Sharpening\" (Tier: 1) }
+12% increased Critical Hit Chance for Attacks
+{ Prefix Modifier \"Honed\" (Tier: 1) }
+10% increased Attack Speed with Bows
+{ Suffix Modifier \"of Recovery\" (Tier: 1) }
+18% increased Life Recovery from Flasks
+{ Suffix Modifier \"of the Archer\" (Tier: 1) }
+8% increased Projectile Damage";
+    let jewel = pt_item::parse(text, &data).expect("jewel parses");
+    assert_eq!(jewel.category.as_deref(), Some("Jewel"));
+    let (choices, _) = pt_trade::default_choices(&jewel, &data);
+    assert!(
+        choices
+            .iter()
+            .filter(|c| jewel.mods[c.modifier].kind == pt_item::ModifierType::Explicit)
+            .all(|c| !c.include),
+        "single-tier jewel explicits must start disabled: {choices:?}"
+    );
+}
+
+#[test]
+fn multi_tier_equipment_leaves_plain_explicits_off_including_t1_regen() {
+    let root = data_root();
+    if !snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        return;
+    }
+    let data = Data::load_for(root, Game::Poe2, "en").expect("poe2 en loads");
+    let text = "\
+Item Class: Rings
+Rarity: Rare
+Rapture Coil
+Gold Ring
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"P1\" (Tier: 2) }
++65 to maximum Mana
+{ Prefix Modifier \"P2\" (Tier: 1) }
+15% increased Rarity of Items found
+{ Prefix Modifier \"P3\" (Tier: 1) }
++120 to Accuracy Rating
+{ Suffix Modifier \"S1\" (Tier: 1) }
+Regenerate 13.9 Life per second
+{ Suffix Modifier \"S2\" (Tier: 1) }
+10% increased Cast Speed";
+    let ring = pt_item::parse(text, &data).expect("ring parses");
+    let (choices, _) = pt_trade::default_choices(&ring, &data);
+    let enabled: Vec<(Option<u8>, &str)> = choices
+        .iter()
+        .filter(|c| ring.mods[c.modifier].kind == pt_item::ModifierType::Explicit && c.include)
+        .map(|c| {
+            let m = &ring.mods[c.modifier];
+            (m.tier, m.stats[c.stat].stat.as_str())
+        })
+        .collect();
+    assert!(
+        enabled.is_empty(),
+        "expected plain T1/T2 explicits (including Life Regen) disabled by default, got: {enabled:?}"
+    );
+}
+
+#[test]
+fn ee2_parity_ring_boots_and_sanctified_misc_filter() {
+    let root = data_root();
+    if !snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        return;
+    }
+    let data = Data::load_for(root, Game::Poe2, "en").expect("poe2 en loads");
+
+    // 1. PoE 2 Ring: Str -> 2.0x Life (70 + 60 = 130), Chaos Res ON by default, category search,
+    // sanctified = false, fractured_item omitted unless exact_base = true.
+    let ring_text = "\
+Item Class: Rings
+Rarity: Rare
+Storm Band
+Gold Ring
+--------
+Item Level: 82
+--------
++70 to maximum Life
++30 to Strength
++30% to Fire Resistance
++30% to Cold Resistance
++20% to Chaos Resistance";
+    let ring = pt_item::parse(ring_text, &data).expect("ring parses");
+    let (stats, pseudo) = pt_trade::default_choices(&ring, &data);
+    let props = pt_trade::property_choices(&ring);
+    let life = pseudo
+        .iter()
+        .find(|p| p.id == "pseudo.pseudo_total_life")
+        .expect("life pseudo");
+    assert_eq!(life.min, Some(130.0));
+    assert!(life.include);
+    let chaos = pseudo
+        .iter()
+        .find(|p| p.id == "pseudo.pseudo_total_chaos_resistance")
+        .expect("chaos pseudo");
+    assert_eq!(chaos.min, Some(20.0));
+    assert!(chaos.include);
+
+    let relaxed = pt_trade::build_query_with_options(
+        &ring,
+        "Standard",
+        &stats,
+        &props,
+        &pseudo,
+        pt_trade::QueryOptions {
+            status: pt_trade::ListingStatus::Securable,
+            max_age: pt_trade::ListingAge::Any,
+            price_currency: Some(pt_trade::PriceCurrency::ExaltedDivine),
+            exact_base: false,
+        },
+    );
+    assert!(relaxed.query.base_type.is_none());
+    let misc = &relaxed.query.filters.groups["misc_filters"].filters;
+    assert_eq!(
+        misc["sanctified"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("false")
+    );
+    assert!(!misc.contains_key("fractured_item"));
+
+    let exact = pt_trade::build_query_with_options(
+        &ring,
+        "Standard",
+        &stats,
+        &props,
+        &pseudo,
+        pt_trade::QueryOptions {
+            status: pt_trade::ListingStatus::Securable,
+            max_age: pt_trade::ListingAge::Any,
+            price_currency: Some(pt_trade::PriceCurrency::ExaltedDivine),
+            exact_base: true,
+        },
+    );
+    assert_eq!(exact.query.base_type.as_deref(), Some("Gold Ring"));
+    assert_eq!(
+        exact.query.filters.groups["misc_filters"].filters["fractured_item"]
+            .option
+            .as_ref()
+            .and_then(pt_trade::FilterOption::as_str),
+        Some("false")
+    );
+
+    // 2. PoE 2 Boots: 0% Q ES normalized to Q20% (200 * 1.2 * 0.9 = 216), Movement Speed ON,
+    // local ES explicit mod deduplicated.
+    let boots_text = "\
+Item Class: Boots
+Rarity: Rare
+Wind Striders
+Bangled Sandals
+--------
+Energy Shield: 200 (augmented)
+--------
+Item Level: 82
+--------
+{ Prefix Modifier \"Runner\" (Tier: 1) }
+30% increased Movement Speed
+{ Prefix Modifier \"Resplendent\" (Tier: 1) }
++50 to maximum Energy Shield
+{ Suffix Modifier \"of the Drake\" (Tier: 2) }
++30% to Fire Resistance
+{ Suffix Modifier \"of the Seal\" (Tier: 2) }
++30% to Cold Resistance";
+    let boots = pt_item::parse(boots_text, &data).expect("boots parse");
+    let (b_stats, b_pseudo) = pt_trade::default_choices(&boots, &data);
+    let b_props = pt_trade::property_choices(&boots);
+    let es = b_props
+        .iter()
+        .find(|p| p.kind == pt_trade::PropertyKind::EnergyShield)
+        .expect("ES prop");
+    assert_eq!(es.min, Some(216.0));
+    let ms = b_pseudo
+        .iter()
+        .find(|p| p.id == "pseudo.pseudo_increased_movement_speed")
+        .expect("MS pseudo");
+    assert!(ms.include);
+    assert_eq!(ms.min, Some(30.0));
+    let local_es_enabled = b_stats.iter().any(|c| {
+        boots.mods[c.modifier].stats[c.stat]
+            .stat
+            .contains("maximum Energy Shield")
+            && c.include
+    });
+    assert!(!local_es_enabled, "local ES mod must not double-count");
 }

@@ -8,8 +8,9 @@ use pt_trade::{ListingAge, PriceCurrency};
 use crate::config::{ClipboardConfig, Config, CopyMode, PanelAnchor, PanelConfig, PanelOutput};
 use crate::lang::Lang;
 use crate::theme::{
-    DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, button_chip, button_chip_inactive, button_plain,
-    button_primary, button_secondary, card_style, input_style, rule_style, scrollable_style,
+    ACCENT, DANGER, DIM, MONO, MUTED, SEMIBOLD, TEXT, TEXT_SUBTLE, button_chip,
+    button_chip_inactive, button_plain, button_primary, button_secondary, card_style, input_style,
+    rule_style, scrollable_style,
 };
 use crate::{App, Message};
 
@@ -430,16 +431,20 @@ impl App {
                 button(
                     row![
                         text(if draft.restore_clipboard {
-                            "[x]"
+                            "■"
                         } else {
-                            "[ ]"
+                            "□"
                         })
                         .size(11)
                         .font(MONO)
-                        .color(if draft.restore_clipboard { TEXT } else { DIM }),
+                        .color(if draft.restore_clipboard {
+                            ACCENT
+                        } else {
+                            TEXT_SUBTLE
+                        }),
                         text(lang.text("pt.settings.restore_clipboard"))
                             .size(11)
-                            .color(TEXT),
+                            .color(if draft.restore_clipboard { TEXT } else { MUTED }),
                     ]
                     .spacing(6)
                     .align_y(iced::Alignment::Center),
@@ -475,17 +480,17 @@ impl App {
         }
         footer = footer.push(
             row![
-                button(text(format!("[ {} ]", lang.text("pt.settings.save"))).size(11))
-                    .padding([4, 8])
+                button(text(lang.text("pt.settings.save")).size(11))
+                    .padding([4, 10])
                     .style(button_primary)
                     .on_press(Message::SaveSettings),
-                button(text(format!("[ {} ]", lang.text("pt.settings.reset"))).size(11))
-                    .padding([4, 8])
+                button(text(lang.text("pt.settings.reset")).size(11))
+                    .padding([4, 10])
                     .style(button_secondary)
                     .on_press(Message::ResetSettings),
                 space().width(Length::Fill),
-                button(text(format!("[ {} ]", lang.text("pt.settings.cancel"))).size(11))
-                    .padding([4, 8])
+                button(text(lang.text("pt.settings.cancel")).size(11))
+                    .padding([4, 10])
                     .style(button_secondary)
                     .on_press(Message::CloseSettings),
             ]
@@ -534,8 +539,8 @@ fn setting_row<'a>(
 }
 
 fn seg_chip<'a>(label: String, active: bool, on_press: Message) -> Element<'a, Message> {
-    button(text(format!("[ {label} ]")).size(10))
-        .padding([2, 4])
+    button(text(label).size(10))
+        .padding([3, 7])
         .style(if active {
             button_chip
         } else {

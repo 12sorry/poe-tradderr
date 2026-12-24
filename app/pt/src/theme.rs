@@ -9,12 +9,16 @@ use iced::font::Weight;
 use iced::widget::{button, checkbox, container, scrollable, text_input};
 use iced::{Border, Color, Font};
 
-/// Tuff Mono Dark palette (exact HEX values from `examples/tuff/colors.toml`).
+/// Tuff Mono Dark palette (exact HEX values from `examples/tuff/colors.toml`), with quiet
+/// internal borders and subtle surfaces so primary content and active filters stand out cleanly.
 pub(crate) const BG: Color = Color::from_rgb8(0x1c, 0x1d, 0x1b);
 pub(crate) const CARD: Color = Color::from_rgb8(0x24, 0x25, 0x23);
+pub(crate) const SURFACE_ACTIVE: Color = Color::from_rgb8(0x2d, 0x2f, 0x2b);
+pub(crate) const BORDER_SUBTLE: Color = Color::from_rgb8(0x36, 0x38, 0x34);
 pub(crate) const BORDER: Color = Color::from_rgb8(0x75, 0x78, 0x71);
 pub(crate) const BORDER_STRONG: Color = Color::from_rgb8(0xc9, 0xcb, 0xc4);
 pub(crate) const TEXT: Color = Color::from_rgb8(0xc9, 0xcb, 0xc4);
+pub(crate) const TEXT_SUBTLE: Color = Color::from_rgb8(0x69, 0x6c, 0x65);
 pub(crate) const MUTED: Color = Color::from_rgb8(0x8d, 0x90, 0x88);
 pub(crate) const DIM: Color = Color::from_rgb8(0x8d, 0x90, 0x88);
 pub(crate) const SELECT_BG: Color = Color::from_rgb8(0xc9, 0xcb, 0xc4);
@@ -42,7 +46,7 @@ pub(crate) fn panel_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
         background: Some(BG.into()),
         border: Border {
-            color: BORDER_STRONG,
+            color: BORDER,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -54,7 +58,7 @@ pub(crate) fn card_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
         background: Some(CARD.into()),
         border: Border {
-            color: BORDER,
+            color: BORDER_SUBTLE,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -62,39 +66,35 @@ pub(crate) fn card_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
-pub(crate) fn status_bar_style(_theme: &iced::Theme) -> container::Style {
+pub(crate) fn filter_row_active_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(CARD.into()),
-        border: Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
+        background: Some(SURFACE_ACTIVE.into()),
+        border: Border::default(),
         ..container::Style::default()
     }
 }
 
 pub(crate) fn rule_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(BORDER.into()),
+        background: Some(BORDER_SUBTLE.into()),
         ..container::Style::default()
     }
 }
 
 pub(crate) fn rule_strong_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(BORDER_STRONG.into()),
+        background: Some(BORDER.into()),
         ..container::Style::default()
     }
 }
 
-/// Primary brutalist `[ Text ]` button: strong border at rest, inverted on hover/press.
+/// Primary brutalist action button: subtle filled surface with accent border at rest.
 pub(crate) fn button_primary(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let (background, text_color, border) = match status {
         button::Status::Hovered => (SELECT_BG, SELECT_FG, SELECT_BG),
         button::Status::Pressed => (SELECT_BG, SELECT_FG, BORDER_STRONG),
-        button::Status::Disabled => (BG, DIM, BORDER),
-        button::Status::Active => (BG, TEXT, BORDER_STRONG),
+        button::Status::Disabled => (BG, TEXT_SUBTLE, BORDER_SUBTLE),
+        button::Status::Active => (SURFACE_ACTIVE, TEXT, ACCENT),
     };
     button::Style {
         background: Some(background.into()),
@@ -108,13 +108,13 @@ pub(crate) fn button_primary(_theme: &iced::Theme, status: button::Status) -> bu
     }
 }
 
-/// Secondary brutalist `[ Text ]` button: 1px muted border at rest, inverted on hover/press.
+/// Secondary brutalist action button: quiet border at rest, crisper on hover, inverted on press.
 pub(crate) fn button_secondary(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let (background, text_color, border) = match status {
-        button::Status::Hovered => (SELECT_BG, SELECT_FG, SELECT_BG),
+        button::Status::Hovered => (CARD, TEXT, BORDER),
         button::Status::Pressed => (SELECT_BG, SELECT_FG, BORDER_STRONG),
-        button::Status::Disabled => (BG, DIM, BORDER),
-        button::Status::Active => (BG, TEXT, BORDER),
+        button::Status::Disabled => (BG, TEXT_SUBTLE, BORDER_SUBTLE),
+        button::Status::Active => (BG, MUTED, BORDER_SUBTLE),
     };
     button::Style {
         background: Some(background.into()),
@@ -128,7 +128,7 @@ pub(crate) fn button_secondary(_theme: &iced::Theme, status: button::Status) -> 
     }
 }
 
-/// Unbordered clickable line; inverts cleanly on hover.
+/// Unbordered clickable line; brightens gently on hover and inverts on press.
 pub(crate) fn button_plain(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let (background, text_color) = match status {
         button::Status::Hovered => (CARD, TEXT),
@@ -143,15 +143,16 @@ pub(crate) fn button_plain(_theme: &iced::Theme, status: button::Status) -> butt
     }
 }
 
-/// Active/selected toggle chip: inverted `fg <-> bg`, accent border on hover.
+/// Active/selected toggle chip: calm filled surface with accent text and border.
 pub(crate) fn button_chip(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let border = match status {
-        button::Status::Hovered | button::Status::Pressed => ACCENT,
-        _ => BORDER_STRONG,
+    let (background, text_color, border) = match status {
+        button::Status::Hovered | button::Status::Pressed => (SELECT_BG, SELECT_FG, SELECT_BG),
+        button::Status::Disabled => (BG, TEXT_SUBTLE, BORDER_SUBTLE),
+        button::Status::Active => (SURFACE_ACTIVE, ACCENT, ACCENT),
     };
     button::Style {
-        background: Some(SELECT_BG.into()),
-        text_color: SELECT_FG,
+        background: Some(background.into()),
+        text_color,
         border: Border {
             color: border,
             width: 1.0,
@@ -164,9 +165,28 @@ pub(crate) fn button_chip(_theme: &iced::Theme, status: button::Status) -> butto
 /// Inactive toggle chip for filter headers and segmented controls.
 pub(crate) fn button_chip_inactive(_theme: &iced::Theme, status: button::Status) -> button::Style {
     let (background, text_color, border) = match status {
-        button::Status::Hovered | button::Status::Pressed => (SELECT_BG, SELECT_FG, SELECT_BG),
-        button::Status::Disabled => (BG, DIM, BORDER),
-        button::Status::Active => (BG, DIM, BORDER),
+        button::Status::Hovered | button::Status::Pressed => (CARD, TEXT, BORDER),
+        button::Status::Disabled => (Color::TRANSPARENT, TEXT_SUBTLE, BORDER_SUBTLE),
+        button::Status::Active => (Color::TRANSPARENT, TEXT_SUBTLE, BORDER_SUBTLE),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: Border {
+            color: border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Calm summary chip for active filters when the filter editor is collapsed.
+pub(crate) fn button_filter_summary(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let (background, text_color, border) = match status {
+        button::Status::Hovered | button::Status::Pressed => (SURFACE_ACTIVE, TEXT, ACCENT),
+        button::Status::Disabled => (CARD, TEXT_SUBTLE, BORDER_SUBTLE),
+        button::Status::Active => (CARD, TEXT, BORDER),
     };
     button::Style {
         background: Some(background.into()),
@@ -232,8 +252,41 @@ pub(crate) fn input_style(
                 radius: 0.0.into(),
             },
             icon: MUTED,
-            placeholder: DIM,
+            placeholder: TEXT_SUBTLE,
             value: TEXT,
+            selection: SELECTION,
+        }
+    }
+}
+
+/// Compact filter bound input: clear when its row is active, visually muted when inactive.
+pub(crate) fn filter_input_style(
+    valid: bool,
+    active: bool,
+) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style {
+    move |_theme, status| {
+        let border = if !valid {
+            ACCENT
+        } else {
+            match (status, active) {
+                (text_input::Status::Focused { .. }, _) => ACCENT,
+                (text_input::Status::Hovered, true) => BORDER_STRONG,
+                (text_input::Status::Hovered, false) => BORDER,
+                (_, true) => BORDER,
+                (_, false) => BORDER_SUBTLE,
+            }
+        };
+
+        text_input::Style {
+            background: if active { BG.into() } else { CARD.into() },
+            border: Border {
+                color: border,
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            icon: MUTED,
+            placeholder: TEXT_SUBTLE,
+            value: if active { TEXT } else { TEXT_SUBTLE },
             selection: SELECTION,
         }
     }
@@ -259,7 +312,7 @@ pub(crate) fn scrollable_style(
     style.vertical_rail = scrollable::Rail {
         background: Some(CARD.into()),
         border: Border {
-            color: BORDER,
+            color: BORDER_SUBTLE,
             width: 1.0,
             radius: 0.0.into(),
         },

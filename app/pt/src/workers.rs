@@ -18,6 +18,7 @@ use crate::cache::{
     divine_rate, ninja_quote_for, parse_item, poe2_overview_cached, search_cache, search_league,
     unsupported_language_error,
 };
+use crate::compositor::{CompositorWindow, query_game_window};
 use crate::format::error_text;
 use crate::lang::Lang;
 use crate::{CaptureResult, DEBOUNCE_MS, GAME_TITLE, Message, WATCHDOG_SECS, host_game_to_data};
@@ -139,10 +140,10 @@ pub(crate) fn lock(host: &Arc<Mutex<Host>>) -> MutexGuard<'_, Host> {
 }
 
 /// Finds the game on a worker thread.
-pub(crate) async fn connect_host() -> Result<Arc<Host>, String> {
+pub(crate) async fn connect_host() -> Result<(Arc<Host>, Option<CompositorWindow>), String> {
     run_blocking(|| {
         Host::connect(GAME_TITLE)
-            .map(Arc::new)
+            .map(|host| (Arc::new(host), query_game_window()))
             .map_err(|error| error.to_string())
     })
     .await
@@ -183,22 +184,27 @@ pub(crate) async fn capture(
         };
         let capture_ms = started.elapsed().as_millis() as u64;
         let game = host_game_to_data(item.game);
-        tracing::info!(
-            capture_ms,
-            hold_still_down,
-            game = %game.label(),
-            language = item.language,
-            "item captured"
-        );
+        let parse_started = Instant::now();
         let parsed = if pt_data::is_supported_language(item.language) {
             parse_item_caught(game, &item.text, item.language)
         } else {
             Err(unsupported_language_error(item.language, Some(&ui_lang)))
         };
+        let parse_ms = parse_started.elapsed().as_millis() as u64;
+        tracing::info!(
+            capture_ms,
+            parse_ms,
+            hold_still_down,
+            game = %game.label(),
+            language = item.language,
+            "item captured"
+        );
+        let compositor_window = query_game_window();
         Ok(CaptureResult {
             item,
             parsed,
             hold_still_down,
+            compositor_window,
         })
     })
     .await
@@ -218,20 +224,41 @@ fn parse_item_caught(game: Game, text: &str, lang: &str) -> Result<Item, String>
 }
 
 /// Reports the current game window geometry off the UI thread, or `None` if it disappeared.
-pub(crate) async fn host_alive(host: Arc<Mutex<Host>>) -> Option<pt_host::WindowGeometry> {
-    run_blocking(move || lock(&host).game().ok().map(|game| game.geometry))
-        .await
-        .ok()
-        .flatten()
+pub(crate) async fn host_alive(
+    host: Arc<Mutex<Host>>,
+) -> (Option<pt_host::WindowGeometry>, Option<CompositorWindow>) {
+    run_blocking(move || {
+        let geom = lock(&host).game().ok().map(|game| game.geometry);
+        let compositor = geom.and_then(|_| query_game_window());
+        (geom, compositor)
+    })
+    .await
+    .unwrap_or((None, None))
 }
 
-/// Runs the league / currency overview warm-up off the UI thread.
+/// Runs game-data preload and league / currency overview warm-up off the UI thread.
 pub(crate) async fn warm_caches(
     client: pt_trade::Client,
     game: Game,
     league_override: Option<String>,
+    preferred_lang: Option<String>,
 ) {
     let _ = run_blocking(move || {
+        // Warm local item/stat snapshots first so the very first capture parses without disk lag.
+        let _ = crate::cache::game_data(game, "en");
+        if let Some(tag) = preferred_lang.as_deref()
+            && tag != "en"
+            && pt_data::is_supported_language(tag)
+        {
+            let _ = crate::cache::game_data(game, tag);
+        }
+        if preferred_lang.as_deref() != Some("ru")
+            && pt_data::snapshot_dir(&crate::cache::data_root(), game, "ru")
+                .join("items.ndjson")
+                .exists()
+        {
+            let _ = crate::cache::game_data(game, "ru");
+        }
         let Ok(league) = search_league(&client, game, league_override.as_deref()) else {
             return;
         };

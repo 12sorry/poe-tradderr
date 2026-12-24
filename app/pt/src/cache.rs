@@ -573,18 +573,37 @@ pub(crate) fn search_cache() -> &'static Mutex<SearchCache> {
     SEARCH_CACHE.get_or_init(|| Mutex::new(SearchCache::default()))
 }
 
+/// Cached PoE 2 market rate, preferring the full `poe.ninja` `Currency` overview so secondary
+/// currencies (`annul`, `regal`, `alch`, `greater-*`) convert automatically.
+pub(crate) fn cached_poe2_market_rate(league: &str) -> Option<MarketRate> {
+    let in_memory = {
+        let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (league.to_owned(), String::from("Currency"));
+        cache
+            .get(&key)
+            .map(|entry| Arc::clone(&entry.overview))
+            .filter(|ov| ov.rates.is_valid())
+    };
+    if let Some(overview) = in_memory {
+        return Some(MarketRate::Poe2Overview(overview));
+    }
+    cached_poe2_rates(league).map(MarketRate::Poe2)
+}
+
 /// Market conversion rate for pooling mixed listing currencies into one median.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum MarketRate {
     Poe1(f64),
     Poe2(Poe2Rates),
+    Poe2Overview(Arc<Poe2Overview>),
 }
 
 impl MarketRate {
     pub(crate) fn is_valid(&self) -> bool {
-        match *self {
-            MarketRate::Poe1(rate) => rate.is_finite() && rate > 0.0,
+        match self {
+            MarketRate::Poe1(rate) => rate.is_finite() && *rate > 0.0,
             MarketRate::Poe2(rates) => rates.is_valid(),
+            MarketRate::Poe2Overview(overview) => overview.rates.is_valid(),
         }
     }
 
@@ -592,9 +611,9 @@ impl MarketRate {
         if !amount.is_finite() {
             return None;
         }
-        match *self {
+        match self {
             MarketRate::Poe1(chaos_per_divine) => {
-                if !chaos_per_divine.is_finite() || chaos_per_divine <= 0.0 {
+                if !chaos_per_divine.is_finite() || *chaos_per_divine <= 0.0 {
                     return None;
                 }
                 if from == to {
@@ -607,6 +626,7 @@ impl MarketRate {
                 }
             }
             MarketRate::Poe2(rates) => rates.convert(amount, from, to),
+            MarketRate::Poe2Overview(overview) => overview.convert(amount, from, to),
         }
     }
 }
@@ -632,6 +652,9 @@ mod tests {
             account: String::from("seller"),
             character: None,
             status: pt_trade::AccountStatus::Online,
+            is_instant_buyout: false,
+            gone: false,
+            in_demand: false,
             item_level: None,
             stack_size: None,
             corrupted: false,

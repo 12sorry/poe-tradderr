@@ -300,6 +300,8 @@ pub struct QueryOptions {
     /// Optional `trade_filters.filters.price` option; `None` preserves the legacy default
     /// (`chaos_divine` only for non-craftable PoE 1 items).
     pub price_currency: Option<PriceCurrency>,
+    /// When `true`, search the exact item base type (`type`) instead of relaxing to its category.
+    pub exact_base: bool,
 }
 
 /// Option value in a filter payload: string flags/categories or numeric option ids (anointments).
@@ -446,24 +448,73 @@ pub struct StatChoice {
     pub max: Option<f64>,
 }
 
+/// True when a local armour or weapon property modifier is already reflected in the item's
+/// defence or DPS filters (so keeping it enabled would double-count the roll).
+fn is_local_property_stat(stat_ref: &str, item: &Item) -> bool {
+    let trimmed = stat_ref.trim_start_matches('+');
+    let props = item.properties;
+    let has_armour = props.armour.is_some()
+        || props.evasion.is_some()
+        || props.energy_shield.is_some()
+        || props.ward.is_some()
+        || props.block.is_some();
+    if has_armour
+        && matches!(
+            trimmed,
+            "# to Armour"
+                | "# to Evasion Rating"
+                | "# to maximum Energy Shield"
+                | "# to maximum Runic Ward"
+                | "#% increased Armour"
+                | "#% increased Evasion Rating"
+                | "#% increased Energy Shield"
+                | "#% increased Armour and Evasion"
+                | "#% increased Armour and Energy Shield"
+                | "#% increased Evasion and Energy Shield"
+                | "#% increased Armour, Evasion and Energy Shield"
+                | "#% increased Runic Ward"
+                | "#% increased Block chance"
+        )
+    {
+        return true;
+    }
+    let has_weapon = props.physical_damage.is_some()
+        || props.elemental_damage.is_some()
+        || props.attack_speed.is_some()
+        || props.crit_chance.is_some()
+        || props.spirit.is_some();
+    has_weapon
+        && matches!(
+            trimmed,
+            "Adds # to # Physical Damage"
+                | "#% increased Physical Damage"
+                | "#% increased Attack Speed"
+                | "#% to Critical Hit Chance"
+                | "Adds # to # Fire Damage"
+                | "Adds # to # Cold Damage"
+                | "Adds # to # Lightning Damage"
+                | "#% increased Spirit"
+        )
+}
+
 /// The filters a fresh capture starts with: every line that can be searched, relaxed the way the
 /// site's default preset relaxes it, plus the pseudo totals.
 pub fn default_choices(item: &Item, data: &Data) -> (Vec<StatChoice>, Vec<PseudoChoice>) {
     let pseudo = pseudo_choices(item, data);
     let mut stats = stat_choices(item);
     for choice in &mut stats {
-        // Upstream's default preset, mirrored: a plain `Ctrl+C` never says which tier a roll is,
-        // and asking for every explicit line at the item's own roll only finds listings that
-        // rolled all of them — usually none, which is the "No price" dead end. With advanced copy
-        // (`Ctrl+Alt+C`), strong explicit rolls (T1–T2) on non-uniques start switched on. Implicits,
-        // crafts, fractures, and desecrated mods stay on; PoE 2 runes stay off like plain explicits.
+        // Match EE2's `initUiModFilters`: regular price checks leave plain explicit mods unchecked
+        // by default (even T1–T2 rolls such as Life Regeneration or Light Radius), relying on
+        // pseudo totals, defences/DPS, implicits, crafts, fractures, and desecrated mods instead.
+        // PoE 2 runes stay off like plain explicits, and local armour/weapon rolls stay off so
+        // they do not double-count against the item's own defence / DPS filters.
         let modifier = &item.mods[choice.modifier];
-        let strong_explicit = modifier.kind == ModifierType::Explicit
-            && item.rarity != Some(Rarity::Unique)
-            && modifier.tier.is_some_and(|tier| tier <= 2)
-            && choice.searchable;
+        let stat = &modifier.stats[choice.stat];
+        let is_local =
+            modifier.kind == ModifierType::Explicit && is_local_property_stat(&stat.stat, item);
         if modifier.kind == ModifierType::Rune
-            || (modifier.kind == ModifierType::Explicit && !strong_explicit)
+            || is_local
+            || modifier.kind == ModifierType::Explicit
         {
             choice.include = false;
         }
@@ -479,6 +530,27 @@ pub fn default_choices(item: &Item, data: &Data) -> (Vec<StatChoice>, Vec<Pseudo
             .any(|total| total.include && total.sources.contains(&source))
         {
             choice.include = false;
+        }
+    }
+
+    // For uniques with 1..=3 variable rolls, enable them automatically (matching EE2).
+    if item.rarity == Some(Rarity::Unique) {
+        let variable: Vec<usize> = stats
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                let m = &item.mods[c.modifier];
+                let s = &m.stats[c.stat];
+                c.searchable
+                    && matches!(m.kind, ModifierType::Explicit | ModifierType::Implicit)
+                    && s.roll.is_some_and(|r| !r.unscalable && r.min < r.max)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if (1..=3).contains(&variable.len()) {
+            for idx in variable {
+                stats[idx].include = true;
+            }
         }
     }
     (stats, pseudo)
@@ -660,13 +732,73 @@ pub struct PropertyChoice {
     pub max: Option<f64>,
 }
 
+fn is_modifiable_for_q20(item: &Item) -> bool {
+    !item.is_unmodifiable && item.corruption.is_none() && !item.is_mirrored && !item.is_sanctified
+}
+
+/// Scales a quality-affected property (`armour`, `evasion`, `energy_shield`, `physical_damage`)
+/// to 20% quality on modifiable items with `< 20%` quality, matching EE2 `propAt20Quality`.
+fn scale_to_q20(value: f64, item: &Item) -> f64 {
+    if is_modifiable_for_q20(item) {
+        let q = item.quality.unwrap_or(0);
+        if q < 20 {
+            return value * 1.20 / (1.0 + f64::from(q) / 100.0);
+        }
+    }
+    value
+}
+
+fn is_pdps_important(category: Option<&str>) -> bool {
+    matches!(
+        category,
+        Some(
+            "One-Handed Axe"
+                | "Two-Handed Axe"
+                | "One Hand Axe"
+                | "Two Hand Axe"
+                | "One-Handed Sword"
+                | "Two-Handed Sword"
+                | "One Hand Sword"
+                | "Two Hand Sword"
+                | "One-Handed Mace"
+                | "Two-Handed Mace"
+                | "One Hand Mace"
+                | "Two Hand Mace"
+                | "Bow"
+                | "Warstaff"
+                | "Crossbow"
+                | "Spear"
+                | "Flail"
+                | "TrapTool"
+                | "Claw"
+                | "Dagger"
+                | "Rune Dagger"
+        )
+    )
+}
+
+fn normal_max_rune_sockets(category: Option<&str>) -> Option<u32> {
+    match category {
+        Some(
+            "Body Armour" | "Bow" | "Crossbow" | "Staff" | "Warstaff" | "Two Hand Axe"
+            | "Two Hand Mace" | "Two Hand Sword" | "Two-Handed Axe" | "Two-Handed Mace"
+            | "Two-Handed Sword" | "Talisman",
+        ) => Some(2),
+        Some(
+            "Helmet" | "Boots" | "Gloves" | "Shield" | "Buckler" | "CrestShield" | "Targe"
+            | "Focus" | "Wand" | "Sceptre" | "One Hand Axe" | "One Hand Mace" | "One Hand Sword"
+            | "One-Handed Axe" | "One-Handed Mace" | "One-Handed Sword" | "Spear" | "Flail"
+            | "Dagger" | "Claw",
+        ) => Some(1),
+        _ => None,
+    }
+}
+
 /// The property filters a fresh capture starts with.
 ///
-/// Defence values start switched on: they are what makes one copy of a base worth more than
-/// another. Attack speed, crit chance and block start switched off, following upstream, because
-/// they are rarely the reason two similar items differ in price. The dps rows that do not carry
-/// most of the weapon's damage start switched off as well, so a physical weapon is not searched by
-/// its elemental share.
+/// Defence values and weapon physical damage are normalized to 20% quality on modifiable items so
+/// unqualitied drops compare fairly with 20% trade listings (matching Exiled Exchange 2). Attack
+/// speed, crit chance and block start switched off.
 pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
     let props = item.properties;
     let mut choices = Vec::new();
@@ -683,9 +815,21 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
         }
     };
 
-    add(PropertyKind::Armour, props.armour, true);
-    add(PropertyKind::Evasion, props.evasion, true);
-    add(PropertyKind::EnergyShield, props.energy_shield, true);
+    add(
+        PropertyKind::Armour,
+        props.armour.map(|v| scale_to_q20(v, item)),
+        true,
+    );
+    add(
+        PropertyKind::Evasion,
+        props.evasion.map(|v| scale_to_q20(v, item)),
+        true,
+    );
+    add(
+        PropertyKind::EnergyShield,
+        props.energy_shield.map(|v| scale_to_q20(v, item)),
+        true,
+    );
     add(PropertyKind::Ward, props.ward, true);
     add(PropertyKind::Spirit, props.spirit, true);
     add(PropertyKind::Block, props.block, false);
@@ -693,7 +837,7 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
     let attack_speed = props.attack_speed.filter(|speed| *speed > 0.0);
     let physical = attack_speed
         .zip(props.physical_damage)
-        .map(|(speed, damage)| damage * speed);
+        .map(|(speed, damage)| scale_to_q20(damage, item) * speed);
     let elemental = attack_speed
         .zip(props.elemental_damage)
         .map(|(speed, damage)| damage * speed);
@@ -701,18 +845,18 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
         let physical = physical.unwrap_or(0.0);
         let elemental = elemental.unwrap_or(0.0);
         let total = physical + elemental;
-        if physical > 0.0 && elemental > 0.0 {
+        if elemental > 0.0 {
             add(PropertyKind::TotalDps, Some(total), true);
+            add(
+                PropertyKind::ElementalDps,
+                Some(elemental),
+                total > 0.0 && elemental / total >= 0.15,
+            );
         }
         add(
             PropertyKind::PhysicalDps,
             (physical > 0.0).then_some(physical),
-            total > 0.0 && physical / total >= 0.67,
-        );
-        add(
-            PropertyKind::ElementalDps,
-            (elemental > 0.0).then_some(elemental),
-            total > 0.0 && elemental / total >= 0.67,
+            is_pdps_important(item.category.as_deref()) && total > 0.0 && physical / total >= 0.67,
         );
     }
     add(PropertyKind::AttackSpeed, props.attack_speed, false);
@@ -726,9 +870,12 @@ pub fn property_choices(item: &Item) -> Vec<PropertyChoice> {
         });
     }
     if let Some(sockets) = item.rune_sockets.filter(|sockets| *sockets > 0) {
+        let extra = item.game == Game::Poe2
+            && normal_max_rune_sockets(item.category.as_deref())
+                .is_some_and(|normal| u32::from(sockets) > normal);
         choices.push(PropertyChoice {
             kind: PropertyKind::RuneSockets,
-            include: false,
+            include: extra,
             min: Some(f64::from(sockets)),
             max: None,
         });
@@ -822,11 +969,57 @@ pub fn build_query_with_status(
             status,
             max_age: ListingAge::Any,
             price_currency: None,
+            exact_base: false,
         },
     )
 }
 
-/// Like [`build_query_full`], applying explicit [`QueryOptions`] (`status` and `max_age`).
+/// Whether a non-unique craftable item defaults to a category-relaxed search (omitting `type`)
+/// matching Exiled Exchange 2's `searchRelaxed`.
+pub fn uses_category_search(item: &Item) -> bool {
+    if item.rarity == Some(Rarity::Unique) || item.info.craftable.is_none() {
+        return false;
+    }
+    let Some(cat) = item.category.as_deref() else {
+        return false;
+    };
+    if category_trade_id_for(cat, item.game).is_none() {
+        return false;
+    }
+    !matches!(
+        cat,
+        "Cluster Jewel"
+            | "Charm"
+            | "Sanctum Relic"
+            | "Relic"
+            | "TowerAugment"
+            | "Tablet"
+            | "Expedition Logbook"
+            | "ExpeditionLogbook"
+            | "Heist Blueprint"
+            | "Heist Contract"
+            | "Heist Tool"
+            | "Heist Brooch"
+            | "Heist Gear"
+            | "Heist Cloak"
+            | "SoulCore"
+            | "Omen"
+            | "Currency"
+            | "MapFragment"
+            | "PinnacleKey"
+            | "VaultKey"
+            | "Breachstone"
+            | "Gem"
+            | "Active Skill Gem"
+            | "Support Skill Gem"
+            | "MetaSkillGem"
+            | "UncutSkillGem"
+            | "Invitation"
+    )
+}
+
+/// Like [`build_query_full`], applying explicit [`QueryOptions`] (`status`, `max_age`,
+/// `price_currency`, and `exact_base`).
 pub fn build_query_with_options(
     item: &Item,
     league: &str,
@@ -840,15 +1033,17 @@ pub fn build_query_with_options(
     let unique = item.rarity == Some(Rarity::Unique);
     let craftable = item.info.craftable.is_some();
     let corrupted = item.corruption.is_some();
+    let relax_to_category = !unique && !options.exact_base && uses_category_search(item);
 
     if unique {
         // The name and the base type identify a unique; a rarity filter would only add noise.
     } else if craftable {
         filters.set_option("type_filters", "rarity", "nonunique");
-        if let Some(category) = item
-            .category
-            .as_deref()
-            .and_then(|cat| category_trade_id_for(cat, item.game))
+        if relax_to_category
+            && let Some(category) = item
+                .category
+                .as_deref()
+                .and_then(|cat| category_trade_id_for(cat, item.game))
         {
             filters.set_option("type_filters", "category", category);
         }
@@ -856,7 +1051,8 @@ pub fn build_query_with_options(
         filters.set_option("type_filters", "rarity", rarity.trade_name());
     }
 
-    if !item.is_unmodifiable && (craftable || unique) {
+    let is_poe2_waystone = item.game == Game::Poe2 && item.category.as_deref() == Some("Map");
+    if !item.is_unmodifiable && !is_poe2_waystone && (craftable || unique) {
         if let Some(corruption) = item.corruption {
             if item.game == Game::Poe1 && !corruption.twice {
                 filters.set_bool("misc_filters", "twice_corrupted", false);
@@ -867,15 +1063,17 @@ pub fn build_query_with_options(
     }
     if item.game == Game::Poe2 && item.is_sanctified {
         filters.set_bool("misc_filters", "sanctified", true);
+    } else if item.game == Game::Poe2 && craftable && !corrupted && !item.is_sanctified {
+        filters.set_bool("misc_filters", "sanctified", false);
     }
 
-    // Items that are neither corrupted nor mirrored are not mirrored/fractured/split. These three
-    // only exclude, so they are applied to ordinary items and left off the special ones.
+    // Items that are neither corrupted nor mirrored are not mirrored/fractured/split. In normal
+    // price checks (`!exact_base`), fractured rares stay valid comparables (matching EE2).
     if craftable && !corrupted {
         if !item.is_mirrored {
             filters.set_bool("misc_filters", "mirrored", false);
         }
-        if !item.is_fractured && !item.is_mirrored {
+        if options.exact_base && !item.is_fractured && !item.is_mirrored {
             filters.set_bool("misc_filters", "fractured_item", false);
         }
         if item.game == Game::Poe1
@@ -1025,6 +1223,8 @@ pub fn build_query_with_options(
         name: unique.then(|| item.info.ref_name.clone()),
         base_type: if unique {
             item.info.unique.as_ref().map(|unique| unique.base.clone())
+        } else if relax_to_category {
+            None
         } else {
             Some(item.info.ref_name.clone())
         },
@@ -1168,7 +1368,12 @@ pub fn default_range(
         // Nothing is better, so the item has to match the printed value exactly.
         (Some(roll.value), Some(roll.value))
     } else {
-        let (mut min, mut max) = if rarity == Some(Rarity::Unique) && roll.min < roll.max {
+        let perfect_unique = rarity == Some(Rarity::Unique)
+            && roll.min < roll.max
+            && ((better > 0 && roll.value >= roll.max) || (better < 0 && roll.value <= roll.min));
+        let (mut min, mut max) = if perfect_unique {
+            (roll.value, roll.value)
+        } else if rarity == Some(Rarity::Unique) && roll.min < roll.max {
             let range = roll.max - roll.min;
             (
                 percent_delta(roll.value, range, -SEARCH_PERCENT, false, dp),

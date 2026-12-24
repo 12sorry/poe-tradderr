@@ -433,7 +433,7 @@ struct ListenerState<'a> {
     scope: GrabScope,
     focus_atoms: &'a game::FocusAtoms,
     events: &'a mpsc::Sender<HotkeyEvent>,
-    last_emit: Option<(usize, Instant)>,
+    last_emit: Option<(Combo, Instant)>,
     last_grab_action: Option<(usize, Instant)>,
     active_holds: Vec<(Combo, u8)>,
 }
@@ -482,14 +482,28 @@ impl ListenerState<'_> {
                 let _ = self.conn.ungrab_keyboard(event.time);
             }
             let _ = self.conn.flush();
+            if entry.combo.modifiers == 0
+                && let Ok(cookie) = self.conn.get_input_focus()
+            {
+                // Sync barrier so Xwayland finishes `UngrabKeyboard` before `Host` injects
+                // `Ctrl+Alt+C` on its separate X11 connection.
+                let _ = cookie.reply();
+            }
 
-            if self
-                .last_emit
-                .is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD)
+            // Suppress XKB auto-repeat re-triggers while the combo is still physically held
+            // (already consumed above so the repeat does not leak to the game).
+            if self.active_holds.iter().any(|(c, _)| *c == entry.combo)
+                && input::is_combo_held(self.conn, entry.combo)
             {
                 return true;
             }
-            self.last_emit = Some((index, Instant::now()));
+            if self
+                .last_emit
+                .is_some_and(|(other, at)| other == entry.combo && at.elapsed() < REPEAT_GUARD)
+            {
+                return true;
+            }
+            self.last_emit = Some((entry.combo, Instant::now()));
             self.record_hold(entry.combo, entry.keycode);
             tracing::debug!(combo = ?entry.combo, consumed = true, "hotkey pressed");
             if self
@@ -667,13 +681,17 @@ fn listen(
                 {
                     continue;
                 }
-                if state
-                    .last_emit
-                    .is_some_and(|(other, at)| other == index && at.elapsed() < REPEAT_GUARD)
+                if state.active_holds.iter().any(|(c, _)| *c == matched_combo)
+                    && input::is_combo_held(&conn, matched_combo)
                 {
                     continue;
                 }
-                state.last_emit = Some((index, Instant::now()));
+                if state.last_emit.is_some_and(|(other, at)| {
+                    other == matched_combo && at.elapsed() < REPEAT_GUARD
+                }) {
+                    continue;
+                }
+                state.last_emit = Some((matched_combo, Instant::now()));
                 state.record_hold(matched_combo, matched_keycode);
                 tracing::debug!(combo = ?matched_combo, consumed = false, "hotkey pressed (raw fallback)");
                 if events
@@ -687,41 +705,46 @@ fn listen(
                 }
             }
             Event::XinputRawKeyRelease(event) => {
-                if !input::is_injecting() {
-                    let released_mod_mask = keys
-                        .modifiers
-                        .iter()
-                        .find(|(code, _)| *code == event.detail)
-                        .map(|(_, mask)| *mask);
-                    if released_mod_mask.is_some() {
-                        modifiers.release(event.detail);
-                    }
-                    if !state.active_holds.is_empty() {
-                        let mut released = Vec::new();
-                        state.active_holds.retain(|(combo, code)| {
-                            let relevant = if combo.modifiers == 0 {
-                                u32::from(*code) == event.detail
-                            } else {
-                                released_mod_mask.is_some_and(|mask| combo.modifiers & mask != 0)
-                            };
-                            if relevant && !input::is_combo_held(&conn, *combo) {
-                                released.push(*combo);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        let mut closed = false;
-                        for combo in released {
-                            tracing::debug!(?combo, "hotkey hold released");
-                            if events.send(HotkeyEvent::Released(combo)).is_err() {
-                                closed = true;
-                                break;
-                            }
+                let injecting = input::is_injecting();
+                let released_mod_mask = keys
+                    .modifiers
+                    .iter()
+                    .find(|(code, _)| *code == event.detail)
+                    .map(|(_, mask)| *mask);
+                if !injecting && released_mod_mask.is_some() {
+                    modifiers.release(event.detail);
+                }
+                if !state.active_holds.is_empty() {
+                    let mut released = Vec::new();
+                    state.active_holds.retain(|(combo, code)| {
+                        let relevant = if combo.modifiers == 0 {
+                            // Standalone trigger keycodes (e.g. `` ` ``) are never injected by
+                            // `send_copy`, so process their physical release even during
+                            // `InjectGuard`.
+                            u32::from(*code) == event.detail
+                        } else {
+                            !injecting
+                                && released_mod_mask.is_some_and(|mask| combo.modifiers & mask != 0)
+                        };
+                        let stale_prune = !injecting;
+                        if (relevant || stale_prune) && !input::is_combo_held(&conn, *combo) {
+                            released.push(*combo);
+                            false
+                        } else {
+                            true
                         }
-                        if closed {
+                    });
+                    let mut closed = false;
+                    for combo in released {
+                        clear_emit_for(&mut state.last_emit, combo);
+                        tracing::debug!(?combo, "hotkey hold released");
+                        if events.send(HotkeyEvent::Released(combo)).is_err() {
+                            closed = true;
                             break;
                         }
+                    }
+                    if closed {
+                        break;
                     }
                 }
             }
@@ -747,6 +770,12 @@ fn listen(
     ungrab_all(&conn, root, &keys);
     let _ = conn.destroy_window(wake_window);
     let _ = conn.flush();
+}
+
+fn clear_emit_for(last_emit: &mut Option<(Combo, Instant)>, released: Combo) {
+    if last_emit.is_some_and(|(other, _)| other == released) {
+        *last_emit = None;
+    }
 }
 
 fn grab_all(conn: &RustConnection, root: Window, keys: &mut Keys) {
@@ -1010,5 +1039,18 @@ mod tests {
         assert!(Combo::parse("Ctrl+F13").is_err());
         assert!(Combo::parse("Space").is_err());
         assert!(Combo::parse("Tab").is_err());
+    }
+
+    #[test]
+    fn clear_emit_for_resets_only_matching_released_combo() {
+        let backtick = Combo::new(0, 0x0060);
+        let alt_backtick = Combo::new(Combo::ALT, 0x0060);
+        let mut last_emit = Some((backtick, Instant::now()));
+
+        clear_emit_for(&mut last_emit, alt_backtick);
+        assert_eq!(last_emit.map(|(c, _)| c), Some(backtick));
+
+        clear_emit_for(&mut last_emit, backtick);
+        assert!(last_emit.is_none());
     }
 }
