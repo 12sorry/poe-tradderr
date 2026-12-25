@@ -508,6 +508,7 @@ mod tests {
             is_veiled: false,
             is_foil: false,
             talisman_tier: None,
+            affixes: None,
             mods: Vec::new(),
             leftover_sections: Vec::new(),
             raw: String::new(),

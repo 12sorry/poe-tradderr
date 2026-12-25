@@ -287,6 +287,7 @@ enum GrabScope {
 /// Stops the hotkey listener and releases all `XGrabKey` registrations on drop.
 pub struct HotkeysGuard {
     stopped: Arc<AtomicBool>,
+    clear_holds: Arc<AtomicBool>,
     conn: Arc<RustConnection>,
     wake_window: Window,
     wake_atom: Atom,
@@ -295,6 +296,14 @@ pub struct HotkeysGuard {
 }
 
 impl HotkeysGuard {
+    /// Schedules clearing tracked `active_holds` and repeat-guard state on the listener thread.
+    ///
+    /// Needed when a Wayland overlay takes focus and observes the physical key release directly,
+    /// because XWayland may not deliver the matching `XI_RawKeyRelease`.
+    pub fn clear_holds(&self) {
+        self.clear_holds.store(true, Ordering::SeqCst);
+    }
+
     fn detach(mut self) {
         self.detached = true;
     }
@@ -347,19 +356,32 @@ impl Hotkeys {
         let (ready, ready_rx) = mpsc::channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_worker = Arc::clone(&stopped);
+        let clear_holds = Arc::new(AtomicBool::new(false));
+        let clear_holds_worker = Arc::clone(&clear_holds);
 
         let handle = thread::Builder::new()
             .name("pt-hotkeys".to_owned())
             .spawn({
                 let display = display.to_owned();
                 let combos = combos.to_vec();
-                move || listen(&display, &combos, scope, stopped_worker, sender, ready)
+                move || {
+                    listen(
+                        &display,
+                        &combos,
+                        scope,
+                        stopped_worker,
+                        clear_holds_worker,
+                        sender,
+                        ready,
+                    )
+                }
             })?;
 
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(info)) => Ok(Self {
                 guard: HotkeysGuard {
                     stopped,
+                    clear_holds,
                     conn: info.conn,
                     wake_window: info.wake_window,
                     wake_atom: info.wake_atom,
@@ -483,12 +505,26 @@ struct ListenerState<'a> {
     scope: GrabScope,
     focus_atoms: &'a game::FocusAtoms,
     events: &'a mpsc::Sender<HotkeyEvent>,
+    clear_holds: Arc<AtomicBool>,
     last_emit: Option<(Combo, Instant)>,
     last_grab_action: Option<(usize, Instant)>,
     active_holds: Vec<(Combo, u8)>,
 }
 
 impl ListenerState<'_> {
+    fn drain_clear_holds(&mut self) {
+        if self.clear_holds.swap(false, Ordering::SeqCst) {
+            if !self.active_holds.is_empty() || self.last_emit.is_some() {
+                tracing::debug!(
+                    cleared = ?self.active_holds,
+                    "cleared stale hotkey holds after Wayland release/hide"
+                );
+            }
+            self.active_holds.clear();
+            self.last_emit = None;
+        }
+    }
+
     fn record_hold(&mut self, combo: Combo, keycode: u8) {
         if !self.active_holds.iter().any(|(c, _)| *c == combo) {
             self.active_holds.push((combo, keycode));
@@ -542,15 +578,25 @@ impl ListenerState<'_> {
 
             // Suppress XKB auto-repeat re-triggers while the combo is still physically held
             // (already consumed above so the repeat does not leak to the game).
+            self.drain_clear_holds();
             if self.active_holds.iter().any(|(c, _)| *c == entry.combo)
                 && input::is_combo_held(self.conn, entry.combo)
             {
+                tracing::debug!(
+                    combo = ?entry.combo,
+                    active_holds = ?self.active_holds,
+                    "hotkey grab press suppressed (active_holds)"
+                );
                 return true;
             }
             if self
                 .last_emit
                 .is_some_and(|(other, at)| other == entry.combo && at.elapsed() < REPEAT_GUARD)
             {
+                tracing::debug!(
+                    combo = ?entry.combo,
+                    "hotkey grab press suppressed (repeat guard)"
+                );
                 return true;
             }
             self.last_emit = Some((entry.combo, Instant::now()));
@@ -567,6 +613,7 @@ impl ListenerState<'_> {
                 return false;
             }
         } else {
+            tracing::debug!(combo = ?entry.combo, "hotkey grab press replayed (game not focused)");
             let _ = self.conn.allow_events(Allow::REPLAY_KEYBOARD, event.time);
             let _ = self.conn.flush();
         }
@@ -579,6 +626,7 @@ fn listen(
     combos: &[Combo],
     scope: GrabScope,
     stopped: Arc<AtomicBool>,
+    clear_holds: Arc<AtomicBool>,
     events: mpsc::Sender<HotkeyEvent>,
     ready: mpsc::Sender<std::result::Result<ReadyInfo, String>>,
 ) {
@@ -618,6 +666,7 @@ fn listen(
         scope,
         focus_atoms: &focus_atoms,
         events: &events,
+        clear_holds,
         last_emit: None,
         last_grab_action: None,
         active_holds: Vec::new(),
@@ -731,14 +780,24 @@ fn listen(
                 {
                     continue;
                 }
+                state.drain_clear_holds();
                 if state.active_holds.iter().any(|(c, _)| *c == matched_combo)
                     && input::is_combo_held(&conn, matched_combo)
                 {
+                    tracing::debug!(
+                        combo = ?matched_combo,
+                        active_holds = ?state.active_holds,
+                        "hotkey raw press suppressed (active_holds)"
+                    );
                     continue;
                 }
                 if state.last_emit.is_some_and(|(other, at)| {
                     other == matched_combo && at.elapsed() < REPEAT_GUARD
                 }) {
+                    tracing::debug!(
+                        combo = ?matched_combo,
+                        "hotkey raw press suppressed (repeat guard)"
+                    );
                     continue;
                 }
                 state.last_emit = Some((matched_combo, Instant::now()));
@@ -764,6 +823,7 @@ fn listen(
                 if !injecting && released_mod_mask.is_some() {
                     modifiers.release(event.detail);
                 }
+                state.drain_clear_holds();
                 if !state.active_holds.is_empty() {
                     let mut released = Vec::new();
                     state.active_holds.retain(|(combo, code)| {
@@ -1123,5 +1183,14 @@ mod tests {
         assert!(Combo::from_xkb(0, 0xff09).is_err());
         assert!(Combo::from_xkb(Combo::CONTROL, 0x0063).is_err());
         assert!(Combo::from_xkb(0, 0xff1b).is_err());
+    }
+
+    #[test]
+    fn clear_holds_flag_resets_only_when_set() {
+        let flag = Arc::new(AtomicBool::new(false));
+        assert!(!flag.swap(false, Ordering::SeqCst));
+        flag.store(true, Ordering::SeqCst);
+        assert!(flag.swap(false, Ordering::SeqCst));
+        assert!(!flag.swap(false, Ordering::SeqCst));
     }
 }

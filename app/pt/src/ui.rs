@@ -11,12 +11,13 @@ use pt_core::format::{
 };
 use pt_data::Game;
 use pt_trade::{
-    AccountStatus, CorruptedFilter, ListingAge, PriceCurrency, supports_corrupted_filter,
+    AccountStatus, CorruptedFilter, ListingAge, PriceCurrency, SanctifiedFilter,
+    supports_corrupted_filter,
 };
 
 use crate::state::{
-    AppState, BULK_LISTINGS_SHOWN, HotkeyField, LISTINGS_SHOWN, RowKind, SettingsDraft, TradeState,
-    external_links, open_url,
+    AppState, BULK_LISTINGS_SHOWN, HotkeyField, LISTINGS_SHOWN, RowKind, RowTag, SettingsDraft,
+    TradeState, external_links, open_url,
 };
 use crate::theme::{
     ACCENT, BG, BORDER, BORDER_SUBTLE, CARD, MUTED, STATUS_AFK, STATUS_ONLINE, SURFACE_ACTIVE,
@@ -657,6 +658,14 @@ impl OverlayApp {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .is_some_and(supports_corrupted_filter);
+        let show_sanctified = self.state.game == Game::Poe2
+            && (self
+                .state
+                .parsed
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .is_some_and(|item| item.is_sanctified)
+                || self.state.sanctified_filter != SanctifiedFilter::Auto);
 
         ui.flow().w_fill().gap(6).children(|ui| {
             let cur_active = self.state.price_currency != PriceCurrency::Any;
@@ -769,6 +778,30 @@ impl OverlayApp {
                     search_now = true;
                 }
             }
+
+            if show_sanctified {
+                let (key, active) = match self.state.sanctified_filter {
+                    SanctifiedFilter::Sanctified => ("pt.sanctified_filter.sanctified", true),
+                    SanctifiedFilter::Unsanctified => ("pt.sanctified_filter.unsanctified", true),
+                    SanctifiedFilter::Any | SanctifiedFilter::Auto => {
+                        ("pt.sanctified_filter.any", false)
+                    }
+                };
+                let label = self.state.lang.text(key);
+                let btn = ui
+                    .button(if active {
+                        format!("• {label}")
+                    } else {
+                        label
+                    })
+                    .small();
+                let btn = if active { btn.primary() } else { btn.outline() };
+                if btn.clicked() {
+                    self.state.quick_mode = None;
+                    self.state.sanctified_filter = self.state.sanctified_filter.next_preset();
+                    search_now = true;
+                }
+            }
         });
 
         if !self.state.filters_open {
@@ -814,13 +847,14 @@ impl OverlayApp {
         let mut toggled: Option<(usize, bool)> = None;
         let mut edited = false;
         let mut apply_now = false;
-        let min_ph = self.state.lang.text("min");
-        let max_ph = self.state.lang.text("max");
-        let not_searchable = self.state.lang.text("pt.not_searchable");
+        let lang = self.state.lang.clone();
+        let min_ph = lang.text("min");
+        let max_ph = lang.text("max");
+        let not_searchable = lang.text("pt.not_searchable");
         let s = f32::from(self.state.effective_scale_pct()) / 100.0;
         let eff_ratio = s.min(1.35) / s;
-        let ranged_chars = ((44.0 * eff_ratio).round() as usize).clamp(26, 48);
-        let plain_chars = ((56.0 * eff_ratio).round() as usize).clamp(32, 60);
+        let ranged_chars = ((38.0 * eff_ratio).round() as usize).clamp(24, 40);
+        let plain_chars = ((50.0 * eff_ratio).round() as usize).clamp(30, 54);
         let bound_w = (50.0 * s).round();
 
         ui.scroll().w_fill().h_fill().gap(2).children(|ui| {
@@ -848,10 +882,20 @@ impl OverlayApp {
                             ui.text(&not_searchable).text_sm().text_color(TEXT_SUBTLE);
                         } else {
                             let prev = row.include;
-                            let max_chars = if row.ranged {
+                            let tag = row.tag.map(|t| {
+                                let (key, color) = row_tag_style(t);
+                                (lang.text(key), color)
+                            });
+                            let base_chars = if row.ranged {
                                 ranged_chars
                             } else {
                                 plain_chars
+                            };
+                            let max_chars = match &tag {
+                                Some((text, _)) => {
+                                    base_chars.saturating_sub(text.chars().count() + 2).max(18)
+                                }
+                                None => base_chars,
                             };
                             let label = shorten(&row.label, max_chars);
                             ui.checkbox(&mut row.include, label);
@@ -859,6 +903,9 @@ impl OverlayApp {
                                 toggled = Some((idx, row.include));
                             }
                             ui.spacer();
+                            if let Some((text, color)) = tag {
+                                ui.text(text).text_sm().text_color(color);
+                            }
                             if row.ranged {
                                 let min_resp = ui
                                     .text_input(&mut row.min)
@@ -1386,5 +1433,20 @@ fn seg_btn(ui: &mut Ui<'_>, label: &str, active: bool, on_click: impl FnOnce()) 
     let btn = if active { btn.primary() } else { btn.outline() };
     if btn.clicked() {
         on_click();
+    }
+}
+
+fn row_tag_style(tag: RowTag) -> (&'static str, cpui::Color) {
+    match tag {
+        RowTag::Pseudo => ("pt.mod_tag.pseudo", TEXT_SUBTLE),
+        RowTag::Implicit => ("pt.mod_tag.implicit", MUTED),
+        RowTag::Fractured => ("pt.mod_tag.fractured", STATUS_AFK),
+        RowTag::Desecrated => ("pt.mod_tag.desecrated", STATUS_ONLINE),
+        RowTag::Crafted => ("pt.mod_tag.crafted", MUTED),
+        RowTag::Rune => ("pt.mod_tag.rune", MUTED),
+        RowTag::Enchant => ("pt.mod_tag.enchant", MUTED),
+        RowTag::Scourge => ("pt.mod_tag.scourge", ACCENT),
+        RowTag::Prefix => ("pt.mod_tag.prefix", TEXT_SUBTLE),
+        RowTag::Suffix => ("pt.mod_tag.suffix", TEXT_SUBTLE),
     }
 }

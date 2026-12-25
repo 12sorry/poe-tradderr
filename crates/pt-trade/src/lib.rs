@@ -30,8 +30,8 @@ pub use ninja::{NinjaQuote, Poe2Overview, Poe2Rates, short_currency_label};
 pub use pseudo::{PseudoChoice, PseudoSource, pseudo_choices};
 pub use query::{
     CorruptedFilter, FilterOption, Filters, ListingAge, ListingStatus, PriceCurrency,
-    PropertyChoice, PropertyKind, Query, QueryOptions, SearchRequest, StatChoice, StatFilter,
-    StatGroup, build_query, build_query_full, build_query_with, build_query_with_options,
-    build_query_with_status, default_choices, default_range, property_choices,
-    property_display_value, stat_choices, supports_corrupted_filter,
+    PropertyChoice, PropertyKind, Query, QueryOptions, SanctifiedFilter, SearchRequest, StatChoice,
+    StatFilter, StatGroup, build_query, build_query_full, build_query_with,
+    build_query_with_options, build_query_with_status, default_choices, default_range,
+    property_choices, property_display_value, stat_choices, supports_corrupted_filter,
 };

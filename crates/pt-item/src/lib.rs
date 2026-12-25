@@ -19,7 +19,7 @@ use std::fmt;
 
 use pt_data::{BaseType, ClientStrings, Data, Game};
 
-pub use stats::{MatchedStat, Modifier, ModifierType, Roll};
+pub use stats::{AffixCounts, AffixSlot, MatchedStat, Modifier, ModifierType, Roll};
 
 /// What the game prints on the rarity line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +159,8 @@ pub struct Item {
     pub is_veiled: bool,
     pub is_foil: bool,
     pub talisman_tier: Option<u32>,
+    /// Prefix/suffix counts parsed from advanced (`Ctrl+Alt+C`) headers, when present.
+    pub affixes: Option<AffixCounts>,
     /// Modifier sections, with each line resolved against the trade stats.
     pub mods: Vec<Modifier>,
     /// Sections that are neither properties nor modifiers: requirements, gem help text, flavour.
@@ -293,6 +295,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         is_veiled: false,
         is_foil: false,
         talisman_tier: None,
+        affixes: None,
         mods: Vec::new(),
         leftover_sections: Vec::new(),
         raw: text.to_owned(),
@@ -305,6 +308,9 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
 
     let mut leftover = Vec::new();
     let mut mods = Vec::new();
+    let mut prefix_count: u8 = 0;
+    let mut suffix_count: u8 = 0;
+    let mut saw_affix_slot = false;
     for section in &sections {
         // The defence and weapon numbers sit in the same section as quality, so they are read
         // before the section parsers decide whether the section is otherwise known.
@@ -324,6 +330,20 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         let ref_name = (!item.info.ref_name.is_empty()).then_some(item.info.ref_name.as_str());
         if let Some(groups) = advanced::split_section(section, strings) {
             for group in groups {
+                match group.slot {
+                    Some(AffixSlot::Prefix) => {
+                        prefix_count = prefix_count.saturating_add(1);
+                        saw_affix_slot = true;
+                    }
+                    Some(AffixSlot::Suffix) => {
+                        suffix_count = suffix_count.saturating_add(1);
+                        saw_affix_slot = true;
+                    }
+                    None => {}
+                }
+                if group.kind == ModifierType::Fractured {
+                    item.is_fractured = true;
+                }
                 let lines: Vec<String> = if data.game() == Game::Poe2 {
                     group
                         .lines
@@ -359,6 +379,7 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
                 } else {
                     mods.push(Modifier {
                         kind: group.kind,
+                        slot: group.slot,
                         tier: group.tier,
                         stats: matched,
                         unknown,
@@ -392,11 +413,21 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
         } else {
             mods.push(Modifier {
                 kind,
+                slot: None,
                 tier: None,
                 stats: matched,
                 unknown,
             });
         }
+    }
+    if saw_affix_slot {
+        item.affixes = Some(AffixCounts {
+            prefixes: prefix_count,
+            suffixes: suffix_count,
+        });
+    }
+    if mods.iter().any(|m| m.kind == ModifierType::Fractured) {
+        item.is_fractured = true;
     }
     item.mods = mods;
     item.leftover_sections = leftover;

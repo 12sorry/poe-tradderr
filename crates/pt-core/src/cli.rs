@@ -512,6 +512,7 @@ pub fn run_price(args: &[String], config: &config::Config) -> anyhow::Result<()>
             price_currency: Some(currency),
             exact_base: false,
             corrupted: pt_trade::CorruptedFilter::Auto,
+            sanctified: pt_trade::SanctifiedFilter::Auto,
         },
     );
     println!("--- query ---");

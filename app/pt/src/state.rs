@@ -24,11 +24,11 @@ use pt_core::tray::{self, TrayAction, TrayStatus};
 use pt_data::Game;
 use pt_host::hotkey::{Combo, HotkeyEvent, HotkeyPress, Hotkeys, HotkeysGuard};
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host, ScreenSide, WindowGeometry};
-use pt_item::Item;
+use pt_item::{AffixSlot, Item, ModifierType};
 use pt_trade::{
     BulkOutcome, CancelToken, CorruptedFilter, ListingAge, ListingStatus, NinjaQuote, Poe2Rates,
-    PriceCurrency, PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SearchOutcome,
-    StatChoice, property_display_value,
+    PriceCurrency, PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SanctifiedFilter,
+    SearchOutcome, StatChoice, property_display_value,
 };
 
 use crate::layout::{compute_surface_config, output_for_game};
@@ -60,9 +60,24 @@ pub(crate) enum RowKind {
     Property(PropertyKind),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowTag {
+    Pseudo,
+    Implicit,
+    Fractured,
+    Desecrated,
+    Crafted,
+    Rune,
+    Enchant,
+    Scourge,
+    Prefix,
+    Suffix,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FilterRow {
     pub(crate) kind: RowKind,
+    pub(crate) tag: Option<RowTag>,
     pub(crate) label: String,
     pub(crate) searchable: bool,
     pub(crate) include: bool,
@@ -306,6 +321,7 @@ pub(crate) struct AppState {
     pub(crate) instant_buyout: bool,
     pub(crate) exact_base: bool,
     pub(crate) corrupted_filter: CorruptedFilter,
+    pub(crate) sanctified_filter: SanctifiedFilter,
     pub(crate) listing_age: ListingAge,
     pub(crate) price_currency: PriceCurrency,
     pub(crate) busy: bool,
@@ -390,6 +406,7 @@ impl AppState {
             instant_buyout: config.poe2_instant_buyout,
             exact_base: false,
             corrupted_filter: CorruptedFilter::Auto,
+            sanctified_filter: SanctifiedFilter::Auto,
             listing_age: config.listing_age,
             price_currency: config.currency_for(initial_game),
             busy: false,
@@ -414,6 +431,7 @@ impl AppState {
             state.filters = filter_rows(&preview.item, stats, &pseudo, &state.lang);
             state.pseudo = pseudo;
             state.corrupted_filter = CorruptedFilter::initial_for(&preview.item);
+            state.sanctified_filter = SanctifiedFilter::initial_for(&preview.item);
             state.parsed = Some(Ok(preview.item));
             state.filters_open = std::env::var("PT_FILTERS_OPEN")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -678,6 +696,11 @@ impl AppState {
     }
 
     pub(crate) fn hide_panel(&mut self) {
+        tracing::debug!(
+            was_visible = self.handle.is_visible(),
+            quick_mode = ?self.quick_mode,
+            "hide_panel"
+        );
         self.quick_mode = None;
         self.reveal_after_capture = false;
         self.settings_open = false;
@@ -686,6 +709,9 @@ impl AppState {
         self.capture_gen += 1;
         self.pending_capture = None;
         self.cancel_search();
+        if let Some(guard) = &self.hotkey_guard {
+            guard.clear_holds();
+        }
         self.handle.hide();
     }
 
@@ -847,6 +873,14 @@ impl AppState {
             }
             Event::HotkeyPressed(press) => {
                 let combo = press.combo;
+                tracing::debug!(
+                    ?combo,
+                    consumed = press.consumed,
+                    visible = self.handle.is_visible(),
+                    busy = self.busy,
+                    quick_mode = ?self.quick_mode,
+                    "Event::HotkeyPressed"
+                );
                 if combo == self.config.settings_hotkey {
                     if self.handle.is_visible() && self.settings_open {
                         self.close_settings();
@@ -860,6 +894,10 @@ impl AppState {
                     && self.quick_mode == Some(combo)
                     && (self.busy || self.handle.is_visible() || self.reveal_after_capture)
                 {
+                    tracing::debug!(
+                        ?combo,
+                        "Event::HotkeyPressed ignored (already active in quick_mode)"
+                    );
                     return;
                 }
                 let hold_combo = (!is_pin).then_some(combo);
@@ -874,6 +912,7 @@ impl AppState {
                 self.start_capture(trigger_keysym, hold_combo);
             }
             Event::HotkeyReleased(combo) => {
+                tracing::debug!(?combo, quick_mode = ?self.quick_mode, "Event::HotkeyReleased");
                 if self.quick_mode == Some(combo) {
                     self.hide_panel();
                 }
@@ -923,17 +962,32 @@ impl AppState {
                 self.recording_hotkey = None;
             }
             Event::SurfaceKeyReleased(ev) => {
-                if let Some(combo) = self.quick_mode {
-                    let matched = if combo.modifiers != 0 {
+                tracing::debug!(
+                    keysym = format_args!("{:#x}", ev.keysym),
+                    ctrl = ev.ctrl,
+                    shift = ev.shift,
+                    alt = ev.alt,
+                    quick_mode = ?self.quick_mode,
+                    "Event::SurfaceKeyReleased"
+                );
+                let matched = if let Some(combo) = self.quick_mode {
+                    if combo.modifiers != 0 {
                         (combo.modifiers & Combo::CONTROL != 0 && !ev.ctrl)
                             || (combo.modifiers & Combo::SHIFT != 0 && !ev.shift)
                             || (combo.modifiers & Combo::ALT != 0 && !ev.alt)
                     } else {
                         ev.keysym == combo.keysym
-                    };
-                    if matched {
-                        self.hide_panel();
+                            || Combo::from_xkb(0, ev.keysym)
+                                .is_ok_and(|normalized| normalized.keysym == combo.keysym)
                     }
+                } else {
+                    false
+                };
+                if let Some(guard) = &self.hotkey_guard {
+                    guard.clear_holds();
+                }
+                if matched {
+                    self.hide_panel();
                 }
             }
             Event::Captured(capture_gen, result) => {
@@ -945,12 +999,21 @@ impl AppState {
                     return;
                 }
                 if capture_gen != self.capture_gen {
+                    tracing::debug!(
+                        capture_gen,
+                        current_gen = self.capture_gen,
+                        "Event::Captured dropped (stale capture_gen)"
+                    );
                     return;
                 }
                 let reveal = std::mem::take(&mut self.reveal_after_capture);
                 match *result {
                     Ok(captured) => {
                         if self.quick_mode.is_some() && !captured.hold_still_down {
+                            tracing::debug!(
+                                quick_mode = ?self.quick_mode,
+                                "Event::Captured dropped (hold released before capture finished)"
+                            );
                             self.hide_panel();
                             return;
                         }
@@ -983,6 +1046,7 @@ impl AppState {
                             self.filters_open = true;
                             self.exact_base = false;
                             self.corrupted_filter = CorruptedFilter::initial_for(item);
+                            self.sanctified_filter = SanctifiedFilter::initial_for(item);
                             self.trade = TradeState::Idle;
                         } else {
                             self.cancel_search();
@@ -991,6 +1055,11 @@ impl AppState {
                         let ok = parsed.is_ok();
                         self.parsed = Some(parsed);
                         self.captured = Some(captured.item);
+                        tracing::debug!(
+                            reveal,
+                            visible = self.handle.is_visible(),
+                            "calling relayout after capture"
+                        );
                         self.relayout(reveal);
                         if ok {
                             self.start_search(false);
@@ -1140,6 +1209,7 @@ impl AppState {
                         self.filters_open = true;
                         self.exact_base = false;
                         self.corrupted_filter = CorruptedFilter::initial_for(&item);
+                        self.sanctified_filter = SanctifiedFilter::initial_for(&item);
                         self.compositor_window = compositor::query_game_window();
                         self.settings_open = false;
                         self.hide_after_settings = false;
@@ -1428,6 +1498,7 @@ impl AppState {
         self.pseudo = pseudo;
         self.exact_base = false;
         self.corrupted_filter = CorruptedFilter::initial_for(item);
+        self.sanctified_filter = SanctifiedFilter::initial_for(item);
         self.quick_mode = None;
         self.start_search(false);
     }
@@ -1502,6 +1573,7 @@ impl AppState {
             price_currency: Some(self.price_currency),
             exact_base: self.exact_base,
             corrupted: self.corrupted_filter,
+            sanctified: self.sanctified_filter,
         };
         let league_override = self.config.league_override(game).map(str::to_owned);
         let (search, cancel) = self.next_search();
@@ -1625,6 +1697,7 @@ pub(crate) fn filter_rows(
         };
         FilterRow {
             kind: RowKind::Property(choice.kind),
+            tag: None,
             label,
             searchable: true,
             include: choice.include,
@@ -1635,6 +1708,7 @@ pub(crate) fn filter_rows(
     });
     let totals = pseudo.iter().enumerate().map(|(index, choice)| FilterRow {
         kind: RowKind::Pseudo { index },
+        tag: Some(RowTag::Pseudo),
         label: choice.label.clone(),
         searchable: true,
         include: choice.include,
@@ -1649,11 +1723,27 @@ pub(crate) fn filter_rows(
             Some(tier) => format!("[T{tier}] {}", stat.display_localized()),
             None => stat.display_localized(),
         };
+        let tag = match modifier.kind {
+            ModifierType::Implicit => Some(RowTag::Implicit),
+            ModifierType::Fractured => Some(RowTag::Fractured),
+            ModifierType::Desecrated => Some(RowTag::Desecrated),
+            ModifierType::Crafted => Some(RowTag::Crafted),
+            ModifierType::Rune => Some(RowTag::Rune),
+            ModifierType::Enchant => Some(RowTag::Enchant),
+            ModifierType::Scourge => Some(RowTag::Scourge),
+            ModifierType::Explicit => match modifier.slot {
+                Some(AffixSlot::Prefix) => Some(RowTag::Prefix),
+                Some(AffixSlot::Suffix) => Some(RowTag::Suffix),
+                None => None,
+            },
+            _ => None,
+        };
         FilterRow {
             kind: RowKind::Stat {
                 modifier: choice.modifier,
                 stat: choice.stat,
             },
+            tag,
             label,
             searchable: choice.searchable,
             include: choice.include,

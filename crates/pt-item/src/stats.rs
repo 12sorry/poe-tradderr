@@ -154,10 +154,26 @@ fn format_stat_template(template: &str, roll: Option<Roll>) -> String {
     template.replacen('#', &value, 1)
 }
 
+/// Whether an advanced (`Ctrl+Alt+C`) modifier occupies a prefix or suffix slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AffixSlot {
+    Prefix,
+    Suffix,
+}
+
+/// Number of prefix and suffix modifiers parsed from advanced (`Ctrl+Alt+C`) headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffixCounts {
+    pub prefixes: u8,
+    pub suffixes: u8,
+}
+
 /// A group of lines that share one modifier type.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Modifier {
     pub kind: ModifierType,
+    /// Prefix or suffix slot parsed from an advanced (`Ctrl+Alt+C`) header, when available.
+    pub slot: Option<AffixSlot>,
     /// Modifier tier parsed from an advanced (`Ctrl+Alt+C`) header, when available.
     pub tier: Option<u8>,
     pub stats: Vec<MatchedStat>,
@@ -227,6 +243,7 @@ pub fn match_modifiers_poe2(
         }
         return vec![Modifier {
             kind,
+            slot: None,
             tier: None,
             stats,
             unknown,
@@ -260,6 +277,7 @@ pub fn match_modifiers_poe2(
         if !stats.is_empty() {
             out.push(Modifier {
                 kind,
+                slot: None,
                 tier: None,
                 stats,
                 unknown,

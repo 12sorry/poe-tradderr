@@ -437,6 +437,12 @@ pub fn item_summary_badges(item: &pt_item::Item, lang: &Lang) -> Vec<ItemSummary
             accent: false,
         });
     }
+    if let Some(affixes) = item.affixes {
+        badges.push(ItemSummaryBadge {
+            text: lang.f2("pt.badge.affixes", affixes.prefixes, affixes.suffixes),
+            accent: false,
+        });
+    }
 
     if let Some(corruption) = item.corruption {
         let key = if corruption.twice {
@@ -807,6 +813,7 @@ mod tests {
             is_veiled: false,
             is_foil: false,
             talisman_tier: None,
+            affixes: None,
             mods: Vec::new(),
             leftover_sections: Vec::new(),
             raw: String::new(),
@@ -829,6 +836,10 @@ mod tests {
         weapon.rune_sockets = Some(2);
         weapon.quality = Some(20);
         weapon.item_level = Some(79);
+        weapon.affixes = Some(pt_item::AffixCounts {
+            prefixes: 2,
+            suffixes: 3,
+        });
         let wb: Vec<String> = item_summary_badges(&weapon, &en)
             .into_iter()
             .map(|b| b.text)
@@ -843,7 +854,8 @@ mod tests {
                 "Crit 6.5%",
                 "2S",
                 "Q20%",
-                "ilvl 79"
+                "ilvl 79",
+                "P2 · S3"
             ]
         );
 
@@ -854,6 +866,10 @@ mod tests {
         armour.rune_sockets = Some(2);
         armour.quality = Some(20);
         armour.item_level = Some(82);
+        armour.affixes = Some(pt_item::AffixCounts {
+            prefixes: 2,
+            suffixes: 3,
+        });
         armour.is_fractured = true;
         let ab = item_summary_badges(&armour, &ru);
         let at: Vec<&str> = ab.iter().map(|b| b.text.as_str()).collect();
@@ -866,6 +882,7 @@ mod tests {
                 "2 гн.",
                 "К-во 20%",
                 "ур. 82",
+                "П2 · С3",
                 "Расколот"
             ]
         );

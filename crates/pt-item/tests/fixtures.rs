@@ -466,6 +466,11 @@ fn poe2_rare_armour_reads_rune_fractured_desecrated_and_spirit() {
     assert_eq!(item.rune_sockets, Some(2));
     assert_eq!(item.item_level, Some(82));
     assert_eq!(item.quality, Some(20));
+    assert!(
+        item.is_fractured,
+        "plain (fractured) mod must set is_fractured"
+    );
+    assert_eq!(item.affixes, None, "plain copy has no affix slot headers");
 
     let kinds: Vec<(ModifierType, &str)> = item
         .mods
@@ -687,5 +692,29 @@ Item Level: 82
             "localized display should reflect scaled roll: {}",
             stat.display_localized()
         );
+    }
+}
+
+#[test]
+fn advanced_copy_counts_affix_slots_and_marks_fractured() {
+    if let Some(ring) = parse_poe2("en", "rare_ring_advanced.txt") {
+        assert_eq!(
+            ring.affixes,
+            Some(pt_item::AffixCounts {
+                prefixes: 2,
+                suffixes: 2,
+            })
+        );
+        assert!(!ring.is_fractured);
+    }
+    if let Some(ring) = parse("en", "rare_ring_advanced.txt") {
+        assert_eq!(
+            ring.affixes,
+            Some(pt_item::AffixCounts {
+                prefixes: 1,
+                suffixes: 1,
+            })
+        );
+        assert!(ring.is_fractured);
     }
 }

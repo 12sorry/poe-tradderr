@@ -18,13 +18,14 @@
 
 use pt_data::ClientStrings;
 
-use crate::stats::ModifierType;
+use crate::stats::{AffixSlot, ModifierType};
 
-/// One modifier group of an advanced section: its type, optional tier, optional catalyst /
-/// magnitude roll scaling percentage, and printed lines.
+/// One modifier group of an advanced section: its type, optional affix slot, optional tier,
+/// optional catalyst / magnitude roll scaling percentage, and printed lines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdvancedGroup {
     pub kind: ModifierType,
+    pub slot: Option<AffixSlot>,
     pub tier: Option<u8>,
     pub roll_incr: Option<f64>,
     pub lines: Vec<String>,
@@ -50,6 +51,7 @@ pub fn split_section(section: &[String], strings: &ClientStrings) -> Option<Vec<
         if is_header(line) {
             groups.push(AdvancedGroup {
                 kind: kind_of(line, strings),
+                slot: slot_of(line, strings),
                 tier: tier_of(line),
                 roll_incr: roll_incr_of(line, strings),
                 lines: Vec::new(),
@@ -126,6 +128,44 @@ fn kind_of(header: &str, strings: &ClientStrings) -> ModifierType {
     }
 
     ModifierType::Explicit
+}
+
+/// Extracts whether an advanced header describes a prefix or suffix slot.
+pub(crate) fn slot_of(header: &str, strings: &ClientStrings) -> Option<AffixSlot> {
+    let inner = header
+        .strip_prefix('{')
+        .and_then(|line| line.strip_suffix('}'))
+        .unwrap_or(header);
+    let mod_text = inner.split('\u{2014}').next().unwrap_or(inner).trim();
+    let label_lower = type_label(mod_text).to_lowercase();
+
+    for key in [
+        "PREFIX_MODIFIER",
+        "CRAFTED_PREFIX",
+        "FRACTURED_PREFIX",
+        "RARE_ONLY_PREFIX",
+    ] {
+        if let Ok(text) = strings.text(key) {
+            let needle = text.trim().to_lowercase();
+            if !needle.is_empty() && label_lower.contains(&needle) {
+                return Some(AffixSlot::Prefix);
+            }
+        }
+    }
+    for key in [
+        "SUFFIX_MODIFIER",
+        "CRAFTED_SUFFIX",
+        "FRACTURED_SUFFIX",
+        "RARE_ONLY_SUFFIX",
+    ] {
+        if let Ok(text) = strings.text(key) {
+            let needle = text.trim().to_lowercase();
+            if !needle.is_empty() && label_lower.contains(&needle) {
+                return Some(AffixSlot::Suffix);
+            }
+        }
+    }
+    None
 }
 
 /// Extracts the modifier tier number from an advanced header (`(Tier: 1)`, `(Уровень: 3)`, …).
@@ -426,5 +466,55 @@ mod tests {
         assert_eq!(incr_roll(1.5, 20.0, true), 1.8);
         assert_eq!(incr_roll(0.35, 20.0, true), 0.42);
         assert_eq!(incr_roll(-10.0, 20.0, false), -12.0);
+    }
+
+    #[test]
+    fn slot_of_identifies_prefix_and_suffix_in_en_and_ru() {
+        let en = strings();
+        assert_eq!(
+            slot_of("{ Prefix Modifier \"Hale\" (Tier: 1) — Life }", &en),
+            Some(AffixSlot::Prefix)
+        );
+        assert_eq!(
+            slot_of("{ Suffix Modifier \"of the Drake\" (Tier: 2) — Fire }", &en),
+            Some(AffixSlot::Suffix)
+        );
+        assert_eq!(
+            slot_of(
+                "{ Master Crafted Prefix Modifier \"Sprouting\" (Tier: 1) — Life }",
+                &en
+            ),
+            Some(AffixSlot::Prefix)
+        );
+        assert_eq!(
+            slot_of(
+                "{ Fractured Suffix Modifier \"of the Prism\" (Tier: 3) }",
+                &en
+            ),
+            Some(AffixSlot::Suffix)
+        );
+        assert_eq!(
+            slot_of("{ Desecrated Prefix Modifier \"Veiled\" (Tier: 1) }", &en),
+            Some(AffixSlot::Prefix)
+        );
+        assert_eq!(slot_of("{ Implicit Modifier — Elemental }", &en), None);
+
+        let ru = ClientStrings::parse(
+            r#"export default {
+                PREFIX_MODIFIER: 'Префикс',
+                SUFFIX_MODIFIER: 'Суффикс',
+                IMPLICIT_MODIFIER: 'Собственное свойство'
+            }"#,
+        )
+        .expect("ru poe2 strings");
+        assert_eq!(
+            slot_of("{ Расколотое Префикс \"Жизнь\" (Уровень: 1) }", &ru),
+            Some(AffixSlot::Prefix)
+        );
+        assert_eq!(
+            slot_of("{ Суффикс \"дракона\" (Уровень: 2) — Огонь }", &ru),
+            Some(AffixSlot::Suffix)
+        );
+        assert_eq!(slot_of("{ Собственное свойство — Стихии }", &ru), None);
     }
 }

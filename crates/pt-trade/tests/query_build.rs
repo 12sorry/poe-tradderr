@@ -1095,6 +1095,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
             price_currency: None,
             exact_base: false,
             corrupted: pt_trade::CorruptedFilter::Auto,
+            sanctified: pt_trade::SanctifiedFilter::Auto,
         },
     );
     assert!(
@@ -1115,6 +1116,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
             price_currency: None,
             exact_base: false,
             corrupted: pt_trade::CorruptedFilter::Auto,
+            sanctified: pt_trade::SanctifiedFilter::Auto,
         },
     );
     assert_eq!(three_days.query.status.option, "securable");
@@ -1162,6 +1164,7 @@ fn price_currency_option_applies_per_game_filter() {
                 price_currency: Some(currency),
                 exact_base: false,
                 corrupted: pt_trade::CorruptedFilter::Auto,
+                sanctified: pt_trade::SanctifiedFilter::Auto,
             },
         );
         assert_eq!(price_opt(&req).as_deref(), expected, "poe1 {currency:?}");
@@ -1196,6 +1199,7 @@ fn price_currency_option_applies_per_game_filter() {
                 price_currency: Some(currency),
                 exact_base: false,
                 corrupted: pt_trade::CorruptedFilter::Auto,
+                sanctified: pt_trade::SanctifiedFilter::Auto,
             },
         );
         assert_eq!(price_opt(&req).as_deref(), expected, "poe2 {currency:?}");
@@ -1338,6 +1342,7 @@ Item Level: 82
             price_currency: Some(pt_trade::PriceCurrency::ExaltedDivine),
             exact_base: false,
             corrupted: pt_trade::CorruptedFilter::Auto,
+            sanctified: pt_trade::SanctifiedFilter::Auto,
         },
     );
     assert!(relaxed.query.base_type.is_none());
@@ -1363,6 +1368,7 @@ Item Level: 82
             price_currency: Some(pt_trade::PriceCurrency::ExaltedDivine),
             exact_base: true,
             corrupted: pt_trade::CorruptedFilter::Auto,
+            sanctified: pt_trade::SanctifiedFilter::Auto,
         },
     );
     assert_eq!(exact.query.base_type.as_deref(), Some("Gold Ring"));
@@ -1607,4 +1613,121 @@ Item Level: 75";
             .expect("tdps value");
     assert!((tdps - 140.0).abs() < 1e-6);
     assert!(tdps_q20);
+}
+
+#[test]
+fn sanctified_filter_applies_only_to_poe2() {
+    let sanctified_opt = |req: &pt_trade::SearchRequest| {
+        req.query
+            .filters
+            .groups
+            .get("misc_filters")
+            .and_then(|g| g.filters.get("sanctified"))
+            .and_then(|v| v.option.as_ref())
+            .and_then(pt_trade::FilterOption::as_str)
+            .map(str::to_owned)
+    };
+
+    let root = data_root();
+    if snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        let data = Data::load_for(root, Game::Poe2, "en").expect("poe2 en loads");
+        let text = "\
+Item Class: Rings
+Rarity: Rare
+Sacred Coil
+Gold Ring
+--------
+Item Level: 82
+--------
++70 to maximum Life
+--------
+Sanctified";
+        let item = pt_item::parse(text, &data).expect("sanctified ring parses");
+        assert!(item.is_sanctified);
+        assert_eq!(
+            pt_trade::SanctifiedFilter::initial_for(&item),
+            pt_trade::SanctifiedFilter::Sanctified
+        );
+        let (stats, pseudo) = pt_trade::default_choices(&item, &data);
+        let props = pt_trade::property_choices(&item);
+        for (filter, expected) in [
+            (pt_trade::SanctifiedFilter::Auto, Some("true")),
+            (pt_trade::SanctifiedFilter::Any, None),
+            (pt_trade::SanctifiedFilter::Unsanctified, Some("false")),
+            (pt_trade::SanctifiedFilter::Sanctified, Some("true")),
+        ] {
+            let req = pt_trade::build_query_with_options(
+                &item,
+                "Standard",
+                &stats,
+                &props,
+                &pseudo,
+                pt_trade::QueryOptions {
+                    sanctified: filter,
+                    ..pt_trade::QueryOptions::default()
+                },
+            );
+            assert_eq!(
+                sanctified_opt(&req).as_deref(),
+                expected,
+                "poe2 sanctified {filter:?}"
+            );
+        }
+
+        if let Some((data_armour, armour)) = item_poe2("en", "rare_armour.txt") {
+            assert_eq!(
+                pt_trade::SanctifiedFilter::initial_for(&armour),
+                pt_trade::SanctifiedFilter::Auto
+            );
+            let (s, p) = pt_trade::default_choices(&armour, &data_armour);
+            let pr = pt_trade::property_choices(&armour);
+            for (filter, expected) in [
+                (pt_trade::SanctifiedFilter::Auto, Some("false")),
+                (pt_trade::SanctifiedFilter::Any, None),
+                (pt_trade::SanctifiedFilter::Unsanctified, Some("false")),
+                (pt_trade::SanctifiedFilter::Sanctified, Some("true")),
+            ] {
+                let req = pt_trade::build_query_with_options(
+                    &armour,
+                    "Standard",
+                    &s,
+                    &pr,
+                    &p,
+                    pt_trade::QueryOptions {
+                        sanctified: filter,
+                        ..pt_trade::QueryOptions::default()
+                    },
+                );
+                assert_eq!(
+                    sanctified_opt(&req).as_deref(),
+                    expected,
+                    "poe2 normal armour {filter:?}"
+                );
+            }
+        }
+    }
+
+    if let Some((data_poe1, ring)) = item("en", "rare_ring.txt") {
+        assert_eq!(
+            pt_trade::SanctifiedFilter::initial_for(&ring),
+            pt_trade::SanctifiedFilter::Auto
+        );
+        let (s, p) = pt_trade::default_choices(&ring, &data_poe1);
+        let pr = pt_trade::property_choices(&ring);
+        let req = pt_trade::build_query_with_options(
+            &ring,
+            "Covens",
+            &s,
+            &pr,
+            &p,
+            pt_trade::QueryOptions {
+                sanctified: pt_trade::SanctifiedFilter::Sanctified,
+                ..pt_trade::QueryOptions::default()
+            },
+        );
+        assert_eq!(sanctified_opt(&req), None);
+    }
 }

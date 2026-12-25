@@ -348,6 +348,40 @@ pub fn supports_corrupted_filter(item: &Item) -> bool {
     craftable || unique || is_gem || is_poe2_waystone
 }
 
+/// Explicit filter state for PoE 2 `misc_filters.filters.sanctified`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SanctifiedFilter {
+    /// Preserve the legacy item-derived default (`sanctified: true` for sanctified items,
+    /// `sanctified: false` for clean craftable PoE 2 items).
+    #[default]
+    Auto,
+    /// Do not filter by sanctified state.
+    Any,
+    /// Require unsanctified items (`sanctified: "false"`).
+    Unsanctified,
+    /// Require sanctified items (`sanctified: "true"`).
+    Sanctified,
+}
+
+impl SanctifiedFilter {
+    /// Initial toolbar state matching the item's sanctified state.
+    pub fn initial_for(item: &Item) -> Self {
+        if item.game == Game::Poe2 && item.is_sanctified {
+            Self::Sanctified
+        } else {
+            Self::Auto
+        }
+    }
+
+    pub fn next_preset(self) -> Self {
+        match self {
+            Self::Sanctified => Self::Any,
+            Self::Any | Self::Auto => Self::Unsanctified,
+            Self::Unsanctified => Self::Sanctified,
+        }
+    }
+}
+
 /// Trade-level search modifiers applied outside item stats and properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueryOptions {
@@ -360,6 +394,8 @@ pub struct QueryOptions {
     pub exact_base: bool,
     /// Optional override for `misc_filters.filters.corrupted`.
     pub corrupted: CorruptedFilter,
+    /// Optional override for PoE 2 `misc_filters.filters.sanctified`.
+    pub sanctified: SanctifiedFilter,
 }
 
 /// Option value in a filter payload: string flags/categories or numeric option ids (anointments).
@@ -1091,6 +1127,7 @@ pub fn build_query_with_status(
             price_currency: None,
             exact_base: false,
             corrupted: CorruptedFilter::Auto,
+            sanctified: SanctifiedFilter::Auto,
         },
     )
 }
@@ -1196,10 +1233,23 @@ pub fn build_query_with_options(
             }
         }
     }
-    if item.game == Game::Poe2 && item.is_sanctified {
-        filters.set_bool("misc_filters", "sanctified", true);
-    } else if item.game == Game::Poe2 && craftable && !corrupted && !item.is_sanctified {
-        filters.set_bool("misc_filters", "sanctified", false);
+    if item.game == Game::Poe2 {
+        match options.sanctified {
+            SanctifiedFilter::Auto => {
+                if item.is_sanctified {
+                    filters.set_bool("misc_filters", "sanctified", true);
+                } else if craftable && !corrupted {
+                    filters.set_bool("misc_filters", "sanctified", false);
+                }
+            }
+            SanctifiedFilter::Any => {}
+            SanctifiedFilter::Unsanctified => {
+                filters.set_bool("misc_filters", "sanctified", false);
+            }
+            SanctifiedFilter::Sanctified => {
+                filters.set_bool("misc_filters", "sanctified", true);
+            }
+        }
     }
 
     // Items that are neither corrupted nor mirrored are not mirrored/fractured/split. In normal
