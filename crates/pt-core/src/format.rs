@@ -781,7 +781,6 @@ mod tests {
                 name: String::from("Test"),
                 ref_name: String::from("Test"),
                 namespace: String::from("ITEM"),
-                icon: String::new(),
                 w: None,
                 h: None,
                 trade_tag: None,

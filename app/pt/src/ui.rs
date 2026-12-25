@@ -3,21 +3,14 @@
 use std::time::Instant;
 
 use cpui::{App, Key, Shortcut, Style, Ui};
-use pt_core::cache::{MarketRate, cached_divine_rate, cached_poe2_market_rate};
 use pt_core::config::{CopyMode, MAX_SCALE_PCT, MIN_SCALE_PCT, PanelAnchor};
-use pt_core::format::{
-    amount_text, format_listing_price, headline_price, item_summary_badges,
-    median_with_sellers_text, price_amount_text, rate_text, shorten, stat_name,
-};
+use pt_core::format::{amount_text, price_amount_text, rate_text, shorten, stat_name};
 use pt_data::Game;
-use pt_trade::{
-    AccountStatus, CorruptedFilter, ListingAge, PriceCurrency, SanctifiedFilter,
-    supports_corrupted_filter,
-};
+use pt_trade::{AccountStatus, CorruptedFilter, ListingAge, PriceCurrency, SanctifiedFilter};
 
 use crate::state::{
-    AppState, BULK_LISTINGS_SHOWN, HotkeyField, LISTINGS_SHOWN, RowKind, RowTag, SettingsDraft,
-    TradeState, external_links, open_url,
+    AppState, BULK_LISTINGS_SHOWN, HotkeyField, RowKind, RowTag, SettingsDraft, TradeState,
+    open_url,
 };
 use crate::theme::{
     ACCENT, BG, BORDER, BORDER_SUBTLE, CARD, MUTED, STATUS_AFK, STATUS_ONLINE, SURFACE_ACTIVE,
@@ -110,17 +103,10 @@ impl OverlayApp {
             (self.state.lang.text("pt.settings"), path)
         } else {
             match &self.state.parsed {
-                Some(Ok(item)) => {
-                    let hint = self
-                        .state
-                        .lang
-                        .category_hint(item.rarity, item.category.as_deref());
-                    let subtitle = match &item.base_type {
-                        Some(base) if base != &item.name => format!("{hint} · {base}"),
-                        _ => hint,
-                    };
-                    (item.name.to_uppercase(), subtitle)
-                }
+                Some(Ok(_)) => (
+                    self.state.item_view.title.clone(),
+                    self.state.item_view.subtitle.clone(),
+                ),
                 Some(Err(_)) => (
                     self.state.lang.text("pt.unreadable").to_uppercase(),
                     self.state.lang.text("pt.unreadable_hint"),
@@ -159,22 +145,17 @@ impl OverlayApp {
                 }
             });
 
-        if !self.state.settings_open
-            && let Some(Ok(item)) = &self.state.parsed
-        {
-            let badges = item_summary_badges(item, &self.state.lang);
-            if !badges.is_empty() {
-                ui.flow().w_fill().gap(4).children(|ui| {
-                    for badge in badges {
-                        let border_color = if badge.accent { ACCENT } else { BORDER_SUBTLE };
-                        let text_color = if badge.accent { ACCENT } else { MUTED };
-                        ui.container(Style::row().px(5).py(1).bg(CARD).border(1.0, border_color))
-                            .children(|ui| {
-                                ui.text(badge.text).text_sm().text_color(text_color);
-                            });
-                    }
-                });
-            }
+        if !self.state.settings_open && !self.state.item_view.badges.is_empty() {
+            ui.flow().w_fill().gap(4).children(|ui| {
+                for badge in &self.state.item_view.badges {
+                    let border_color = if badge.accent { ACCENT } else { BORDER_SUBTLE };
+                    let text_color = if badge.accent { ACCENT } else { MUTED };
+                    ui.container(Style::row().px(5).py(1).bg(CARD).border(1.0, border_color))
+                        .children(|ui| {
+                            ui.text(&badge.text).text_sm().text_color(text_color);
+                        });
+                }
+            });
         }
     }
 
@@ -385,28 +366,13 @@ impl OverlayApp {
                 };
                 ui.text(footer).text_sm().text_color(TEXT_SUBTLE);
             }
-            TradeState::Ready(outcome) => {
-                let rate = match self.state.game {
-                    Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
-                    Game::Poe2 => cached_poe2_market_rate(&outcome.league),
-                };
-                let target = self.state.price_currency.primary_unit(self.state.game);
-                let head = headline_price(
-                    &self.state.lang,
-                    outcome,
-                    rate.as_ref(),
-                    self.state.price_currency,
-                    self.state.game,
-                );
-                let median =
-                    median_with_sellers_text(&self.state.lang, outcome, rate.as_ref(), target);
+            TradeState::Ready(_) => {
+                let tv = &self.state.trade_view;
                 ui.container(Style::row().w_fill().gap(8).items_center())
                     .children(|ui| {
-                        match &head {
+                        match &tv.headline {
                             Some(h) => {
-                                ui.text(h.primary.clone())
-                                    .text_size(26.0 * s)
-                                    .text_color(TEXT);
+                                ui.text(&h.primary).text_size(26.0 * s).text_color(TEXT);
                                 if let Some(orig) = &h.original {
                                     ui.text(format!("({orig})")).text_sm().text_color(MUTED);
                                 }
@@ -424,17 +390,13 @@ impl OverlayApp {
                                 .text_color(ACCENT);
                         }
                     });
-                if let Some(warning) = head.as_ref().and_then(|h| h.warning.clone()) {
+                if let Some(warning) = tv.headline.as_ref().and_then(|h| h.warning.as_deref()) {
                     ui.text(warning).text_sm().text_color(ACCENT);
                 }
-                ui.text(median).text_sm().text_color(MUTED);
-                ui.text(self.state.lang.count_with(
-                    "pt.listings",
-                    outcome.total as u64,
-                    &outcome.league,
-                ))
-                .text_sm()
-                .text_color(TEXT_SUBTLE);
+                ui.text(&tv.median_line).text_sm().text_color(MUTED);
+                ui.text(&tv.listings_footer)
+                    .text_sm()
+                    .text_color(TEXT_SUBTLE);
             }
         });
 
@@ -496,18 +458,12 @@ impl OverlayApp {
                         widen = true;
                     }
                 } else {
-                    let rate = match self.state.game {
-                        Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
-                        Game::Poe2 => cached_poe2_market_rate(&outcome.league),
-                    };
                     let s = f32::from(self.state.effective_scale_pct()) / 100.0;
-                    let target = self.state.price_currency.primary_unit(self.state.game);
-                    for grouped in outcome.grouped_listings().into_iter().take(LISTINGS_SHOWN) {
-                        let listing = grouped.listing;
-                        let dot_color = if listing.is_instant_buyout {
+                    for row in &self.state.trade_view.grouped_rows {
+                        let dot_color = if row.is_instant_buyout {
                             ACCENT
                         } else {
-                            match listing.status {
+                            match row.status {
                                 AccountStatus::Online => STATUS_ONLINE,
                                 AccountStatus::Afk => STATUS_AFK,
                                 AccountStatus::Offline => TEXT_SUBTLE,
@@ -522,39 +478,31 @@ impl OverlayApp {
                         )
                         .children(|ui| {
                             ui.text("●").text_sm().text_color(dot_color);
-                            match format_listing_price(listing, target, rate.as_ref()) {
-                                Some((primary, Some(orig))) => {
-                                    ui.text(primary).text_color(TEXT);
-                                    ui.text(format!("({orig})"))
-                                        .text_sm()
-                                        .text_color(TEXT_SUBTLE);
-                                }
-                                Some((primary, None)) => {
-                                    ui.text(primary).text_color(TEXT);
-                                }
-                                None => {
-                                    ui.text("—").text_color(TEXT);
-                                }
+                            ui.text(&row.primary).text_color(TEXT);
+                            if let Some(orig) = &row.original {
+                                ui.text(format!("({orig})"))
+                                    .text_sm()
+                                    .text_color(TEXT_SUBTLE);
                             }
-                            if grouped.count > 1 {
-                                ui.text(format!("×{}", grouped.count))
+                            if row.count > 1 {
+                                ui.text(format!("×{}", row.count))
                                     .text_sm()
                                     .text_color(ACCENT);
                             }
                             ui.spacer();
-                            if listing.corrupted {
+                            if row.corrupted {
                                 ui.text(self.state.lang.text("pt.listing_corrupted"))
                                     .text_sm()
                                     .text_color(ACCENT);
                             }
-                            if let Some(ilvl) = listing.item_level {
+                            if let Some(ilvl) = row.item_level {
                                 ui.text(format!("ilvl {ilvl}"))
                                     .text_sm()
                                     .text_color(TEXT_SUBTLE);
                             }
-                            ui.text(self.state.lang.age(listing.age_seconds()))
+                            ui.text(self.state.lang.age(row.age_seconds))
                                 .text_sm()
-                                .text_color(age_color(listing.age_seconds()));
+                                .text_color(age_color(row.age_seconds));
                         });
                     }
                 }
@@ -646,25 +594,10 @@ impl OverlayApp {
             ListingAge::Month1 => "pt.age_filter.1month",
             ListingAge::Months2 => "pt.age_filter.2months",
         };
-        let can_relax_base = self
-            .state
-            .parsed
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_some_and(pt_trade::query::uses_category_search);
-        let can_filter_corrupted = self
-            .state
-            .parsed
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .is_some_and(supports_corrupted_filter);
+        let can_relax_base = self.state.item_view.can_relax_base;
+        let can_filter_corrupted = self.state.item_view.can_filter_corrupted;
         let show_sanctified = self.state.game == Game::Poe2
-            && (self
-                .state
-                .parsed
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .is_some_and(|item| item.is_sanctified)
+            && (self.state.item_view.is_sanctified
                 || self.state.sanctified_filter != SanctifiedFilter::Auto);
 
         ui.flow().w_fill().gap(6).children(|ui| {
@@ -685,6 +618,7 @@ impl OverlayApp {
             if cur_btn.clicked() {
                 self.state.quick_mode = None;
                 self.state.price_currency = self.state.price_currency.next_preset(self.state.game);
+                self.state.refresh_trade_view();
                 search_now = true;
             }
 
@@ -1019,13 +953,12 @@ impl OverlayApp {
                 }
             });
 
-        let links = match &self.state.parsed {
-            Some(Ok(item)) => Some(external_links(self.state.game, item)),
-            _ => None,
-        };
+        let links = &self.state.item_view.links;
+        let settings_label = self.state.lang.text("pt.settings");
+        let mut open_settings = false;
         ui.container(Style::row().w_fill().gap(6).items_center())
             .children(|ui| {
-                if let Some(links) = &links {
+                if let Some(links) = links {
                     if ui.button("Wiki ↗").small().outline().clicked() {
                         open_url(&links.wiki);
                     }
@@ -1037,15 +970,13 @@ impl OverlayApp {
                     }
                 }
                 ui.spacer();
-                if ui
-                    .button(self.state.lang.text("pt.settings"))
-                    .small()
-                    .outline()
-                    .clicked()
-                {
-                    self.state.open_settings();
+                if ui.button(settings_label).small().outline().clicked() {
+                    open_settings = true;
                 }
             });
+        if open_settings {
+            self.state.open_settings();
+        }
     }
 
     fn draw_settings(&mut self, ui: &mut Ui<'_>) {

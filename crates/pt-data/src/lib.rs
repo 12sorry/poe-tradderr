@@ -80,8 +80,6 @@ pub struct BaseType {
     pub ref_name: String,
     pub namespace: String,
     #[serde(default)]
-    pub icon: String,
-    #[serde(default)]
     pub w: Option<u32>,
     #[serde(default)]
     pub h: Option<u32>,
@@ -362,16 +360,18 @@ impl Data {
             .collect();
         let stats: Vec<StatEntry> = read_ndjson(&stats_path)?;
 
+        let items_cap = items.len();
+        let stats_cap = stats.len();
         let mut data = Self {
             game,
             lang: lang.to_owned(),
             strings,
             items,
             stats,
-            items_by_name: HashMap::new(),
-            items_by_ref: HashMap::new(),
-            stats_by_match: HashMap::new(),
-            stats_by_ref: HashMap::new(),
+            items_by_name: HashMap::with_capacity(items_cap),
+            items_by_ref: HashMap::with_capacity(items_cap),
+            stats_by_match: HashMap::with_capacity(stats_cap * 2),
+            stats_by_ref: HashMap::with_capacity(stats_cap),
             pseudo_by_ref: HashMap::new(),
         };
         data.build_indexes();

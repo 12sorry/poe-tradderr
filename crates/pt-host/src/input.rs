@@ -104,13 +104,34 @@ fn key_name_of(keysym: u32) -> Option<&'static str> {
 }
 
 /// Step between pressing separate modifier keys.
-const MODIFIER_STEP_DELAY: Duration = Duration::from_millis(6);
+const MODIFIER_STEP_DELAY: Duration = Duration::from_millis(4);
 /// Step between releasing separate modifier keys after `C` has already been released.
 const MODIFIER_RELEASE_DELAY: Duration = Duration::from_millis(2);
-/// Settle time after pressing modifier(s) before pressing `C` (crosses a 60 FPS frame).
-const MODIFIER_SETTLE_DELAY: Duration = Duration::from_millis(18);
-/// Hold time between pressing `C` and releasing `C` (crosses a 60 FPS frame).
-const KEY_HOLD_DELAY: Duration = Duration::from_millis(18);
+/// Settle time after pressing modifier(s) before pressing `C`.
+const MODIFIER_SETTLE_DELAY: Duration = Duration::from_millis(14);
+/// Hold time between pressing `C` and releasing `C`.
+const KEY_HOLD_DELAY: Duration = Duration::from_millis(14);
+
+/// Cached physical keycodes used by `send_copy_with` so every capture avoids 5+ X11 round trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyKeycodes {
+    pub ctrl_l: u8,
+    pub ctrl_r: Option<u8>,
+    pub alt_l: Option<u8>,
+    pub alt_r: Option<u8>,
+    pub c: u8,
+}
+
+/// Resolves the X11 keycodes needed for plain and advanced item-copy chords.
+pub fn resolve_copy_keycodes(conn: &RustConnection) -> Result<CopyKeycodes> {
+    Ok(CopyKeycodes {
+        ctrl_l: keycode_of(conn, KEYSYM_CONTROL_L)?,
+        ctrl_r: keycode_of(conn, KEYSYM_CONTROL_R).ok(),
+        alt_l: keycode_of(conn, KEYSYM_ALT_L).ok(),
+        alt_r: keycode_of(conn, KEYSYM_ALT_R).ok(),
+        c: game_keycode(conn, KEYSYM_C)?,
+    })
+}
 
 /// Tracks active XTest injections so the raw-event hotkey listener can ignore synthetic modifier
 /// transitions we generated ourselves.
@@ -228,19 +249,22 @@ pub fn is_combo_held(conn: &RustConnection, combo: crate::hotkey::Combo) -> bool
 /// would desync the modifier state and turn the next hotkey into a plain key press. Querying the
 /// X keymap lets us inject only the keys that are not already down.
 pub fn send_copy(conn: &RustConnection, root: Window, advanced: bool) -> Result<()> {
-    let ctrl_l = keycode_of(conn, KEYSYM_CONTROL_L)?;
-    let ctrl_r = keycode_of(conn, KEYSYM_CONTROL_R).ok();
-    let alt_l = if advanced {
-        keycode_of(conn, KEYSYM_ALT_L).ok()
-    } else {
-        None
-    };
-    let alt_r = if advanced {
-        keycode_of(conn, KEYSYM_ALT_R).ok()
-    } else {
-        None
-    };
-    let c = game_keycode(conn, KEYSYM_C)?;
+    let keys = resolve_copy_keycodes(conn)?;
+    send_copy_with(conn, root, advanced, keys)
+}
+
+/// Sends `Ctrl+C` (plain) or `Ctrl+Alt+C` (advanced) using pre-resolved [`CopyKeycodes`].
+pub fn send_copy_with(
+    conn: &RustConnection,
+    root: Window,
+    advanced: bool,
+    keys: CopyKeycodes,
+) -> Result<()> {
+    let ctrl_l = keys.ctrl_l;
+    let ctrl_r = keys.ctrl_r;
+    let alt_l = if advanced { keys.alt_l } else { None };
+    let alt_r = if advanced { keys.alt_r } else { None };
+    let c = keys.c;
 
     let keymap = conn
         .query_keymap()

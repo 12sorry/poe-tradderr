@@ -476,7 +476,6 @@ mod tests {
                 name: ref_name.to_owned(),
                 ref_name: ref_name.to_owned(),
                 namespace: String::from("ITEM"),
-                icon: String::new(),
                 w: None,
                 h: None,
                 trade_tag: None,

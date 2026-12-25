@@ -263,7 +263,6 @@ pub fn parse(text: &str, data: &Data) -> Result<Item, ParseError> {
             name: String::new(),
             ref_name: String::new(),
             namespace: String::new(),
-            icon: String::new(),
             w: None,
             h: None,
             trade_tag: None,

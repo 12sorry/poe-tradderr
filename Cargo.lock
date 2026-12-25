@@ -660,7 +660,7 @@ checksum = "6d51f0c7bf121307a9761bd66107007fc58ffd8332cd782adc6ea844f892b99c"
 [[package]]
 name = "cpui-layer-shell"
 version = "0.1.0"
-source = "git+https://github.com/12sorry/cpui-layer-shell.git?branch=main#14bd8cb72d86c867d14a19da52c56ba3d526a697"
+source = "git+https://github.com/12sorry/cpui-layer-shell.git?branch=main#4663bac7a661aedd5b2c1c5858f7097faf01fae2"
 dependencies = [
  "cpui",
  "libc",

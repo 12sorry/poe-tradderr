@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use cpui_layer_shell::{KeyPressEvent, KeyReleaseEvent, LayerShellHandle};
 use pt_core::cache::{
-    data_root, divine_rate, game_data, ninja_quote_for, parse_item, poe2_overview_cached,
-    search_cache, search_league, unsupported_language_error,
+    MarketRate, cached_divine_rate, cached_poe2_market_rate, divine_rate, game_data,
+    ninja_quote_for, parse_item, poe2_overview_cached, search_cache, search_league,
+    unsupported_language_error,
 };
 pub(crate) use pt_core::cli::{GAME_TITLE, LISTINGS_SHOWN, Preview, host_game_to_data};
 use pt_core::compositor::{self, CompositorWindow};
@@ -17,7 +18,11 @@ use pt_core::config::{
     ClipboardConfig, Config, CopyMode, MAX_SCALE_PCT, MIN_SCALE_PCT, PanelAnchor, PanelConfig,
     PanelOutput,
 };
-use pt_core::format::{amount_text, bound, bound_text, error_text, loosened, sentence_case};
+use pt_core::format::{
+    HeadlinePrice, ItemSummaryBadge, amount_text, bound, bound_text, error_text,
+    format_listing_price, headline_price, item_summary_badges, loosened, median_with_sellers_text,
+    sentence_case,
+};
 use pt_core::instance::{self, ControlCommand, ControlReply};
 use pt_core::lang::{self, Lang};
 use pt_core::tray::{self, TrayAction, TrayStatus};
@@ -26,15 +31,16 @@ use pt_host::hotkey::{Combo, HotkeyEvent, HotkeyPress, Hotkeys, HotkeysGuard};
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host, ScreenSide, WindowGeometry};
 use pt_item::{AffixSlot, Item, ModifierType};
 use pt_trade::{
-    BulkOutcome, CancelToken, CorruptedFilter, ListingAge, ListingStatus, NinjaQuote, Poe2Rates,
-    PriceCurrency, PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SanctifiedFilter,
-    SearchOutcome, StatChoice, property_display_value,
+    AccountStatus, BulkOutcome, CancelToken, CorruptedFilter, ListingAge, ListingStatus,
+    NinjaQuote, Poe2Rates, PriceCurrency, PropertyChoice, PropertyKind, PseudoChoice, QueryOptions,
+    SanctifiedFilter, SearchOutcome, StatChoice, property_display_value, supports_corrupted_filter,
 };
 
 use crate::layout::{compute_surface_config, output_for_game};
 
 pub(crate) const DEBOUNCE_MS: u64 = 350;
-pub(crate) const WATCHDOG_SECS: u64 = 3;
+pub(crate) const WATCHDOG_DISCONNECTED_SECS: u64 = 2;
+pub(crate) const WATCHDOG_CONNECTED_SECS: u64 = 5;
 pub(crate) const BULK_LISTINGS_SHOWN: usize = 4;
 
 pub(crate) fn open_url(url: &str) {
@@ -247,6 +253,38 @@ pub(crate) enum HotkeyField {
     Settings,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ItemViewCache {
+    pub(crate) title: String,
+    pub(crate) subtitle: String,
+    pub(crate) badges: Vec<ItemSummaryBadge>,
+    pub(crate) links: Option<ExternalLinks>,
+    pub(crate) can_relax_base: bool,
+    pub(crate) can_filter_corrupted: bool,
+    pub(crate) is_sanctified: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedListingRow {
+    pub(crate) status: AccountStatus,
+    pub(crate) is_instant_buyout: bool,
+    pub(crate) primary: String,
+    pub(crate) original: Option<String>,
+    pub(crate) count: usize,
+    pub(crate) corrupted: bool,
+    pub(crate) item_level: Option<u32>,
+    pub(crate) age_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TradeViewCache {
+    pub(crate) headline: Option<HeadlinePrice>,
+    pub(crate) median_line: String,
+    pub(crate) listings_footer: String,
+    pub(crate) grouped_rows: Vec<CachedListingRow>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ExternalLinks {
     pub(crate) wiki: String,
     pub(crate) poedb: String,
@@ -338,6 +376,8 @@ pub(crate) struct AppState {
     pub(crate) suppress_escape_once: bool,
     pub(crate) applied_scale_pct: u16,
     pub(crate) settings_draft: SettingsDraft,
+    pub(crate) item_view: ItemViewCache,
+    pub(crate) trade_view: TradeViewCache,
 }
 
 impl AppState {
@@ -423,6 +463,8 @@ impl AppState {
             suppress_escape_once: false,
             applied_scale_pct: config.panel.effective_scale_pct(),
             settings_draft: SettingsDraft::from_config(&config),
+            item_view: ItemViewCache::default(),
+            trade_view: TradeViewCache::default(),
             config,
         };
 
@@ -433,6 +475,8 @@ impl AppState {
             state.corrupted_filter = CorruptedFilter::initial_for(&preview.item);
             state.sanctified_filter = SanctifiedFilter::initial_for(&preview.item);
             state.parsed = Some(Ok(preview.item));
+            state.refresh_item_view();
+            state.refresh_trade_view();
             state.filters_open = std::env::var("PT_FILTERS_OPEN")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
@@ -492,21 +536,30 @@ impl AppState {
     fn spawn_watchdog(&self) {
         let (tx, handle) = self.emit_sender();
         let host_slot = Arc::clone(&self.host_slot);
+        let initial_cw = self.compositor_window.clone();
         std::thread::spawn(move || {
+            let mut last_geom: Option<WindowGeometry> = None;
+            let mut last_cw: Option<CompositorWindow> = initial_cw;
             loop {
                 let current_host = host_slot
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                match current_host {
+                let sleep_secs = match current_host {
                     None => {
                         let result = Host::connect(GAME_TITLE)
-                            .map(|h| (Arc::new(Mutex::new(h)), compositor::query_game_window()))
+                            .map(|h| {
+                                let cw = compositor::query_game_window();
+                                last_geom = h.game_geometry();
+                                last_cw = cw.clone();
+                                (Arc::new(Mutex::new(h)), cw)
+                            })
                             .map_err(|e| e.to_string());
                         if tx.send(Event::Connected(result)).is_err() {
                             return;
                         }
                         handle.request_redraw();
+                        WATCHDOG_DISCONNECTED_SECS
                     }
                     Some(host) => {
                         let geom = host
@@ -516,13 +569,19 @@ impl AppState {
                             .ok()
                             .map(|g| g.geometry);
                         let cw = geom.and_then(|_| compositor::query_game_window());
-                        if tx.send(Event::HostChecked(geom, cw)).is_err() {
-                            return;
+                        // Only wake the UI thread when window presence or geometry actually changed.
+                        if geom.is_none() || geom != last_geom || cw != last_cw {
+                            last_geom = geom;
+                            last_cw = cw.clone();
+                            if tx.send(Event::HostChecked(geom, cw)).is_err() {
+                                return;
+                            }
+                            handle.request_redraw();
                         }
-                        handle.request_redraw();
+                        WATCHDOG_CONNECTED_SECS
                     }
-                }
-                std::thread::sleep(Duration::from_secs(WATCHDOG_SECS));
+                };
+                std::thread::sleep(Duration::from_secs(sleep_secs));
             }
         });
     }
@@ -586,20 +645,13 @@ impl AppState {
         let league_override = self.config.league_override(game).map(str::to_owned);
         let preferred_lang = lang::forced().or_else(|| self.config.language.clone());
         std::thread::spawn(move || {
-            let _ = game_data(game, "en");
-            if let Some(tag) = preferred_lang.as_deref()
-                && tag != "en"
-                && pt_data::is_supported_language(tag)
-            {
-                let _ = game_data(game, tag);
-            }
-            if preferred_lang.as_deref() != Some("ru")
-                && pt_data::snapshot_dir(&data_root(), game, "ru")
-                    .join("items.ndjson")
-                    .exists()
-            {
-                let _ = game_data(game, "ru");
-            }
+            // Warm only the active/configured language to keep idle RSS low; secondary client
+            // languages load lazily on first capture.
+            let target_lang = preferred_lang
+                .as_deref()
+                .filter(|tag| pt_data::is_supported_language(tag))
+                .unwrap_or("en");
+            let _ = game_data(game, target_lang);
             let Ok(league) = search_league(&client, game, league_override.as_deref()) else {
                 return;
             };
@@ -607,6 +659,82 @@ impl AppState {
                 let _ = poe2_overview_cached(&client, &league, "Currency");
             }
         });
+    }
+
+    pub(crate) fn refresh_item_view(&mut self) {
+        self.item_view = match &self.parsed {
+            Some(Ok(item)) => {
+                let hint = self
+                    .lang
+                    .category_hint(item.rarity, item.category.as_deref());
+                let subtitle = match &item.base_type {
+                    Some(base) if base != &item.name => format!("{hint} · {base}"),
+                    _ => hint,
+                };
+                ItemViewCache {
+                    title: item.name.to_uppercase(),
+                    subtitle,
+                    badges: item_summary_badges(item, &self.lang),
+                    links: Some(external_links(self.game, item)),
+                    can_relax_base: pt_trade::query::uses_category_search(item),
+                    can_filter_corrupted: supports_corrupted_filter(item),
+                    is_sanctified: item.is_sanctified,
+                }
+            }
+            _ => ItemViewCache::default(),
+        };
+    }
+
+    pub(crate) fn refresh_trade_view(&mut self) {
+        let TradeState::Ready(outcome) = &self.trade else {
+            self.trade_view = TradeViewCache::default();
+            return;
+        };
+        let rate = match self.game {
+            Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
+            Game::Poe2 => cached_poe2_market_rate(&outcome.league),
+        };
+        let target = self.price_currency.primary_unit(self.game);
+        let headline = headline_price(
+            &self.lang,
+            outcome,
+            rate.as_ref(),
+            self.price_currency,
+            self.game,
+        );
+        let median_line = median_with_sellers_text(&self.lang, outcome, rate.as_ref(), target);
+        let listings_footer =
+            self.lang
+                .count_with("pt.listings", outcome.total as u64, &outcome.league);
+        let grouped_rows = outcome
+            .grouped_listings()
+            .into_iter()
+            .take(LISTINGS_SHOWN)
+            .map(|grouped| {
+                let listing = grouped.listing;
+                let (primary, original) = match format_listing_price(listing, target, rate.as_ref())
+                {
+                    Some((p, o)) => (p, o),
+                    None => (String::from("—"), None),
+                };
+                CachedListingRow {
+                    status: listing.status,
+                    is_instant_buyout: listing.is_instant_buyout,
+                    primary,
+                    original,
+                    count: grouped.count,
+                    corrupted: listing.corrupted,
+                    item_level: listing.item_level,
+                    age_seconds: listing.age_seconds(),
+                }
+            })
+            .collect();
+        self.trade_view = TradeViewCache {
+            headline,
+            median_line,
+            listings_footer,
+            grouped_rows,
+        };
     }
 
     pub(crate) fn relayout(&self, force_show: bool) {
@@ -732,6 +860,8 @@ impl AppState {
         }
         self.client.set_poesessid(config.effective_poesessid());
         self.config = config;
+        self.refresh_item_view();
+        self.refresh_trade_view();
         self.ensure_hotkeys();
         self.relayout(false);
         self.notice_is_wait = false;
@@ -788,6 +918,8 @@ impl AppState {
         }
         self.client.set_poesessid(new_config.effective_poesessid());
         self.config = new_config;
+        self.refresh_item_view();
+        self.refresh_trade_view();
         self.ensure_hotkeys();
         self.notice = Some(self.lang.text("pt.settings.saved"));
         self.notice_is_error = false;
@@ -1025,7 +1157,9 @@ impl AppState {
                             self.sync_tray_status();
                         }
                         self.game_geometry = Some(captured.item.game_geometry);
-                        self.compositor_window = captured.compositor_window;
+                        if captured.compositor_window.is_some() {
+                            self.compositor_window = captured.compositor_window;
+                        }
                         self.last_pointer_side = captured.item.pointer_side;
                         let language = captured.item.language;
                         if !self.lang_forced {
@@ -1055,6 +1189,8 @@ impl AppState {
                         let ok = parsed.is_ok();
                         self.parsed = Some(parsed);
                         self.captured = Some(captured.item);
+                        self.refresh_item_view();
+                        self.refresh_trade_view();
                         tracing::debug!(
                             reveal,
                             visible = self.handle.is_visible(),
@@ -1092,6 +1228,7 @@ impl AppState {
                     Ok(outcome) => self.trade = TradeState::Ready(Box::new(outcome)),
                     Err(error) => self.trade = TradeState::Failed(error),
                 }
+                self.refresh_trade_view();
             }
             Event::Exchanged(id, result) if id == self.search => {
                 self.searching = false;
@@ -1100,6 +1237,7 @@ impl AppState {
                     Ok(outcome) => self.trade = TradeState::Bulk(Box::new(outcome)),
                     Err(error) => self.trade = TradeState::Failed(error),
                 }
+                self.refresh_trade_view();
             }
             Event::NinjaQuoted(id, result) if id == self.search => {
                 self.searching = false;
@@ -1108,6 +1246,7 @@ impl AppState {
                     Ok(quote) => self.trade = TradeState::Ninja(Box::new(quote)),
                     Err(error) => self.trade = TradeState::Failed(error),
                 }
+                self.refresh_trade_view();
             }
             Event::TradeNotice(id, notice) if id == self.search => {
                 let text = match notice {
@@ -1144,7 +1283,7 @@ impl AppState {
                 }
             },
             Event::Control(command, reply) => self.handle_control(*command, reply),
-            Event::RateUpdated => {}
+            Event::RateUpdated => self.refresh_trade_view(),
             _ => {}
         }
     }
@@ -1237,6 +1376,8 @@ impl AppState {
                             }),
                         });
                         self.parsed = Some(Ok(item));
+                        self.refresh_item_view();
+                        self.refresh_trade_view();
                         self.relayout(true);
                         if search {
                             self.start_search(false);
@@ -1378,6 +1519,8 @@ impl AppState {
             trigger_keysym,
         };
         let ui_lang = self.lang.clone();
+        let known_geom = self.game_geometry;
+        let has_cw = self.compositor_window.is_some();
         let (tx, handle) = self.emit_sender();
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -1408,11 +1551,16 @@ impl AppState {
                     game = %game.label(),
                     "item captured"
                 );
+                let compositor_window = if !has_cw || Some(item.game_geometry) != known_geom {
+                    compositor::query_game_window()
+                } else {
+                    None
+                };
                 Ok(CaptureResult {
                     item,
                     parsed,
                     hold_still_down,
-                    compositor_window: compositor::query_game_window(),
+                    compositor_window,
                 })
             })();
             let _ = tx.send(Event::Captured(capture_gen, Box::new(result)));

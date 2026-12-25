@@ -19,7 +19,7 @@ use x11rb::rust_connection::RustConnection;
 pub use game::{GameKind, GameWindow, ScreenSide, WindowGeometry};
 
 /// How long to wait for the game to put the item text into the clipboard.
-const POLL_DELAY: Duration = Duration::from_millis(5);
+const POLL_DELAY: Duration = Duration::from_millis(2);
 const POLL_TIMEOUT: Duration = Duration::from_millis(600);
 /// If the clipboard is still empty after this long while the game holds focus, send one more
 /// copy chord in the configured mode (by then the player's fingers are off the hotkey).
@@ -149,6 +149,8 @@ pub struct Host {
     /// Interned once: a capture polls the clipboard several times and each lookup is a round trip.
     clipboard_atoms: clipboard::Atoms,
     clipboard_owner: clipboard::Owner,
+    /// Lazily cached X11 keycodes for `Ctrl+C` / `Ctrl+Alt+C` injection.
+    copy_keycodes: Option<input::CopyKeycodes>,
 }
 
 impl std::fmt::Debug for Host {
@@ -197,6 +199,7 @@ impl Host {
                         clipboard_window,
                         clipboard_atoms,
                         clipboard_owner,
+                        copy_keycodes: None,
                     });
                 }
                 None => tried.push(format!("{display_name} (no game window)")),
@@ -342,12 +345,20 @@ impl Host {
         } else {
             // Standalone consumed hotkeys already released the X11 passive grab; give Wine a brief
             // settle window to process `FocusIn(NotifyUngrab)` before `Ctrl+Alt+C`.
-            std::thread::sleep(Duration::from_millis(6));
+            std::thread::sleep(Duration::from_millis(2));
         }
         let release_ms = release_started.elapsed().as_millis() as u64;
 
+        let copy_keys = match self.copy_keycodes {
+            Some(keys) => keys,
+            None => {
+                let keys = input::resolve_copy_keycodes(&self.conn)?;
+                self.copy_keycodes = Some(keys);
+                keys
+            }
+        };
         let send_started = std::time::Instant::now();
-        input::send_copy(&self.conn, self.root, options.advanced_copy)?;
+        input::send_copy_with(&self.conn, self.root, options.advanced_copy, copy_keys)?;
         let mut send_ms = send_started.elapsed().as_millis() as u64;
 
         let started = std::time::Instant::now();
@@ -417,7 +428,7 @@ impl Host {
                     "retrying copy chord after empty clipboard poll"
                 );
                 let retry_started = std::time::Instant::now();
-                input::send_copy(&self.conn, self.root, retry_advanced)?;
+                input::send_copy_with(&self.conn, self.root, retry_advanced, copy_keys)?;
                 send_ms += retry_started.elapsed().as_millis() as u64;
             }
 

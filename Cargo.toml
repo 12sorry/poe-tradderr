@@ -42,3 +42,8 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

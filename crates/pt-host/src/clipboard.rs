@@ -112,7 +112,7 @@ pub fn inspect(conn: &RustConnection, window: Window, atoms: &Atoms) -> Result<C
     if owner == x11rb::NONE {
         return Ok(ClipboardState::Empty);
     }
-    if let Some(text) = read(conn, window, atoms)? {
+    if let Some(text) = read_with_owner(conn, window, atoms, owner)? {
         return Ok(ClipboardState::Text(text));
     }
     let owner_after = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
@@ -129,12 +129,21 @@ pub fn inspect(conn: &RustConnection, window: Window, atoms: &Atoms) -> Result<C
 /// time. Large contents transferred with `INCR` are not supported yet; item text is far below the
 /// size where X11 switches to `INCR`.
 pub fn read(conn: &RustConnection, window: Window, atoms: &Atoms) -> Result<Option<String>> {
-    let clipboard = atoms.clipboard;
-    let owner = conn.get_selection_owner(clipboard)?.reply()?.owner;
-    tracing::debug!(owner, requestor = window, "reading the clipboard");
+    let owner = conn.get_selection_owner(atoms.clipboard)?.reply()?.owner;
     if owner == x11rb::NONE {
         return Ok(None);
     }
+    read_with_owner(conn, window, atoms, owner)
+}
+
+fn read_with_owner(
+    conn: &RustConnection,
+    window: Window,
+    atoms: &Atoms,
+    owner: Window,
+) -> Result<Option<String>> {
+    let clipboard = atoms.clipboard;
+    tracing::debug!(owner, requestor = window, "reading the clipboard");
 
     conn.convert_selection(
         window,
