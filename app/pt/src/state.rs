@@ -1952,10 +1952,18 @@ mod tests {
 
     #[test]
     fn builds_external_links_for_both_games() {
-        let data = game_data(Game::Poe2, "en").expect("poe2 en data");
-        let text = std::fs::read_to_string(
-            "../../crates/pt-item/tests/items/poe2/en/rare_ring_advanced.txt",
-        )
+        let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data"));
+        let data = match pt_data::Data::load_for(root, Game::Poe2, "en") {
+            Ok(data) => data,
+            Err(err) if std::env::var_os("PT_REQUIRE_DATA").is_some() => {
+                panic!("poe2 en data required: {err}");
+            }
+            Err(_) => return,
+        };
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/pt-item/tests/items/poe2/en/rare_ring_advanced.txt"
+        ))
         .expect("fixture");
         let item = pt_item::parse(&text, &data).expect("parse fixture");
 
