@@ -1,0 +1,42 @@
+# Maintainer: 12sorry
+pkgname=poetradderr
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native Linux Wayland price-check overlay for Path of Exile 1 & 2'
+arch=('x86_64')
+url='https://github.com/12sorry/poe-tradderr'
+license=('MIT')
+depends=('libxkbcommon' 'wayland' 'glibc' 'gcc-libs')
+makedepends=('cargo' 'git')
+optdepends=(
+    'ttf-jetbrains-mono: recommended UI font'
+    'xdg-utils: open trade, wiki, PoEDB, and Craft of Exile links'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# Run `updpkgsums` after creating the v0.1.0 tag on GitHub.
+sha256sums=('SKIP')
+
+prepare() {
+    cd "poe-tradderr-${pkgver}"
+    export RUSTUP_TOOLCHAIN=1.99.1
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+    cargo data-sync
+}
+
+build() {
+    cd "poe-tradderr-${pkgver}"
+    export RUSTUP_TOOLCHAIN=1.99.1
+    cargo build --release --locked --offline -p poetradderr
+}
+
+package() {
+    cd "poe-tradderr-${pkgver}"
+    install -Dm755 target/release/poetradderr "${pkgdir}/usr/bin/poetradderr"
+
+    install -d "${pkgdir}/usr/share/poe-tradderr"
+    cp -R data "${pkgdir}/usr/share/poe-tradderr/data"
+
+    install -Dm644 packaging/poetradderr.desktop "${pkgdir}/usr/share/applications/poetradderr.desktop"
+    install -Dm644 packaging/poetradderr.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/poetradderr.svg"
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

@@ -4,16 +4,20 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  PT_REQUIRE_DATA: "1"
 
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: System headers
         run: |
@@ -22,24 +26,39 @@ jobs:
             libwayland-dev libxkbcommon-dev
       - name: Fetch pinned game data
         run: cargo data-sync
+      - name: Run workspace tests
+        run: cargo test --workspace
       - name: Build release binary
-        run: cargo build --release -p poetradderr
-      - name: Package tarball
+        run: cargo build --release --locked -p poetradderr
+      - name: Stage tarball and smoke-test installer
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
-          strip target/release/poetradderr
           pkg="poetradderr-${TAG}-linux-x86_64"
           stage="dist/${pkg}"
           mkdir -p "$stage"
           cp target/release/poetradderr "$stage/"
-          cp -R data packaging README.md LICENSE "$stage/"
+          cp -R data packaging README.md README.en.md LICENSE "$stage/"
+          PREFIX=/tmp/pt-release-smoke sh "$stage/packaging/install.sh" --no-build
+          /tmp/pt-release-smoke/bin/poetradderr --version
+          rm -rf /tmp/pt-release-smoke
+          cp packaging/install-release.sh dist/install-release.sh
           tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
-          (cd dist && sha256sum "${pkg}.tar.gz" > SHA256SUMS)
+          (cd dist && sha256sum "${pkg}.tar.gz" install-release.sh > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poetradderr-${{ github.ref_name }}-linux-x86_64
+          path: |
+            dist/poetradderr-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/install-release.sh
+            dist/SHA256SUMS
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             dist/poetradderr-${{ github.ref_name }}-linux-x86_64.tar.gz
+            dist/install-release.sh
             dist/SHA256SUMS

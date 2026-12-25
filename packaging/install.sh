@@ -90,8 +90,16 @@ if [ "$link_binary" = 1 ]; then
 	mkdir -p "$bindir"
 	ln -sfn "$root/target/release/$package" "$bindir/poetradderr"
 else
+	if [ -x "$root/target/release/$package" ]; then
+		src_bin="$root/target/release/$package"
+	elif [ -x "$root/$package" ]; then
+		src_bin="$root/$package"
+	else
+		echo "error: release binary not found ($root/target/release/$package or $root/$package)" >&2
+		exit 1
+	fi
 	# A copy, not a link: the binary keeps working if the checkout is moved or cleaned.
-	install -Dm755 "$root/target/release/$package" "$bindir/poetradderr"
+	install -Dm755 "$src_bin" "$bindir/poetradderr"
 fi
 
 echo "installing game data into $datadir/data"
@@ -120,9 +128,15 @@ install -Dm644 "$root/packaging/poetradderr.desktop" "$appdir/poetradderr.deskto
 # absolute path out so a launcher works even when ~/.local/bin is not on it.
 sed -i "s|^Exec=poetradderr$|Exec=$bindir/poetradderr|" "$appdir/poetradderr.desktop"
 
-command -v desktop-file-validate >/dev/null 2>&1 && desktop-file-validate "$appdir/poetradderr.desktop"
-command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$appdir" >/dev/null 2>&1 || true
-command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$icondir" >/dev/null 2>&1 || true
+if command -v desktop-file-validate >/dev/null 2>&1; then
+	desktop-file-validate "$appdir/poetradderr.desktop"
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+	update-desktop-database "$appdir" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+	gtk-update-icon-cache -f -t "$icondir" >/dev/null 2>&1 || true
+fi
 
 echo "installed $bindir/poetradderr"
 if [ "$link_binary" = 1 ]; then

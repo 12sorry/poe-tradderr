@@ -12,7 +12,7 @@ on:
 
 env:
   # The parser and query tests read the snapshot pinned in `data.lock`. Without
-  # it they finish in 0,00 s and assert nothing, so a skip is a failure here;
+  # it they finish in 0.00 s and assert nothing, so a skip is a failure here;
   # the guard lives in the test helpers they share.
   PT_REQUIRE_DATA: "1"
 
@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -51,7 +51,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: Xvfb
         run: |
@@ -80,6 +80,48 @@ jobs:
           # choice is covered by the unit tests in `pt_host::input`, and the
           # real remap is the manual `xmodmap` recipe in the README.
 
+  package:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: System headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev
+      - uses: actions/cache@v4
+        id: game-data
+        with:
+          path: data
+          key: pt-data-${{ hashFiles('data.lock') }}
+      - if: steps.game-data.outputs.cache-hit != 'true'
+        run: cargo data-sync
+      - name: Build release binary
+        run: cargo build --release --locked -p poetradderr
+      - name: Stage tarball and smoke-test installer
+        run: |
+          set -eu
+          pkg="poetradderr-ci-linux-x86_64"
+          stage="dist/${pkg}"
+          mkdir -p "$stage"
+          cp target/release/poetradderr "$stage/"
+          cp -R data packaging README.md README.en.md LICENSE "$stage/"
+          PREFIX=/tmp/pt-ci-install sh "$stage/packaging/install.sh" --no-build
+          /tmp/pt-ci-install/bin/poetradderr --version
+          rm -rf /tmp/pt-ci-install
+          tar -C dist -czf "dist/${pkg}.tar.gz" "$pkg"
+          (cd dist && sha256sum "${pkg}.tar.gz" > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: poetradderr-ci-linux-x86_64
+          path: |
+            dist/poetradderr-ci-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+          retention-days: 7
+
   upstream-data:
     # Pinned data keeps CI reproducible; this job does the opposite on purpose:
     # it runs the same tests against whatever upstream `master` carries today,
@@ -89,7 +131,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: System headers
         run: |
