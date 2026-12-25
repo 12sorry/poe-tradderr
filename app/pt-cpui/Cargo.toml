@@ -13,8 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-cpui = { git = "https://github.com/12sorry/cpui.git", branch = "dev" }
-cpui-layer-shell = { git = "https://github.com/12sorry/cpui.git", branch = "dev" }
+cpui = "0.4.3"
+cpui-layer-shell = { git = "https://github.com/12sorry/cpui-layer-shell.git", branch = "main" }
 pt-core.workspace = true
 pt-data.workspace = true
 pt-host.workspace = true
