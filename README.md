@@ -8,6 +8,8 @@
 >
 > По духу это **WTFPL — Do What The Fuck You Want To Public License**: делайте с этим что хотите, претензии не принимаются. Формально в репозитории лежит [MIT](./LICENSE).
 
+![Оверлей poe-tradderr в теме Tuff Mono: прайсчек и детектор прайсфикса](./docs/screens/showcase.png)
+
 Один бинарник `poetradderr` автоматически определяет, какое окно запущено — **Path of Exile 1** (`steam_app_238960`) или **Path of Exile 2** (`steam_app_2694490`). Старый фронтенд на `iced` сохранён в архивной ветке `legacy-iced`.
 
 ## Замеры
@@ -36,6 +38,9 @@
 - **Цены и фильтры уровня EE2**: пересчёт в одну валюту по курсам `poe.ninja` с дисковым кэшем (`rates.json`, TTL 6 ч), счётчик `P/S` аффиксов, метки типов модов (`IMP`, `CFT`, `FRC`, `DES`, `RUNE`, `ENC`, `PSEUDO`), нормализация `(Q20)`, фильтры `Corrupted` / `Sanctified` / `Instant buyout` / возраст листинга, псевдо-тоталы, дедупликация продавцов (`collapse = true`), `Allocates`, `Retry` с обратным отсчётом на `429`.
 - **Буфер без сюрпризов**: нетекстовое содержимое (скриншоты/картинки) не затирается, пустой буфер корректно освобождается, временные записи помечаются `x-kde-passwordManagerHint = secret`.
 - **Настройки и масштаб**: `Shift+Space` открывает встроенные настройки (хоткеи, язык, лиги PoE 1/PoE 2, валюта, режим копирования, `POESESSID`, сторона/монитор, масштаб `85%`–`160%`). Всё пишется в `~/.config/poe-tradderr/config.toml` атомарно.
+
+![Настройки poe-tradderr](./docs/screens/overlay-settings.png)
+
 - **CLI для диагностики и разработки**: `--doctor`, `--status`, `--capture-once`, `--parse`, `--price`, `--preview`, `--ctl`.
 
 ## Установка и запуск
@@ -155,6 +160,7 @@ crates/pt-trade/        торговый API, rate-limit, псевдо-стат�
 xtask/                  cargo data-sync и cargo xt dev|check|preview
 packaging/              install.sh, install-release.sh, PKGBUILD, .desktop, .svg
 docs/architecture.md    подробное описание архитектуры
+docs/screens/           актуальные скриншоты оверлея
 .github/workflows/      ci.yml (fmt/clippy/test/Xvfb/package) и release.yml
 ```
 

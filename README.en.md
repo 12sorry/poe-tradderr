@@ -8,6 +8,8 @@ Lightweight native Linux/Wayland price-check overlay for **Path of Exile 1 and P
 >
 > In spirit this is **WTFPL — Do What The Fuck You Want To Public License**: do whatever you want with it, no complaints accepted. Formally the repository uses [MIT](./LICENSE).
 
+![poe-tradderr overlay in Tuff Mono theme: price check and price-fix detection](./docs/screens/showcase.png)
+
 A single `poetradderr` binary auto-detects whether the active window is **Path of Exile 1** (`steam_app_238960`) or **Path of Exile 2** (`steam_app_2694490`). The legacy `iced` frontend is archived in branch `legacy-iced`.
 
 ## Benchmarks
@@ -36,6 +38,9 @@ Measured on one machine (`i7-8700`, `15 GiB RAM`, Linux Wayland / `niri`, releas
 - **EE2-grade pricing & filters**: unified currency conversion via `poe.ninja` with disk cache (`rates.json`, 6 h TTL), `P/S` affix counter, mod-type tags (`IMP`, `CFT`, `FRC`, `DES`, `RUNE`, `ENC`, `PSEUDO`), `(Q20)` normalization, `Corrupted` / `Sanctified` / `Instant buyout` / listing-age toggles, pseudo totals, seller deduplication (`collapse = true`), `Allocates`, and `Retry` countdown on `429`.
 - **Clipboard hygiene**: non-text contents (screenshots/images) are preserved, empty clipboards are properly released, and transient capture writes carry `x-kde-passwordManagerHint = secret`.
 - **In-panel settings & scaling**: `Shift+Space` edits hotkeys, language, PoE 1/2 leagues, currency, copy mode, `POESESSID`, panel anchor/monitor, and UI scale (`85%`–`160%`), written atomically to `~/.config/poe-tradderr/config.toml`.
+
+![poe-tradderr settings](./docs/screens/overlay-settings.png)
+
 - **Diagnostics CLI**: `--doctor`, `--status`, `--capture-once`, `--parse`, `--price`, `--preview`, `--ctl`.
 
 ## Install & Run
@@ -155,6 +160,7 @@ crates/pt-trade/        trade API client, rate limits, pseudo stats, bulk, poe.n
 xtask/                  cargo data-sync and cargo xt dev|check|preview
 packaging/              install.sh, install-release.sh, PKGBUILD, .desktop, .svg
 docs/architecture.md    detailed architecture notes (Russian)
+docs/screens/           current overlay screenshots
 .github/workflows/      ci.yml (fmt/clippy/test/Xvfb/package) and release.yml
 ```
 
