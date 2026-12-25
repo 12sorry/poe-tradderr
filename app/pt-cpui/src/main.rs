@@ -8,64 +8,54 @@ mod ui;
 use std::sync::mpsc;
 
 use cpui_layer_shell::{KeyboardInteractivity, Layer, LayerShellOptions};
-use pt_core::cache::game_data;
-use pt_core::compositor;
 use pt_core::config::Config;
-use pt_core::logging;
-use pt_data::Game;
+use pt_core::{cli, compositor, instance, logging};
 
 use crate::layout::compute_surface_config;
-use crate::state::{AppState, Event, PreviewItem};
+use crate::state::{AppState, Event};
 use crate::theme::{mono_fonts, tuff_mono_theme};
 use crate::ui::OverlayApp;
 
-fn parse_preview(args: &[String]) -> anyhow::Result<Option<PreviewItem>> {
-    let Some(first) = args.first().map(String::as_str) else {
-        return Ok(None);
-    };
-    if first != "--preview" {
-        anyhow::bail!(
-            "unknown argument {first:?}; expected --preview <item.txt> [lang] [--game poe1|poe2]"
-        );
-    }
-    let mut game = Game::Poe1;
-    let mut rest = Vec::new();
-    let mut iter = args[1..].iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--game" {
-            let val = iter
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("missing value for --game"))?;
-            game = match val.as_str() {
-                "poe1" => Game::Poe1,
-                "poe2" => Game::Poe2,
-                other => anyhow::bail!("unknown game {other:?}; expected poe1 or poe2"),
-            };
-        } else {
-            rest.push(arg.clone());
-        }
-    }
-    let Some(path) = rest.first() else {
-        anyhow::bail!("usage: poetradderr-cpui --preview <item.txt> [lang] [--game poe1|poe2]");
-    };
-    let lang = rest.get(1).map(String::as_str).unwrap_or("en");
-    let text = std::fs::read_to_string(path)?;
-    let data = game_data(game, lang).map_err(anyhow::Error::msg)?;
-    let item = pt_item::parse(&text, &data).map_err(anyhow::Error::msg)?;
-    Ok(Some(PreviewItem {
-        game,
-        item,
-        data,
-        lang: lang.to_owned(),
-    }))
-}
-
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let preview = parse_preview(&args)?;
     let (config, warnings) = Config::load();
-    if preview.is_none() {
-        let _ = logging::init();
+    let preview = match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            cli::print_help("poetradderr-cpui");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            cli::print_version("poetradderr-cpui");
+            return Ok(());
+        }
+        Some("--status" | "--capture-once") => return cli::run_headless(&args),
+        Some("--parse") => return cli::run_parse(&args),
+        Some("--price") => return cli::run_price(&args, &config),
+        Some("--doctor") => return cli::run_doctor(&args, &config, &warnings),
+        Some("--ctl") => return cli::run_ctl(&args),
+        Some("--preview") => Some(cli::preview_item(&args)?),
+        Some(other) => anyhow::bail!("unknown argument {other:?}; pass --help for usage"),
+        None => None,
+    };
+
+    // Claim single-instance ownership before initializing rotating logs so a secondary launch
+    // does not rotate logs out from under the running overlay.
+    if preview.is_none() && instance::claim() == instance::Startup::Secondary {
+        return Ok(());
+    }
+    let _socket_guard = preview.is_none().then_some(instance::SocketGuard);
+
+    let log = if preview.is_some() {
+        logging::init_terminal();
+        None
+    } else {
+        logging::init()
+    };
+    if let Some(path) = &log {
+        tracing::info!(log = %path.display(), "poe traderr (cpui) started");
+    }
+    for warning in &warnings {
+        tracing::warn!("{warning}");
     }
 
     let (tx, rx) = mpsc::channel();

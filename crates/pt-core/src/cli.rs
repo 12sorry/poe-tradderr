@@ -1,25 +1,68 @@
-//! Headless CLI subcommands (`--status`, `--capture-once`, `--parse`, `--price`, `--preview`,
-//! `--doctor`, `--ctl`).
+//! Headless CLI subcommands (`--help`, `--version`, `--status`, `--capture-once`, `--parse`,
+//! `--price`, `--preview`, `--doctor`, `--ctl`).
 
 use std::sync::Arc;
 
 use pt_data::{Data, Game};
-use pt_host::{CaptureOptions, Host};
+use pt_host::{CaptureOptions, GameKind, Host};
 use pt_item::Item;
 
 use crate::cache::{MarketRate, game_data, ninja_quote_for, parse_item, search_league};
 use crate::config;
 use crate::format::{amount_text, median_text, rate_text};
+use crate::instance;
 use crate::lang::Lang;
-use crate::{GAME_TITLE, LISTINGS_SHOWN, host_game_to_data};
+
+pub const GAME_TITLE: &str = "Path of Exile";
+/// A price check shows the cheapest few deduplicated listings; the browser link shows the rest.
+pub const LISTINGS_SHOWN: usize = 8;
+
+pub fn host_game_to_data(game: GameKind) -> Game {
+    match game {
+        GameKind::Poe1 => Game::Poe1,
+        GameKind::Poe2 => Game::Poe2,
+    }
+}
+
+/// Prints CLI usage for the given binary name.
+pub fn print_help(bin_name: &str) {
+    println!(
+        "\
+{bin_name} {}
+Native Linux Wayland overlay for Path of Exile 1 & 2.
+
+USAGE:
+  {bin_name} [OPTIONS]
+
+OPTIONS:
+  -h, --help                                 Show this help message
+  -V, --version                              Show version information
+      --doctor [--offline]                   Run non-intrusive health diagnostics
+      --ctl <command...>                     Send a command to the running overlay
+      --preview <item.txt> [lang] [--game]   Open overlay with an item from disk
+      --parse <item.txt> [lang] [--game]     Parse item text from disk
+      --price <item.txt> [lang] [--game]     Parse item text and run a live trade query
+      --status                               Print game window info and exit
+      --capture-once                         Capture hovered item once and print it
+
+FLAGS:
+      --game <poe1|poe2>                     Override game (defaults to PT_GAME or poe1)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+/// Prints version information for the given binary name.
+pub fn print_version(bin_name: &str) {
+    println!("{bin_name} {}", env!("CARGO_PKG_VERSION"));
+}
 
 /// `--preview` hands the panel an item from a file and the language it was written in.
 #[derive(Clone)]
-pub(crate) struct Preview {
-    pub(crate) game: Game,
-    pub(crate) data: Arc<Data>,
-    pub(crate) item: Item,
-    pub(crate) lang: String,
+pub struct Preview {
+    pub game: Game,
+    pub data: Arc<Data>,
+    pub item: Item,
+    pub lang: String,
 }
 
 /// Parses optional `--game poe1|poe2` anywhere after the subcommand flag, returning the remaining
@@ -52,7 +95,7 @@ fn parse_game_flag(args: &[String]) -> anyhow::Result<(Game, Vec<String>)> {
 ///
 /// This is the layout workbench: it shows the filters, the wrapping and the trade listings for a
 /// real capture without needing the game focused, and it runs next to a normal copy.
-pub(crate) fn preview_item(args: &[String]) -> anyhow::Result<Preview> {
+pub fn preview_item(args: &[String]) -> anyhow::Result<Preview> {
     let (game, rest) = parse_game_flag(&args[1..])?;
     let Some(path) = rest.first() else {
         anyhow::bail!("usage: poetradderr --preview <item.txt> [lang] [--game poe1|poe2]");
@@ -70,21 +113,21 @@ pub(crate) fn preview_item(args: &[String]) -> anyhow::Result<Preview> {
 }
 
 /// `--ctl <command...>`: sends a control command to the running overlay over its Unix socket.
-pub(crate) fn run_ctl(args: &[String]) -> anyhow::Result<()> {
+pub fn run_ctl(args: &[String]) -> anyhow::Result<()> {
     if args.len() < 2 {
         anyhow::bail!(
             "usage: poetradderr --ctl <toggle|show|hide|settings|close-settings|filters-open|filters-close|feed|feed-offline|state|quit> [args...]"
         );
     }
     let command = args[1..].join(" ");
-    let reply = crate::instance::send_control(&command)?;
+    let reply = instance::send_control(&command)?;
     println!("{reply}");
     Ok(())
 }
 
 /// `--doctor [--offline]`: non-intrusive health check across config, data snapshots, fonts,
 /// Wayland/X11 host, XKB keycodes, clipboard, and live trade APIs.
-pub(crate) fn run_doctor(
+pub fn run_doctor(
     args: &[String],
     config: &config::Config,
     config_warnings: &[String],
@@ -167,7 +210,7 @@ pub(crate) fn run_doctor(
 
     // 3. Wayland env & socket
     let wl_display = std::env::var("WAYLAND_DISPLAY").ok();
-    let sock = crate::instance::socket_path();
+    let sock = instance::socket_path();
     match (&wl_display, &sock) {
         (Some(d), Some(s)) => report(
             "PASS",
@@ -331,7 +374,7 @@ pub(crate) fn run_doctor(
 }
 
 /// Command line entry points that exercise the host without starting the overlay.
-pub(crate) fn run_headless(args: &[String]) -> anyhow::Result<()> {
+pub fn run_headless(args: &[String]) -> anyhow::Result<()> {
     let mut host = Host::connect(GAME_TITLE)?;
     let display = host.display().to_owned();
     {
@@ -372,7 +415,7 @@ pub(crate) fn run_headless(args: &[String]) -> anyhow::Result<()> {
 
 /// `--parse <file> [lang] [--game poe1|poe2]`: parses item text from disk, no game and no X11
 /// needed.
-pub(crate) fn run_parse(args: &[String]) -> anyhow::Result<()> {
+pub fn run_parse(args: &[String]) -> anyhow::Result<()> {
     let (game, rest) = parse_game_flag(&args[1..])?;
     let Some(path) = rest.first() else {
         anyhow::bail!("usage: poetradderr --parse <item.txt> [lang] [--game poe1|poe2]");
@@ -389,7 +432,7 @@ pub(crate) fn run_parse(args: &[String]) -> anyhow::Result<()> {
 ///
 /// This is the whole price check without the overlay, which makes it the fastest way to see the
 /// query the panel would send and what the trade site answers.
-pub(crate) fn run_price(args: &[String], config: &config::Config) -> anyhow::Result<()> {
+pub fn run_price(args: &[String], config: &config::Config) -> anyhow::Result<()> {
     let (game, rest) = parse_game_flag(&args[1..])?;
     let Some(path) = rest.first() else {
         anyhow::bail!("usage: poetradderr --price <item.txt> [lang] [--game poe1|poe2]");

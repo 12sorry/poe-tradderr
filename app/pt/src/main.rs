@@ -3,7 +3,6 @@
 //! A layer-shell panel on top of the game: `Ctrl+D` (or the button) sends `Ctrl+C` / `Ctrl+Alt+C`
 //! to the game, reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
-mod cli;
 mod instance;
 mod settings;
 mod theme;
@@ -11,7 +10,8 @@ mod tray;
 mod view;
 mod workers;
 
-pub(crate) use pt_core::{cache, compositor, config, format, lang, logging};
+pub(crate) use pt_core::cli::{GAME_TITLE, LISTINGS_SHOWN, host_game_to_data};
+pub(crate) use pt_core::{cache, cli, compositor, config, format, lang, logging};
 
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +43,6 @@ use workers::{
     open_url, poe2_rate_check, price_check, rate_check, warm_caches, watchdog_stream,
 };
 
-pub(crate) const GAME_TITLE: &str = "Path of Exile";
 /// Default panel width in logical pixels (fits cleanly between Stash and Inventory, matching EE2).
 pub(crate) const PANEL_WIDTH: i32 = 520;
 /// Gap between the panel and compositor top bar / window edges in logical pixels.
@@ -55,8 +54,6 @@ const POE_SIDEBAR_RATIO: f64 = 986.0 / 1600.0;
 pub(crate) const PADDING: i32 = 12;
 /// The gap between the panel's blocks.
 pub(crate) const SPACING: i32 = 8;
-/// A price check shows the cheapest few deduplicated listings; the browser link shows the rest.
-pub(crate) const LISTINGS_SHOWN: usize = 8;
 /// The exchange has two currency buckets (divine and chaos); each shows this many offers.
 pub(crate) const BULK_LISTINGS_SHOWN: usize = 4;
 /// How long a filter edit (bound typing or checkbox toggle) waits before sending a search.
@@ -449,13 +446,6 @@ fn target_panel_width(avail_w: i32) -> i32 {
         .min((avail_w - PANEL_MARGIN * 2).max(360))
 }
 
-pub(crate) fn host_game_to_data(game: GameKind) -> Game {
-    match game {
-        GameKind::Poe1 => Game::Poe1,
-        GameKind::Poe2 => Game::Poe2,
-    }
-}
-
 /// A capture that is already parsed, both produced on a worker thread.
 ///
 /// The parse used to run in `update`, i.e. on the UI thread. A malformed paste could then panic the
@@ -474,13 +464,21 @@ fn main() -> anyhow::Result<()> {
     let (config, config_warnings) = config::Config::load();
     let mut preview = None;
     match args.first().map(String::as_str) {
+        Some("-h" | "--help") => {
+            cli::print_help("poetradderr");
+            return Ok(());
+        }
+        Some("-V" | "--version") => {
+            cli::print_version("poetradderr");
+            return Ok(());
+        }
         Some("--status" | "--capture-once") => return run_headless(&args),
         Some("--parse") => return run_parse(&args),
         Some("--price") => return run_price(&args, &config),
         Some("--doctor") => return cli::run_doctor(&args, &config, &config_warnings),
         Some("--ctl") => return cli::run_ctl(&args),
         Some("--preview") => preview = Some(preview_item(&args)?),
-        Some(other) => anyhow::bail!("unknown argument {other:?}"),
+        Some(other) => anyhow::bail!("unknown argument {other:?}; pass --help for usage"),
         None => {}
     }
 
