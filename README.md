@@ -18,7 +18,7 @@ so the split is:
 
 | Layer | Implementation |
 |---|---|
-| Overlay widgets | native Wayland `wlr-layer-shell` surface rendered on CPU (`cpui` 0.4.3 + [`cpui-layer-shell`](https://github.com/12sorry/cpui-layer-shell), `wl_shm` — zero GPU/Vulkan overhead); legacy `iced` frontend lives in `app/pt` |
+| Overlay widgets | native Wayland `wlr-layer-shell` surface rendered on CPU (`cpui` 0.4.3 + [`cpui-layer-shell`](https://github.com/12sorry/cpui-layer-shell), `wl_shm` — zero GPU/Vulkan overhead; legacy `iced` frontend archived in branch `legacy-iced`) |
 | Game window: lookup, geometry, focus | X11 (`x11rb`) — the game itself is an X11 client |
 | Ctrl+C / text injection | XTest |
 | Clipboard | X11 `CLIPBOARD` selection, with the Proton and KDE workarounds |
@@ -35,21 +35,22 @@ The overlay therefore needs no XWayland, no `--ozone-platform` hacks and no full
 ## Build and run
 
 ```shell
-cargo build --release -p poetradderr-cpui
-cargo xt dev                                   # rebuild and restart poetradderr-cpui (see "While developing")
-cargo run --release -p poetradderr-cpui        # overlay + tray icon (CPUI frontend, default)
-cargo run -p poetradderr-cpui -- --help        # list all CLI flags
-cargo run -p poetradderr-cpui -- --doctor      # check config, snapshots, fonts, X11/Wayland host, and live API
-cargo run -p poetradderr-cpui -- --ctl state   # inspect running overlay state over its Unix socket
-cargo run -p poetradderr-cpui -- --status      # print the game window it found
-cargo run -p poetradderr-cpui -- --capture-once  # hover an item, then run this to see the captured text
-cargo run -p poetradderr-cpui -- --parse item.txt [lang] [--game poe1|poe2]    # parse item text from disk
-cargo run -p poetradderr-cpui -- --price item.txt [lang] [--game poe1|poe2]    # parse and search live trade
-cargo run -p poetradderr-cpui -- --preview item.txt [lang] [--game poe1|poe2]  # layout workbench without game
+cargo build --release -p poetradderr
+cargo xt dev                                   # rebuild and restart poetradderr (see "While developing")
+cargo run --release -p poetradderr             # overlay + tray icon
+cargo run -p poetradderr -- --help             # list all CLI flags
+cargo run -p poetradderr -- --doctor           # check config, snapshots, fonts, X11/Wayland host, and live API
+cargo run -p poetradderr -- --ctl state        # inspect running overlay state over its Unix socket
+cargo run -p poetradderr -- --status           # print the game window it found
+cargo run -p poetradderr -- --capture-once     # hover an item, then run this to see the captured text
+cargo run -p poetradderr -- --parse item.txt [lang] [--game poe1|poe2]    # parse item text from disk
+cargo run -p poetradderr -- --price item.txt [lang] [--game poe1|poe2]    # parse and search live trade
+cargo run -p poetradderr -- --preview item.txt [lang] [--game poe1|poe2]  # layout workbench without game
 ```
 
-The panel is laid out top to bottom as what a price check is for: the item's name and base type, then the price, then
-the listings, then the filters, then the actions.
+The panel is laid out top to bottom as what a price check is for: the item's name and base type with a compact
+summary strip (`DPS`/`pDPS`/`eDPS`/`APS`/`Crit`, `AR`/`EV`/`ES`/`Spirit`, `Q%`, sockets, `ilvl`, and state badges),
+then the price, then the listings (with a `corrupted` tag when applicable), then the filters, then the actions.
 
 The price block shows the cheapest listing, the median of the returned prices and how many listings came back
 (`230 listings · Covens`). While a search runs the old numbers stay on screen with a small spinner; a failed search
@@ -60,10 +61,12 @@ Below it are the five cheapest listings with their price and how long ago they w
 no inner scroll: the panel asks the compositor for exactly the height its content needs, and more listings are a
 browser click away.
 
-The filters stay collapsed behind a `Filters` header that lists what is switched on as chips (`ES ≥ 70`); click the
-header or a chip to open the editor. Inside, the item's own numbers come first as search rows of their own — armour,
-evasion, energy shield, ward, block, weapon dps, attack speed, crit chance, item level and quality — with the numbers
-the game printed as the starting point. Every modifier line follows as another row with a checkbox and, when it has a
+The filters stay collapsed behind a `Filters` header that lists what is switched on as chips (`ES ≥ 70`) with a quick
+`clear`/`auto` reset button; click the header or a chip to open the editor. The toolbar lets you cycle currency,
+listing age, `Category`/`Exact base`, `Instant buyout` (PoE 2), and `Uncorrupted`/`Corrupt: any`/`Corrupted`. Inside,
+the item's own numbers come first as search rows of their own — armour,
+evasion, energy shield, ward, block, weapon dps, attack speed, crit chance, item level and quality — with the effective
+values (and `(Q20)` when normalized to 20% quality). Every modifier line follows as another row with a checkbox and, when it has a
 roll, a `min`/`max` pair: clear a box to search the item without that line, or widen a range to ask for cheaper
 copies. Defence and weapon values start switched on (that is what makes one copy of a base worth more than another),
 attack speed, crit, item level and quality start off, and so do explicit rolls: a plain copy cannot say which tier a
@@ -108,6 +111,7 @@ poe2_status = "available"    # "available" or "securable" (instant buyout)
 [panel]
 anchor = "inventory"         # "inventory" (flush next to Inventory like EE2), "auto" (opposite cursor), "left", or "right"
 output = "active"            # "active" or a Wayland output name like "DP-1"
+scale_pct = 100              # UI scale from 85 to 160 (`Ctrl++`/`Ctrl+-`/`Ctrl+0` adjusts live)
 
 [clipboard]
 restore = true               # restore previous text (images/non-text are never overwritten)
@@ -124,8 +128,7 @@ Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides th
 ## Install
 
 ```shell
-packaging/install.sh                    # builds & installs poetradderr-cpui as ~/.local/bin/poetradderr
-packaging/install.sh --iced             # install the legacy iced frontend (poetradderr) instead
+packaging/install.sh                    # builds & installs ~/.local/bin/poetradderr
 packaging/install.sh --link             # the same, but data is a symlink to this checkout
 packaging/install.sh --dev              # the same, but the binary links to target/release
 packaging/install.sh --uninstall        # remove installed binary, data, icon and desktop entry
@@ -137,7 +140,7 @@ environment (`PREFIX=/usr/local sudo …` would install into `/root/.local`), an
 under `sudo` runs as root and leaves a root-owned `target/` in your checkout. So:
 
 ```shell
-cargo build --release -p poetradderr-cpui
+cargo build --release -p poetradderr
 sudo PREFIX=/usr/local packaging/install.sh --no-build
 ```
 
@@ -151,7 +154,7 @@ A launcher click starts the app without a terminal, so its output goes to a log 
 somewhere else and `PT_LOG=off` turns the file off; `RUST_LOG` sets the level. Launching a second copy does not
 start a second overlay: it toggles the panel of the running one.
 
-Press `Shift+Space` (or click **Settings** in the bottom-right action bar / tray menu) to open in-panel settings (Tuff Mono theme matching `tuff-cpui`) for hotkeys (`hotkey`, `lock_hotkey`, `settings_hotkey` — with one-click press-to-record `Rec` buttons supporting Latin/Russian layouts and `` ` ``/`ё`), interface language, PoE 1 / PoE 2 league overrides, copy mode, PoE 2 instant buyout default, per-game price currency (`chaos_divine` / `exalted_divine` / single currency / any), listing age, `POESESSID`, panel side/monitor, and clipboard restore. Saving writes `~/.config/poe-tradderr/config.toml` atomically.
+Press `Shift+Space` (or click **Settings** in the bottom-right action bar / tray menu) to open in-panel settings (Tuff Mono theme matching `tuff-cpui`) for hotkeys (`hotkey`, `lock_hotkey`, `settings_hotkey` — with one-click press-to-record `Rec` buttons supporting Latin/Russian layouts and `` ` ``/`ё`), interface language, PoE 1 / PoE 2 league overrides, copy mode, PoE 2 instant buyout default, per-game price currency (`chaos_divine` / `exalted_divine` / single currency / any), listing age, `POESESSID`, panel side/monitor, UI scale (`85%`–`160%`), and clipboard restore. Saving writes `~/.config/poe-tradderr/config.toml` atomically.
 
 If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
 fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
@@ -172,6 +175,7 @@ Hotkeys:
 | `Ctrl+Alt+D` (global) | pinned price check: stays open until `Esc` or hide |
 | `Shift+Space` (global) | open/close settings |
 | `Esc` (panel focused) | hide the panel (or close settings) |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` (panel focused) | zoom UI scale in/out/reset (`85%`–`160%`) |
 | `Ctrl+Q` (panel focused) | quit |
 
 The app starts hidden in the tray (StatusNotifierItem): the menu shows the current connection or hotkey status,
@@ -215,8 +219,7 @@ cargo data-sync --game poe2 --rev <git-rev> --update-lock
 ## Layout
 
 ```
-app/pt-cpui       primary binary: CPUI + cpui-layer-shell frontend (Tuff Mono UI)
-app/pt            legacy binary: iced + iced_exwlshell frontend
+app/pt           binary: CPUI + cpui-layer-shell frontend (Tuff Mono UI; legacy iced archived in `legacy-iced`)
 crates/pt-core    shared core: config, cache, cli, format, i18n, instance socket, tray, compositor IPC, logging
 crates/pt-data    game data loader (items/stats/translations)
 crates/pt-host    Linux host: X11 game window, clipboard, input injection, hotkeys

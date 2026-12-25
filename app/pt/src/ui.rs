@@ -1,4 +1,4 @@
-//! Immediate-mode CPUI interface for `poetradderr-cpui`.
+//! Immediate-mode CPUI interface for `poetradderr`.
 
 use std::time::Instant;
 

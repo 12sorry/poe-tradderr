@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "app/pt",
-    "app/pt-cpui",
     "crates/pt-core",
     "crates/pt-data",
     "crates/pt-host",
@@ -27,8 +26,6 @@ pt-item = { path = "crates/pt-item" }
 pt-trade = { path = "crates/pt-trade" }
 
 anyhow = "1"
-iced = "0.14"
-iced_exwlshell = "0.21"
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,7 +33,6 @@ sha2 = "0.10"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-async-io = "2.6"
 ureq = "3"
 x11rb = { version = "0.14", features = ["xinput", "xkb", "xtest"] }
 

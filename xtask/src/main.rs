@@ -524,15 +524,12 @@ fn preview(args: Vec<String>) -> anyhow::Result<()> {
 fn build(debug: bool) -> anyhow::Result<PathBuf> {
     let profile = if debug { "debug" } else { "release" };
     let mut build = cargo();
-    build.args(["build", "-p", "poetradderr-cpui"]);
+    build.args(["build", "-p", "poetradderr"]);
     if !debug {
         build.arg("--release");
     }
     status(&mut build, "the build")?;
-    Ok(repo_root()
-        .join("target")
-        .join(profile)
-        .join("poetradderr-cpui"))
+    Ok(repo_root().join("target").join(profile).join("poetradderr"))
 }
 
 /// Starts the overlay in its own session, so it outlives the shell that ran `xtask dev` — the

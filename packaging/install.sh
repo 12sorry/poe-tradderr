@@ -1,9 +1,8 @@
 #!/bin/sh
 # Installs Poe Traderr for the current user: binary, icon and a desktop entry.
 #
-#   packaging/install.sh              # ~/.local (binary in ~/.local/bin, poetradderr-cpui)
-#   packaging/install.sh --iced       # install the legacy iced frontend (poetradderr) instead
-#   cargo build --release -p poetradderr-cpui
+#   packaging/install.sh              # ~/.local (binary in ~/.local/bin/poetradderr)
+#   cargo build --release -p poetradderr
 #   sudo PREFIX=/usr/local packaging/install.sh --no-build   # system-wide
 #   packaging/install.sh --link       # symlink game data instead of copying it
 #   packaging/install.sh --dev        # symlink the binary to this checkout too: a launcher click
@@ -21,10 +20,9 @@ link_data=0
 link_binary=0
 no_build=0
 uninstall=0
-package="poetradderr-cpui"
+package="poetradderr"
 for arg in "$@"; do
 	case "$arg" in
-	--iced) package="poetradderr" ;;
 	--link) link_data=1 ;;
 	--no-build) no_build=1 ;;
 	--uninstall) uninstall=1 ;;

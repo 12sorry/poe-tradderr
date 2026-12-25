@@ -1,5 +1,5 @@
 //! Application state, background workers, hotkeys, capture queue, and settings draft for
-//! `poetradderr-cpui`.
+//! `poetradderr`.
 
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender};
@@ -1336,7 +1336,7 @@ impl AppState {
                     parse_ms = parse_started.elapsed().as_millis() as u64,
                     hold_still_down,
                     game = %game.label(),
-                    "item captured (cpui)"
+                    "item captured"
                 );
                 Ok(CaptureResult {
                     item,
