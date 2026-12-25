@@ -8,6 +8,7 @@ use pt_host::{CaptureOptions, GameKind, Host};
 use pt_item::Item;
 
 use crate::cache::{MarketRate, game_data, ninja_quote_for, parse_item, search_league};
+use crate::compositor;
 use crate::config;
 use crate::format::{amount_text, median_text, rate_text};
 use crate::instance;
@@ -233,6 +234,31 @@ pub fn run_doctor(
         ),
     }
 
+    // 3b. Compositor window-geometry IPC (niri / Hyprland / Sway)
+    match compositor::detect_compositor() {
+        Some(kind) => {
+            let detail = match compositor::query_game_window() {
+                Some(cw) => format!(
+                    "{} (output={:?}, geom={}x{}, pos={:?},{:?}, floating={})",
+                    kind.label(),
+                    cw.output_name,
+                    cw.width,
+                    cw.height,
+                    cw.x,
+                    cw.y,
+                    cw.is_floating
+                ),
+                None => format!("{} (no PoE window reported)", kind.label()),
+            };
+            report("PASS", "compositor", detail);
+        }
+        None => report(
+            "WARN",
+            "compositor",
+            String::from("no supported IPC detected (niri/Hyprland/Sway); using X11 fallback"),
+        ),
+    }
+
     // 4. Font check
     match std::process::Command::new("fc-match")
         .args(["-f", "%{family}\n", "JetBrains Mono"])
@@ -391,6 +417,20 @@ pub fn run_headless(args: &[String]) -> anyhow::Result<()> {
         );
     }
     println!("focused: {}", host.is_game_focused()?);
+    if let Some(cw) = compositor::query_game_window() {
+        let kind = compositor::detect_compositor()
+            .map(compositor::CompositorKind::label)
+            .unwrap_or("unknown");
+        let output = cw.output_name.as_deref().unwrap_or("-");
+        let pos = match (cw.x, cw.y) {
+            (Some(x), Some(y)) => format!("{x},{y}"),
+            _ => String::from("-"),
+        };
+        println!(
+            "compositor: {kind} output={output} geom={}x{} pos={pos} floating={}",
+            cw.width, cw.height, cw.is_floating
+        );
+    }
 
     if args[0] == "--status" {
         return Ok(());

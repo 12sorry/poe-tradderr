@@ -28,8 +28,8 @@ The overlay therefore needs no XWayland, no `--ozone-platform` hacks and no full
 
 ## Requirements
 
-- A compositor with `wlr-layer-shell`: niri or Hyprland (developed against niri 26.04).
-- Path of Exile running in **windowed / borderless** mode. True fullscreen hides layer surfaces on both niri and Hyprland.
+- A compositor with `wlr-layer-shell`: niri, Hyprland, or Sway (developed against niri 26.04). Direct Unix-socket IPC (`$NIRI_SOCKET`, `$HYPRLAND_INSTANCE_SIGNATURE`, `$SWAYSOCK`) tracks exact window docking and resizes without spawning subprocesses.
+- Path of Exile running in **windowed / borderless** mode. True fullscreen hides layer surfaces on niri, Hyprland, and Sway.
 - Rust 1.99 (pinned in `rust-toolchain.toml`).
 
 ## Build and run

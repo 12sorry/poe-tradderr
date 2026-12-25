@@ -117,7 +117,7 @@ pub(crate) fn compute_surface_config(
         1.0
     };
 
-    // Case A: compositor reports exact logical placement (e.g. floating/windowed game under niri).
+    // Case A: compositor reports exact logical placement (e.g. floating/windowed game under niri, Hyprland, or Sway).
     if let Some(cw) = compositor
         && let (Some(wx), Some(wy)) = (cw.x, cw.y)
         && cw.width >= 320
