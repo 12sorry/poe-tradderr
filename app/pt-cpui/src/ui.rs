@@ -13,7 +13,8 @@ use pt_data::Game;
 use pt_trade::{AccountStatus, ListingAge, PriceCurrency};
 
 use crate::state::{
-    AppState, BULK_LISTINGS_SHOWN, LISTINGS_SHOWN, RowKind, SettingsDraft, TradeState, open_url,
+    AppState, BULK_LISTINGS_SHOWN, HotkeyField, LISTINGS_SHOWN, RowKind, SettingsDraft, TradeState,
+    external_links, open_url,
 };
 use crate::theme::{
     ACCENT, BG, BORDER, BORDER_SUBTLE, CARD, MUTED, SURFACE_ACTIVE, TEXT, TEXT_SUBTLE, age_color,
@@ -36,6 +37,13 @@ impl App for OverlayApp {
         }
 
         if ui.key_pressed(Key::Escape) {
+            if std::mem::take(&mut self.state.suppress_escape_once) {
+                return;
+            }
+            if self.state.recording_hotkey.is_some() {
+                self.state.recording_hotkey = None;
+                return;
+            }
             if self.state.settings_open {
                 self.state.close_settings();
             } else if self.state.live {
@@ -116,17 +124,13 @@ impl OverlayApp {
                 ui.text(self.state.game.label())
                     .text_sm()
                     .text_color(TEXT_SUBTLE);
-                let gear = ui.button("◎").small();
-                let gear = if self.state.settings_open {
-                    gear.primary()
-                } else {
-                    gear.outline()
-                };
-                if gear.clicked() {
+                if ui.button("×").small().outline().clicked() {
                     if self.state.settings_open {
                         self.state.close_settings();
+                    } else if self.state.live {
+                        self.state.hide_panel();
                     } else {
-                        self.state.open_settings();
+                        self.state.handle.close();
                     }
                 }
             });
@@ -851,34 +855,69 @@ impl OverlayApp {
                     self.state.copy_captured();
                 }
             });
+
+        let links = match &self.state.parsed {
+            Some(Ok(item)) => Some(external_links(self.state.game, item)),
+            _ => None,
+        };
+        ui.container(Style::row().w_fill().gap(6).items_center())
+            .children(|ui| {
+                if let Some(links) = &links {
+                    if ui.button("Wiki ↗").small().outline().clicked() {
+                        open_url(&links.wiki);
+                    }
+                    if ui.button("PoEDB ↗").small().outline().clicked() {
+                        open_url(&links.poedb);
+                    }
+                    if ui.button("CoE ↗").small().outline().clicked() {
+                        open_url(&links.coe);
+                    }
+                }
+                ui.spacer();
+                if ui
+                    .button(self.state.lang.text("pt.settings"))
+                    .small()
+                    .outline()
+                    .clicked()
+                {
+                    self.state.open_settings();
+                }
+            });
     }
 
     fn draw_settings(&mut self, ui: &mut Ui<'_>) {
         let lang = self.state.lang.clone();
         ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
             let draft = &mut self.state.settings_draft;
+            let recording = &mut self.state.recording_hotkey;
             settings_card(ui, &lang.text("pt.settings.section_hotkeys"), |ui| {
-                setting_row(ui, &lang.text("pt.settings.hotkey"), |ui| {
-                    ui.text_input(&mut draft.hotkey)
-                        .placeholder("Ctrl+D")
-                        .small()
-                        .mono()
-                        .w(170.0);
-                });
-                setting_row(ui, &lang.text("pt.settings.lock_hotkey"), |ui| {
-                    ui.text_input(&mut draft.lock_hotkey)
-                        .placeholder("Ctrl+Alt+D")
-                        .small()
-                        .mono()
-                        .w(170.0);
-                });
-                setting_row(ui, &lang.text("pt.settings.settings_hotkey"), |ui| {
-                    ui.text_input(&mut draft.settings_hotkey)
-                        .placeholder("Shift+Space")
-                        .small()
-                        .mono()
-                        .w(170.0);
-                });
+                hotkey_row(
+                    ui,
+                    &lang,
+                    &lang.text("pt.settings.hotkey"),
+                    &mut draft.hotkey,
+                    "Ctrl+D",
+                    HotkeyField::Capture,
+                    recording,
+                );
+                hotkey_row(
+                    ui,
+                    &lang,
+                    &lang.text("pt.settings.lock_hotkey"),
+                    &mut draft.lock_hotkey,
+                    "Ctrl+Alt+D",
+                    HotkeyField::Lock,
+                    recording,
+                );
+                hotkey_row(
+                    ui,
+                    &lang,
+                    &lang.text("pt.settings.settings_hotkey"),
+                    &mut draft.settings_hotkey,
+                    "Shift+Space",
+                    HotkeyField::Settings,
+                    recording,
+                );
             });
 
             settings_card(ui, &lang.text("pt.settings.section_general"), |ui| {
@@ -945,6 +984,72 @@ impl OverlayApp {
                             draft.poe2_instant_buyout,
                             || draft.poe2_instant_buyout = true,
                         );
+                    });
+                });
+                setting_block(ui, &lang.text("pt.settings.poe2_currency"), |ui| {
+                    seg_btn(
+                        ui,
+                        "Ex/Div",
+                        draft.poe2_currency == PriceCurrency::ExaltedDivine,
+                        || draft.poe2_currency = PriceCurrency::ExaltedDivine,
+                    );
+                    seg_btn(
+                        ui,
+                        "Ex",
+                        draft.poe2_currency == PriceCurrency::Exalted,
+                        || draft.poe2_currency = PriceCurrency::Exalted,
+                    );
+                    seg_btn(
+                        ui,
+                        "Chaos",
+                        draft.poe2_currency == PriceCurrency::Chaos,
+                        || draft.poe2_currency = PriceCurrency::Chaos,
+                    );
+                    seg_btn(
+                        ui,
+                        "Div",
+                        draft.poe2_currency == PriceCurrency::Divine,
+                        || draft.poe2_currency = PriceCurrency::Divine,
+                    );
+                    seg_btn(ui, "Any", draft.poe2_currency == PriceCurrency::Any, || {
+                        draft.poe2_currency = PriceCurrency::Any
+                    });
+                });
+                setting_block(ui, &lang.text("pt.settings.poe1_currency"), |ui| {
+                    seg_btn(
+                        ui,
+                        "Chaos/Div",
+                        draft.poe1_currency == PriceCurrency::ChaosDivine,
+                        || draft.poe1_currency = PriceCurrency::ChaosDivine,
+                    );
+                    seg_btn(
+                        ui,
+                        "Chaos",
+                        draft.poe1_currency == PriceCurrency::Chaos,
+                        || draft.poe1_currency = PriceCurrency::Chaos,
+                    );
+                    seg_btn(
+                        ui,
+                        "Div",
+                        draft.poe1_currency == PriceCurrency::Divine,
+                        || draft.poe1_currency = PriceCurrency::Divine,
+                    );
+                    seg_btn(ui, "Any", draft.poe1_currency == PriceCurrency::Any, || {
+                        draft.poe1_currency = PriceCurrency::Any
+                    });
+                });
+                setting_block(ui, &lang.text("pt.settings.listing_age"), |ui| {
+                    seg_btn(ui, "Any", draft.listing_age == ListingAge::Any, || {
+                        draft.listing_age = ListingAge::Any
+                    });
+                    seg_btn(ui, "1d", draft.listing_age == ListingAge::Day1, || {
+                        draft.listing_age = ListingAge::Day1
+                    });
+                    seg_btn(ui, "3d", draft.listing_age == ListingAge::Days3, || {
+                        draft.listing_age = ListingAge::Days3
+                    });
+                    seg_btn(ui, "1w", draft.listing_age == ListingAge::Week1, || {
+                        draft.listing_age = ListingAge::Week1
                     });
                 });
                 setting_row(ui, &lang.text("pt.settings.poesessid"), |ui| {
@@ -1073,6 +1178,47 @@ fn settings_card(ui: &mut Ui<'_>, title: &str, f: impl FnOnce(&mut Ui<'_>)) {
         ui.separator();
         f(ui);
     });
+}
+
+fn hotkey_row(
+    ui: &mut Ui<'_>,
+    lang: &pt_core::lang::Lang,
+    label: &str,
+    value: &mut String,
+    placeholder: &str,
+    field: HotkeyField,
+    recording: &mut Option<HotkeyField>,
+) {
+    let active = *recording == Some(field);
+    setting_row(ui, label, |ui| {
+        ui.container(Style::row().gap(4).items_center())
+            .children(|ui| {
+                ui.text_input(value)
+                    .placeholder(placeholder)
+                    .small()
+                    .mono()
+                    .w(125.0);
+                let btn_label = if active {
+                    lang.text("pt.settings.press_key")
+                } else {
+                    lang.text("pt.settings.record")
+                };
+                let btn = ui.button(btn_label).small();
+                let btn = if active { btn.primary() } else { btn.outline() };
+                if btn.clicked() {
+                    *recording = if active { None } else { Some(field) };
+                }
+            });
+    });
+}
+
+fn setting_block(ui: &mut Ui<'_>, label: &str, controls: impl FnOnce(&mut Ui<'_>)) {
+    ui.container(Style::column().w_fill().gap(4))
+        .children(|ui| {
+            ui.text(label).text_sm().text_color(MUTED);
+            ui.container(Style::row().gap(4).items_center())
+                .children(controls);
+        });
 }
 
 fn setting_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {

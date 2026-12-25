@@ -73,7 +73,8 @@ fn main() -> anyhow::Result<()> {
         cw.as_ref(),
     );
 
-    let key_tx = tx.clone();
+    let press_tx = tx.clone();
+    let release_tx = tx.clone();
     let options = LayerShellOptions {
         namespace: String::from("poetradderr-cpui"),
         layer: Layer::Overlay,
@@ -91,8 +92,11 @@ fn main() -> anyhow::Result<()> {
         transparent: false,
         start_hidden: preview.is_none(),
         exit_on_close: preview.is_some(),
+        on_key_press: Some(std::sync::Arc::new(move |ev| {
+            let _ = press_tx.send(Event::SurfaceKeyPressed(ev));
+        })),
         on_key_release: Some(std::sync::Arc::new(move |ev| {
-            let _ = key_tx.send(Event::SurfaceKeyReleased(ev));
+            let _ = release_tx.send(Event::SurfaceKeyReleased(ev));
         })),
         theme: tuff_mono_theme(),
         fonts: Some(mono_fonts()),

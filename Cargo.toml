@@ -29,7 +29,7 @@ pt-trade = { path = "crates/pt-trade" }
 anyhow = "1"
 iced = "0.14"
 iced_exwlshell = "0.21"
-ksni = { version = "0.3", features = ["blocking"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

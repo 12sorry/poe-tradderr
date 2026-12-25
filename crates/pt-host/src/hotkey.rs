@@ -152,6 +152,56 @@ impl Combo {
         }
         Ok(combo)
     }
+
+    /// Returns true for modifier-only XKB keysyms (Shift, Control, Caps, Meta, Alt, Super, Hyper,
+    /// ISO_Level3_Shift).
+    pub fn is_modifier_keysym(keysym: u32) -> bool {
+        matches!(keysym, 0xffe1..=0xffee | 0xfe03)
+    }
+
+    /// Builds a [`Combo`] from raw XKB modifier bits and a keysym, rejecting unsupported keys,
+    /// bare `Space`/`Tab`, and `Ctrl+C`.
+    pub fn from_xkb(modifiers: u16, keysym: u32) -> std::result::Result<Self, String> {
+        let modifiers = modifiers & (Self::SHIFT | Self::CONTROL | Self::ALT);
+        let normalized = match keysym {
+            0x0041..=0x005a => keysym + 0x20,
+            0x007e | 0x06a3 | 0x06b3 => 0x0060,
+            0x0060
+            | 0x002d
+            | 0x003d
+            | 0x005b
+            | 0x005d
+            | 0x005c
+            | 0x003b
+            | 0x0027
+            | 0x002c
+            | 0x002e
+            | 0x002f
+            | 0x0061..=0x007a
+            | 0x0030..=0x0039
+            | 0xffbe..=0xffc9 => keysym,
+            0x0020 => {
+                if modifiers == 0 {
+                    return Err(String::from("Space requires a modifier (e.g. Shift+Space)"));
+                }
+                0x0020
+            }
+            0xff09 => {
+                if modifiers == 0 {
+                    return Err(String::from("Tab requires a modifier (e.g. Ctrl+Tab)"));
+                }
+                0xff09
+            }
+            other => return Err(format!("unsupported key (keysym {other:#x})")),
+        };
+        let combo = Self::new(modifiers, normalized);
+        if combo == Self::CTRL_C {
+            return Err(String::from(
+                "Ctrl+C is reserved for copying items from the game",
+            ));
+        }
+        Ok(combo)
+    }
 }
 
 impl std::fmt::Display for Combo {
@@ -1052,5 +1102,26 @@ mod tests {
 
         clear_emit_for(&mut last_emit, backtick);
         assert!(last_emit.is_none());
+    }
+
+    #[test]
+    fn builds_combos_from_xkb_events() {
+        assert!(Combo::is_modifier_keysym(0xffe1)); // Shift_L
+        assert!(Combo::is_modifier_keysym(0xffe3)); // Control_L
+        assert!(Combo::is_modifier_keysym(0xffe9)); // Alt_L
+        assert!(Combo::is_modifier_keysym(0xfe03)); // ISO_Level3_Shift
+        assert!(!Combo::is_modifier_keysym(0x0064));
+
+        assert_eq!(Combo::from_xkb(Combo::CONTROL, 0x0044), Ok(Combo::CTRL_D));
+        assert_eq!(Combo::from_xkb(0, 0x06a3), Ok(Combo::new(0, 0x0060))); // ё -> `
+        assert_eq!(
+            Combo::from_xkb(Combo::SHIFT, 0x0020),
+            Ok(Combo::SHIFT_SPACE)
+        );
+        assert_eq!(Combo::from_xkb(0, 0xffc2).unwrap().to_string(), "F5");
+        assert!(Combo::from_xkb(0, 0x0020).is_err());
+        assert!(Combo::from_xkb(0, 0xff09).is_err());
+        assert!(Combo::from_xkb(Combo::CONTROL, 0x0063).is_err());
+        assert!(Combo::from_xkb(0, 0xff1b).is_err());
     }
 }

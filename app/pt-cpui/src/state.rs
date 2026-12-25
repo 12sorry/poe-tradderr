@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use cpui_layer_shell::{KeyReleaseEvent, LayerShellHandle};
+use cpui_layer_shell::{KeyPressEvent, KeyReleaseEvent, LayerShellHandle};
 use pt_core::cache::{
     data_root, divine_rate, game_data, ninja_quote_for, parse_item, poe2_overview_cached,
     search_cache, search_league, unsupported_language_error,
@@ -90,6 +90,7 @@ pub(crate) enum Event {
     HotkeyReady,
     HotkeyPressed(HotkeyPress),
     HotkeyReleased(Combo),
+    SurfaceKeyPressed(KeyPressEvent),
     SurfaceKeyReleased(KeyReleaseEvent),
     Captured(u64, Box<Result<CaptureResult, String>>),
     SearchMatched(u64, pt_trade::SearchProgress),
@@ -217,6 +218,53 @@ impl SettingsDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HotkeyField {
+    Capture,
+    Lock,
+    Settings,
+}
+
+pub(crate) struct ExternalLinks {
+    pub(crate) wiki: String,
+    pub(crate) poedb: String,
+    pub(crate) coe: String,
+}
+
+fn encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' => out.push('+'),
+            other => {
+                out.push('%');
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(other >> 4)]));
+                out.push(char::from(b"0123456789ABCDEF"[usize::from(other & 0x0f)]));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn external_links(game: Game, item: &Item) -> ExternalLinks {
+    let query = encode_query(&item.info.ref_name);
+    match game {
+        Game::Poe1 => ExternalLinks {
+            wiki: format!("https://www.poewiki.net/wiki/Special:Search?search={query}"),
+            poedb: format!("https://poedb.tw/us/search?q={query}"),
+            coe: String::from("https://www.craftofexile.com/"),
+        },
+        Game::Poe2 => ExternalLinks {
+            wiki: format!("https://www.poe2wiki.net/wiki/Special:Search?search={query}"),
+            poedb: format!("https://poe2db.tw/us/search?q={query}"),
+            coe: String::from("https://www.craftofexile.com/?game=poe2"),
+        },
+    }
+}
+
 pub(crate) struct AppState {
     pub(crate) handle: LayerShellHandle,
     pub(crate) tx: Sender<Event>,
@@ -262,6 +310,8 @@ pub(crate) struct AppState {
     pub(crate) compositor_window: Option<CompositorWindow>,
     pub(crate) settings_open: bool,
     pub(crate) hide_after_settings: bool,
+    pub(crate) recording_hotkey: Option<HotkeyField>,
+    pub(crate) suppress_escape_once: bool,
     pub(crate) settings_draft: SettingsDraft,
 }
 
@@ -342,6 +392,8 @@ impl AppState {
             compositor_window: compositor::query_game_window(),
             settings_open: false,
             hide_after_settings: false,
+            recording_hotkey: None,
+            suppress_escape_once: false,
             settings_draft: SettingsDraft::from_config(&config),
             config,
         };
@@ -573,6 +625,7 @@ impl AppState {
         self.reveal_after_capture = false;
         self.settings_open = false;
         self.hide_after_settings = false;
+        self.recording_hotkey = None;
         self.capture_gen += 1;
         self.pending_capture = None;
         self.cancel_search();
@@ -612,12 +665,14 @@ impl AppState {
         self.quick_mode = None;
         self.hide_after_settings = !self.handle.is_visible();
         self.settings_draft = SettingsDraft::from_config(&self.config);
+        self.recording_hotkey = None;
         self.settings_open = true;
         self.relayout(true);
     }
 
     pub(crate) fn close_settings(&mut self) {
         self.settings_open = false;
+        self.recording_hotkey = None;
         if self.hide_after_settings {
             self.hide_after_settings = false;
             self.handle.hide();
@@ -654,6 +709,7 @@ impl AppState {
         self.notice = Some(self.lang.text("pt.settings.saved"));
         self.notice_is_error = false;
         self.notice_is_wait = false;
+        self.recording_hotkey = None;
         self.close_settings();
     }
 
@@ -764,6 +820,50 @@ impl AppState {
                 if self.quick_mode == Some(combo) {
                     self.hide_panel();
                 }
+            }
+            Event::SurfaceKeyPressed(ev) => {
+                if !self.settings_open {
+                    return;
+                }
+                let Some(field) = self.recording_hotkey else {
+                    return;
+                };
+                if ev.keysym == 0xff1b || ev.base_keysym == 0xff1b {
+                    self.recording_hotkey = None;
+                    self.suppress_escape_once = true;
+                    return;
+                }
+                if Combo::is_modifier_keysym(ev.keysym) || Combo::is_modifier_keysym(ev.base_keysym)
+                {
+                    return;
+                }
+                let mut mods = 0u16;
+                if ev.ctrl {
+                    mods |= Combo::CONTROL;
+                }
+                if ev.alt {
+                    mods |= Combo::ALT;
+                }
+                if ev.shift {
+                    mods |= Combo::SHIFT;
+                }
+                let result = Combo::from_xkb(mods, ev.base_keysym)
+                    .or_else(|_| Combo::from_xkb(mods, ev.keysym));
+                match result {
+                    Ok(combo) => {
+                        let text = combo.to_string();
+                        match field {
+                            HotkeyField::Capture => self.settings_draft.hotkey = text,
+                            HotkeyField::Lock => self.settings_draft.lock_hotkey = text,
+                            HotkeyField::Settings => self.settings_draft.settings_hotkey = text,
+                        }
+                        self.settings_draft.error = None;
+                    }
+                    Err(err) => {
+                        self.settings_draft.error = Some(err);
+                    }
+                }
+                self.recording_hotkey = None;
             }
             Event::SurfaceKeyReleased(ev) => {
                 if let Some(combo) = self.quick_mode {
@@ -1500,4 +1600,42 @@ pub(crate) fn choices_of(
         }
     }
     Ok((stats, properties, totals))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_external_links_for_both_games() {
+        let data = game_data(Game::Poe2, "en").expect("poe2 en data");
+        let text = std::fs::read_to_string(
+            "../../crates/pt-item/tests/items/poe2/en/rare_ring_advanced.txt",
+        )
+        .expect("fixture");
+        let item = pt_item::parse(&text, &data).expect("parse fixture");
+
+        let poe2 = external_links(Game::Poe2, &item);
+        assert!(
+            poe2.wiki
+                .starts_with("https://www.poe2wiki.net/wiki/Special:Search?search=")
+        );
+        assert!(poe2.poedb.starts_with("https://poe2db.tw/us/search?q="));
+        assert_eq!(poe2.coe, "https://www.craftofexile.com/?game=poe2");
+        assert!(!poe2.wiki.contains(' '));
+
+        let poe1 = external_links(Game::Poe1, &item);
+        assert!(
+            poe1.wiki
+                .starts_with("https://www.poewiki.net/wiki/Special:Search?search=")
+        );
+        assert!(poe1.poedb.starts_with("https://poedb.tw/us/search?q="));
+        assert_eq!(poe1.coe, "https://www.craftofexile.com/");
+    }
+
+    #[test]
+    fn encodes_query_special_chars() {
+        assert_eq!(encode_query("Gold Ring & Co."), "Gold+Ring+%26+Co.");
+        assert_eq!(encode_query("Kaom's Heart"), "Kaom%27s+Heart");
+    }
 }
