@@ -2,9 +2,9 @@
 
 use std::time::Instant;
 
-use cpui::{App, Key, Style, Ui};
+use cpui::{App, Key, Shortcut, Style, Ui};
 use pt_core::cache::{MarketRate, cached_divine_rate, cached_poe2_market_rate};
-use pt_core::config::{CopyMode, PanelAnchor};
+use pt_core::config::{CopyMode, MAX_SCALE_PCT, MIN_SCALE_PCT, PanelAnchor};
 use pt_core::format::{
     amount_text, format_listing_price, headline_price, median_with_sellers_text, price_amount_text,
     rate_text, shorten, stat_name,
@@ -17,7 +17,8 @@ use crate::state::{
     external_links, open_url,
 };
 use crate::theme::{
-    ACCENT, BG, BORDER, BORDER_SUBTLE, CARD, MUTED, SURFACE_ACTIVE, TEXT, TEXT_SUBTLE, age_color,
+    ACCENT, BG, BORDER, BORDER_SUBTLE, CARD, MUTED, STATUS_AFK, STATUS_ONLINE, SURFACE_ACTIVE,
+    TEXT, TEXT_SUBTLE, age_color,
 };
 
 pub(crate) struct OverlayApp {
@@ -52,6 +53,26 @@ impl App for OverlayApp {
                 self.state.handle.close();
             }
             return;
+        }
+
+        if ui.shortcut_pressed(Shortcut::new('=').ctrl())
+            || ui.shortcut_pressed(Shortcut::new('+').ctrl())
+        {
+            self.state.adjust_scale(10);
+        } else if ui.shortcut_pressed(Shortcut::new('-').ctrl()) {
+            self.state.adjust_scale(-10);
+        } else if ui.shortcut_pressed(Shortcut::new('0').ctrl()) {
+            self.state.reset_scale();
+        }
+
+        let desired_pct = self.state.effective_scale_pct();
+        if desired_pct != self.state.applied_scale_pct {
+            self.state.applied_scale_pct = desired_pct;
+            ui.set_theme(crate::theme::tuff_mono_theme(
+                f32::from(desired_pct) / 100.0,
+            ));
+            self.state.relayout(false);
+            ui.request_repaint();
         }
 
         ui.container(
@@ -204,6 +225,7 @@ impl OverlayApp {
         let mut retry = false;
         let searching = self.state.searching;
         let updating_label = self.state.lang.text("pt.updating");
+        let s = f32::from(self.state.effective_scale_pct()) / 100.0;
 
         ui.container(
             Style::column()
@@ -265,7 +287,7 @@ impl OverlayApp {
                 };
                 ui.container(Style::row().w_fill().items_center())
                     .children(|ui| {
-                        ui.text(primary).text_size(26.0).text_color(TEXT);
+                        ui.text(primary).text_size(26.0 * s).text_color(TEXT);
                         ui.spacer();
                         if searching {
                             ui.text(format!("• {updating_label}"))
@@ -320,7 +342,7 @@ impl OverlayApp {
                 };
                 ui.container(Style::row().w_fill().items_center())
                     .children(|ui| {
-                        ui.text(headline).text_size(26.0).text_color(TEXT);
+                        ui.text(headline).text_size(26.0 * s).text_color(TEXT);
                         ui.spacer();
                         if searching {
                             ui.text(format!("• {updating_label}"))
@@ -361,14 +383,16 @@ impl OverlayApp {
                     .children(|ui| {
                         match &head {
                             Some(h) => {
-                                ui.text(h.primary.clone()).text_size(26.0).text_color(TEXT);
+                                ui.text(h.primary.clone())
+                                    .text_size(26.0 * s)
+                                    .text_color(TEXT);
                                 if let Some(orig) = &h.original {
                                     ui.text(format!("({orig})")).text_sm().text_color(MUTED);
                                 }
                             }
                             None => {
                                 ui.text(self.state.lang.text("pt.no_price"))
-                                    .text_size(26.0)
+                                    .text_size(26.0 * s)
                                     .text_color(TEXT);
                             }
                         }
@@ -455,6 +479,7 @@ impl OverlayApp {
                         Game::Poe1 => cached_divine_rate(&outcome.league).map(MarketRate::Poe1),
                         Game::Poe2 => cached_poe2_market_rate(&outcome.league),
                     };
+                    let s = f32::from(self.state.effective_scale_pct()) / 100.0;
                     let target = self.state.price_currency.primary_unit(self.state.game);
                     for grouped in outcome.grouped_listings().into_iter().take(LISTINGS_SHOWN) {
                         let listing = grouped.listing;
@@ -462,43 +487,49 @@ impl OverlayApp {
                             ACCENT
                         } else {
                             match listing.status {
-                                AccountStatus::Online => MUTED,
-                                AccountStatus::Afk => TEXT_SUBTLE,
-                                AccountStatus::Offline => ACCENT,
+                                AccountStatus::Online => STATUS_ONLINE,
+                                AccountStatus::Afk => STATUS_AFK,
+                                AccountStatus::Offline => TEXT_SUBTLE,
                             }
                         };
-                        ui.container(Style::row().w_fill().gap(6).h(20.0).items_center())
-                            .children(|ui| {
-                                ui.text("●").text_sm().text_color(dot_color);
-                                match format_listing_price(listing, target, rate.as_ref()) {
-                                    Some((primary, Some(orig))) => {
-                                        ui.text(primary).text_color(TEXT);
-                                        ui.text(format!("({orig})"))
-                                            .text_sm()
-                                            .text_color(TEXT_SUBTLE);
-                                    }
-                                    Some((primary, None)) => {
-                                        ui.text(primary).text_color(TEXT);
-                                    }
-                                    None => {
-                                        ui.text("—").text_color(TEXT);
-                                    }
-                                }
-                                if grouped.count > 1 {
-                                    ui.text(format!("×{}", grouped.count))
-                                        .text_sm()
-                                        .text_color(ACCENT);
-                                }
-                                ui.spacer();
-                                if let Some(ilvl) = listing.item_level {
-                                    ui.text(format!("ilvl {ilvl}"))
+                        ui.container(
+                            Style::row()
+                                .w_fill()
+                                .gap(6)
+                                .h((20.0 * s).round())
+                                .items_center(),
+                        )
+                        .children(|ui| {
+                            ui.text("●").text_sm().text_color(dot_color);
+                            match format_listing_price(listing, target, rate.as_ref()) {
+                                Some((primary, Some(orig))) => {
+                                    ui.text(primary).text_color(TEXT);
+                                    ui.text(format!("({orig})"))
                                         .text_sm()
                                         .text_color(TEXT_SUBTLE);
                                 }
-                                ui.text(self.state.lang.age(listing.age_seconds()))
+                                Some((primary, None)) => {
+                                    ui.text(primary).text_color(TEXT);
+                                }
+                                None => {
+                                    ui.text("—").text_color(TEXT);
+                                }
+                            }
+                            if grouped.count > 1 {
+                                ui.text(format!("×{}", grouped.count))
                                     .text_sm()
-                                    .text_color(age_color(listing.age_seconds()));
-                            });
+                                    .text_color(ACCENT);
+                            }
+                            ui.spacer();
+                            if let Some(ilvl) = listing.item_level {
+                                ui.text(format!("ilvl {ilvl}"))
+                                    .text_sm()
+                                    .text_color(TEXT_SUBTLE);
+                            }
+                            ui.text(self.state.lang.age(listing.age_seconds()))
+                                .text_sm()
+                                .text_color(age_color(listing.age_seconds()));
+                        });
                     }
                 }
             }
@@ -537,6 +568,24 @@ impl OverlayApp {
                         TEXT_SUBTLE
                     });
                 ui.spacer();
+                if active_count > 0 {
+                    if ui
+                        .button(self.state.lang.text("pt.filters_clear"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                    {
+                        self.state.clear_filters();
+                    }
+                } else if !self.state.filters.is_empty()
+                    && ui
+                        .button(self.state.lang.text("pt.filters_auto"))
+                        .small()
+                        .ghost()
+                        .clicked()
+                {
+                    self.state.reset_default_filters();
+                }
                 let action_key = if open { "widget.hide" } else { "widget.edit" };
                 if ui
                     .button(self.state.lang.text(action_key))
@@ -713,6 +762,11 @@ impl OverlayApp {
         let min_ph = self.state.lang.text("min");
         let max_ph = self.state.lang.text("max");
         let not_searchable = self.state.lang.text("pt.not_searchable");
+        let s = f32::from(self.state.effective_scale_pct()) / 100.0;
+        let eff_ratio = s.min(1.35) / s;
+        let ranged_chars = ((44.0 * eff_ratio).round() as usize).clamp(26, 48);
+        let plain_chars = ((56.0 * eff_ratio).round() as usize).clamp(32, 60);
+        let bound_w = (50.0 * s).round();
 
         ui.scroll().w_fill().h_fill().gap(2).children(|ui| {
             for (idx, row) in self.state.filters.iter_mut().enumerate() {
@@ -731,7 +785,7 @@ impl OverlayApp {
                     };
                     ui.container(row_style).children(|ui| {
                         if !row.searchable {
-                            let label = shorten(&row.label, 44);
+                            let label = shorten(&row.label, ranged_chars);
                             ui.text(format!("· {label}"))
                                 .text_sm()
                                 .text_color(TEXT_SUBTLE);
@@ -739,7 +793,11 @@ impl OverlayApp {
                             ui.text(&not_searchable).text_sm().text_color(TEXT_SUBTLE);
                         } else {
                             let prev = row.include;
-                            let max_chars = if row.ranged { 44 } else { 56 };
+                            let max_chars = if row.ranged {
+                                ranged_chars
+                            } else {
+                                plain_chars
+                            };
                             let label = shorten(&row.label, max_chars);
                             ui.checkbox(&mut row.include, label);
                             if row.include != prev {
@@ -752,7 +810,7 @@ impl OverlayApp {
                                     .placeholder(&min_ph)
                                     .small()
                                     .mono()
-                                    .w(50.0)
+                                    .w(bound_w)
                                     .response();
                                 if min_resp.submitted() {
                                     apply_now = true;
@@ -764,7 +822,7 @@ impl OverlayApp {
                                     .placeholder(&max_ph)
                                     .small()
                                     .mono()
-                                    .w(50.0)
+                                    .w(bound_w)
                                     .response();
                                 if max_resp.submitted() {
                                     apply_now = true;
@@ -890,6 +948,9 @@ impl OverlayApp {
 
     fn draw_settings(&mut self, ui: &mut Ui<'_>) {
         let lang = self.state.lang.clone();
+        let s = f32::from(self.state.effective_scale_pct()) / 100.0;
+        let input_w = (190.0 * s.min(1.25)).round();
+        let hotkey_w = (125.0 * s.min(1.25)).round();
         ui.scroll().w_fill().h_fill().gap(8).children(|ui| {
             let draft = &mut self.state.settings_draft;
             let recording = &mut self.state.recording_hotkey;
@@ -900,6 +961,7 @@ impl OverlayApp {
                     &lang.text("pt.settings.hotkey"),
                     &mut draft.hotkey,
                     "Ctrl+D",
+                    hotkey_w,
                     HotkeyField::Capture,
                     recording,
                 );
@@ -909,6 +971,7 @@ impl OverlayApp {
                     &lang.text("pt.settings.lock_hotkey"),
                     &mut draft.lock_hotkey,
                     "Ctrl+Alt+D",
+                    hotkey_w,
                     HotkeyField::Lock,
                     recording,
                 );
@@ -918,6 +981,7 @@ impl OverlayApp {
                     &lang.text("pt.settings.settings_hotkey"),
                     &mut draft.settings_hotkey,
                     "Shift+Space",
+                    hotkey_w,
                     HotkeyField::Settings,
                     recording,
                 );
@@ -946,13 +1010,13 @@ impl OverlayApp {
                     ui.text_input(&mut draft.poe1_league)
                         .placeholder(lang.text("pt.settings.league_placeholder"))
                         .small()
-                        .w(190.0);
+                        .w(input_w);
                 });
                 setting_row(ui, &lang.text("pt.settings.poe2_league"), |ui| {
                     ui.text_input(&mut draft.poe2_league)
                         .placeholder(lang.text("pt.settings.league_placeholder"))
                         .small()
-                        .w(190.0);
+                        .w(input_w);
                 });
             });
 
@@ -1075,7 +1139,7 @@ impl OverlayApp {
                         .small()
                         .mono()
                         .password()
-                        .w(190.0);
+                        .w(input_w);
                 });
             });
 
@@ -1106,11 +1170,27 @@ impl OverlayApp {
                         || draft.anchor = PanelAnchor::Right,
                     );
                 });
+                let scale_label =
+                    format!("{} ({}%)", lang.text("pt.settings.scale"), draft.scale_pct);
+                setting_block(ui, &scale_label, |ui| {
+                    if ui.button("−").small().outline().clicked() {
+                        draft.scale_pct = draft.scale_pct.saturating_sub(5).max(MIN_SCALE_PCT);
+                    }
+                    for pct in [100u16, 115, 125, 140, 150] {
+                        let label = format!("{pct}%");
+                        seg_btn(ui, &label, draft.scale_pct == pct, || {
+                            draft.scale_pct = pct;
+                        });
+                    }
+                    if ui.button("+").small().outline().clicked() {
+                        draft.scale_pct = draft.scale_pct.saturating_add(5).min(MAX_SCALE_PCT);
+                    }
+                });
                 setting_row(ui, &lang.text("pt.settings.output"), |ui| {
                     ui.text_input(&mut draft.output)
                         .placeholder(lang.text("pt.settings.output_placeholder"))
                         .small()
-                        .w(190.0);
+                        .w(input_w);
                 });
                 ui.checkbox(
                     &mut draft.restore_clipboard,
@@ -1195,12 +1275,14 @@ fn settings_card(ui: &mut Ui<'_>, title: &str, f: impl FnOnce(&mut Ui<'_>)) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hotkey_row(
     ui: &mut Ui<'_>,
     lang: &pt_core::lang::Lang,
     label: &str,
     value: &mut String,
     placeholder: &str,
+    input_w: f32,
     field: HotkeyField,
     recording: &mut Option<HotkeyField>,
 ) {
@@ -1212,7 +1294,7 @@ fn hotkey_row(
                     .placeholder(placeholder)
                     .small()
                     .mono()
-                    .w(125.0);
+                    .w(input_w);
                 let btn_label = if active {
                     lang.text("pt.settings.press_key")
                 } else {

@@ -11,6 +11,42 @@ use pt_data::Game;
 use pt_host::hotkey::Combo;
 use pt_trade::{ListingAge, PriceCurrency};
 
+pub const MIN_SCALE_PCT: u16 = 85;
+pub const MAX_SCALE_PCT: u16 = 160;
+pub const DEFAULT_SCALE_PCT: u16 = 100;
+
+/// Parses a UI scale specification as a multiplier (`1.25`) or percentage (`125`, `"125%"`),
+/// clamping valid values to [`MIN_SCALE_PCT`]`..=`[`MAX_SCALE_PCT`].
+pub fn parse_scale_pct(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    let (num_str, is_pct_explicit) = match unquoted.strip_suffix('%') {
+        Some(rest) => (rest.trim(), true),
+        None => (unquoted, false),
+    };
+    let value: f64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid scale {raw:?}; expected e.g. 1.25 or 125%"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("invalid scale {raw:?}; must be positive"));
+    }
+    let pct = if is_pct_explicit || value >= 10.0 {
+        value.round()
+    } else {
+        (value * 100.0).round()
+    };
+    Ok((pct as i64).clamp(i64::from(MIN_SCALE_PCT), i64::from(MAX_SCALE_PCT)) as u16)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CopyMode {
     Plain,
@@ -253,6 +289,10 @@ impl Config {
                         warnings.push(format!("config line {line_no}: panel.output {error}"))
                     }
                 },
+                ("panel", "scale") => match parse_scale_pct(raw_value) {
+                    Ok(pct) => config.panel.scale_pct = pct,
+                    Err(error) => warnings.push(format!("config line {line_no}: {error}")),
+                },
                 ("clipboard", "restore") => match parse_bool(raw_value) {
                     Ok(value) => config.clipboard.restore = value,
                     Err(error) => {
@@ -368,6 +408,10 @@ impl Config {
             PanelOutput::Named(name) => name.as_str(),
         };
         out.push_str(&format!("output = {}\n", toml_quote(output)));
+        out.push_str(&format!(
+            "scale = {:.2}\n",
+            f32::from(self.panel.scale_pct) / 100.0
+        ));
 
         out.push_str("\n[clipboard]\n");
         out.push_str(&format!("restore = {}\n", self.clipboard.restore));
@@ -405,10 +449,40 @@ fn toml_quote(value: &str) -> String {
     out
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelConfig {
     pub anchor: PanelAnchor,
     pub output: PanelOutput,
+    pub scale_pct: u16,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            anchor: PanelAnchor::default(),
+            output: PanelOutput::default(),
+            scale_pct: DEFAULT_SCALE_PCT,
+        }
+    }
+}
+
+impl PanelConfig {
+    /// Returns `PT_SCALE` when set and valid, otherwise `self.scale_pct` clamped to the allowed
+    /// range.
+    pub fn effective_scale_pct(&self) -> u16 {
+        if let Some(raw) = std::env::var_os("PT_SCALE") {
+            let text = raw.to_string_lossy();
+            if let Ok(pct) = parse_scale_pct(&text) {
+                return pct;
+            }
+        }
+        self.scale_pct.clamp(MIN_SCALE_PCT, MAX_SCALE_PCT)
+    }
+
+    /// Returns [`Self::effective_scale_pct`] as a scale multiplier (`1.0` for `100%`).
+    pub fn effective_scale(&self) -> f32 {
+        f32::from(self.effective_scale_pct()) / 100.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -684,6 +758,7 @@ mod tests {
             panel: PanelConfig {
                 anchor: PanelAnchor::Right,
                 output: PanelOutput::Named(String::from("DP-1")),
+                scale_pct: 120,
             },
             clipboard: ClipboardConfig { restore: false },
         };
@@ -734,5 +809,25 @@ mod tests {
         assert_eq!(invalid.poe1_currency, PriceCurrency::ChaosDivine);
         assert_eq!(invalid.poe2_currency, PriceCurrency::ExaltedDivine);
         assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_panel_scale() {
+        assert_eq!(parse_scale_pct("1.25"), Ok(125));
+        assert_eq!(parse_scale_pct("125%"), Ok(125));
+        assert_eq!(parse_scale_pct("125"), Ok(125));
+        assert_eq!(parse_scale_pct("\"1.40\""), Ok(140));
+        assert_eq!(parse_scale_pct("0.5"), Ok(MIN_SCALE_PCT));
+        assert_eq!(parse_scale_pct("250%"), Ok(MAX_SCALE_PCT));
+        assert!(parse_scale_pct("0").is_err());
+        assert!(parse_scale_pct("-1.2").is_err());
+        assert!(parse_scale_pct("big").is_err());
+
+        let (cfg, warnings) = Config::parse("[panel]\nscale = 1.35\n");
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(cfg.panel.scale_pct, 135);
+        let (roundtrip, warnings) = Config::parse(&cfg.to_toml());
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(roundtrip.panel.scale_pct, 135);
     }
 }

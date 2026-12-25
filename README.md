@@ -18,7 +18,7 @@ so the split is:
 
 | Layer | Implementation |
 |---|---|
-| Overlay widgets | native Wayland layer surfaces (`iced` + `iced_exwlshell`) |
+| Overlay widgets | native Wayland `wlr-layer-shell` surface rendered on CPU (`cpui` 0.4.3 + [`cpui-layer-shell`](https://github.com/12sorry/cpui-layer-shell), `wl_shm` — zero GPU/Vulkan overhead); legacy `iced` frontend lives in `app/pt` |
 | Game window: lookup, geometry, focus | X11 (`x11rb`) — the game itself is an X11 client |
 | Ctrl+C / text injection | XTest |
 | Clipboard | X11 `CLIPBOARD` selection, with the Proton and KDE workarounds |
@@ -35,14 +35,17 @@ The overlay therefore needs no XWayland, no `--ozone-platform` hacks and no full
 ## Build and run
 
 ```shell
-cargo build
-cargo xt dev                      # rebuild and restart the overlay (see "While developing")
-cargo run -p poetradderr          # overlay + tray icon
-cargo run -p poetradderr -- --status        # print the game window it found
-cargo run -p poetradderr -- --capture-once  # hover an item, then run this to see the captured text
-cargo run -p poetradderr -- --parse item.txt [lang] [--game poe1|poe2]  # parse item text from disk, no game needed
-cargo run -p poetradderr -- --price item.txt [lang] [--game poe1|poe2]  # parse and search the live trade site
-cargo run -p poetradderr -- --preview item.txt [lang] [--game poe1|poe2]  # the panel for a file, next to a normal copy
+cargo build --release -p poetradderr-cpui
+cargo xt dev                                   # rebuild and restart poetradderr-cpui (see "While developing")
+cargo run --release -p poetradderr-cpui        # overlay + tray icon (CPUI frontend, default)
+cargo run -p poetradderr-cpui -- --help        # list all CLI flags
+cargo run -p poetradderr-cpui -- --doctor      # check config, snapshots, fonts, X11/Wayland host, and live API
+cargo run -p poetradderr-cpui -- --ctl state   # inspect running overlay state over its Unix socket
+cargo run -p poetradderr-cpui -- --status      # print the game window it found
+cargo run -p poetradderr-cpui -- --capture-once  # hover an item, then run this to see the captured text
+cargo run -p poetradderr-cpui -- --parse item.txt [lang] [--game poe1|poe2]    # parse item text from disk
+cargo run -p poetradderr-cpui -- --price item.txt [lang] [--game poe1|poe2]    # parse and search live trade
+cargo run -p poetradderr-cpui -- --preview item.txt [lang] [--game poe1|poe2]  # layout workbench without game
 ```
 
 The panel is laid out top to bottom as what a price check is for: the item's name and base type, then the price, then
@@ -121,7 +124,8 @@ Pass `--game poe1` or `--game poe2` to sync one game. `PT_DATA_DIR` overrides th
 ## Install
 
 ```shell
-packaging/install.sh                    # binary + icon + desktop entry in ~/.local, data copied
+packaging/install.sh                    # builds & installs poetradderr-cpui as ~/.local/bin/poetradderr
+packaging/install.sh --iced             # install the legacy iced frontend (poetradderr) instead
 packaging/install.sh --link             # the same, but data is a symlink to this checkout
 packaging/install.sh --dev              # the same, but the binary links to target/release
 packaging/install.sh --uninstall        # remove installed binary, data, icon and desktop entry
@@ -133,7 +137,7 @@ environment (`PREFIX=/usr/local sudo …` would install into `/root/.local`), an
 under `sudo` runs as root and leaves a root-owned `target/` in your checkout. So:
 
 ```shell
-cargo build --release -p poetradderr
+cargo build --release -p poetradderr-cpui
 sudo PREFIX=/usr/local packaging/install.sh --no-build
 ```
 
@@ -147,7 +151,7 @@ A launcher click starts the app without a terminal, so its output goes to a log 
 somewhere else and `PT_LOG=off` turns the file off; `RUST_LOG` sets the level. Launching a second copy does not
 start a second overlay: it toggles the panel of the running one.
 
-Press `Shift+Space` (or click the `⚙` icon in the panel header / **Settings** in the tray menu) to open in-panel settings for hotkeys (`hotkey`, `lock_hotkey`, `settings_hotkey`), interface language, PoE 1 / PoE 2 league overrides, copy mode, PoE 2 instant buyout default, per-game price currency (`chaos_divine` / `exalted_divine` / single currency / any), listing age, `POESESSID`, panel side/monitor, and clipboard restore. Saving writes `~/.config/poe-tradderr/config.toml` atomically.
+Press `Shift+Space` (or click **Settings** in the bottom-right action bar / tray menu) to open in-panel settings (Tuff Mono theme matching `tuff-cpui`) for hotkeys (`hotkey`, `lock_hotkey`, `settings_hotkey` — with one-click press-to-record `Rec` buttons supporting Latin/Russian layouts and `` ` ``/`ё`), interface language, PoE 1 / PoE 2 league overrides, copy mode, PoE 2 instant buyout default, per-game price currency (`chaos_divine` / `exalted_divine` / single currency / any), listing age, `POESESSID`, panel side/monitor, and clipboard restore. Saving writes `~/.config/poe-tradderr/config.toml` atomically.
 
 If `Ctrl+D` seems dead, the log says whether the hotkey fired: `hotkey triggered a capture` means the listener is
 fine and the capture failed afterwards, and `RUST_LOG=debug` also reports whether raw key events reached the window
@@ -211,10 +215,13 @@ cargo data-sync --game poe2 --rev <git-rev> --update-lock
 ## Layout
 
 ```
-app/pt            binary: wiring, app state, iced views
+app/pt-cpui       primary binary: CPUI + cpui-layer-shell frontend (Tuff Mono UI)
+app/pt            legacy binary: iced + iced_exwlshell frontend
+crates/pt-core    shared core: config, cache, cli, format, i18n, instance socket, tray, compositor IPC, logging
+crates/pt-data    game data loader (items/stats/translations)
 crates/pt-host    Linux host: X11 game window, clipboard, input injection, hotkeys
 crates/pt-item    parser: copied text -> Item + matched trade stats
-crates/pt-trade   trade site: search query body, league picker, search + fetch
+crates/pt-trade   trade site: search query body, league picker, search + fetch, poe.ninja rates
 xtask             build/data tasks (cargo xtask ...)
 data              game data, gitignored, fetched by `cargo data-sync`
 ```

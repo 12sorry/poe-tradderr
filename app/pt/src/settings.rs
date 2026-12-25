@@ -31,6 +31,7 @@ pub(crate) struct SettingsDraft {
     pub(crate) poesessid: String,
     pub(crate) anchor: PanelAnchor,
     pub(crate) output: String,
+    pub(crate) scale_pct: u16,
     pub(crate) restore_clipboard: bool,
     pub(crate) error: Option<String>,
 }
@@ -68,6 +69,7 @@ impl SettingsDraft {
             poesessid: cfg.poesessid.clone().unwrap_or_default(),
             anchor: cfg.panel.anchor,
             output,
+            scale_pct: cfg.panel.scale_pct,
             restore_clipboard: cfg.clipboard.restore,
             error: None,
         }
@@ -131,6 +133,7 @@ impl SettingsDraft {
             panel: PanelConfig {
                 anchor: self.anchor,
                 output,
+                scale_pct: self.scale_pct,
             },
             clipboard: ClipboardConfig {
                 restore: self.restore_clipboard,

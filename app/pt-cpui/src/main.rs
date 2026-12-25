@@ -64,6 +64,7 @@ fn main() -> anyhow::Result<()> {
         pt_core::config::PanelOutput::Named(name) => Some(name.clone()),
         pt_core::config::PanelOutput::Active => cw.as_ref().and_then(|w| w.output_name.clone()),
     };
+    let initial_scale = config.panel.effective_scale();
     let initial = compute_surface_config(
         config.panel.anchor,
         None,
@@ -71,6 +72,7 @@ fn main() -> anyhow::Result<()> {
         output_name,
         None,
         cw.as_ref(),
+        initial_scale,
     );
 
     let press_tx = tx.clone();
@@ -98,7 +100,7 @@ fn main() -> anyhow::Result<()> {
         on_key_release: Some(std::sync::Arc::new(move |ev| {
             let _ = release_tx.send(Event::SurfaceKeyReleased(ev));
         })),
-        theme: tuff_mono_theme(),
+        theme: tuff_mono_theme(initial_scale),
         fonts: Some(mono_fonts()),
     };
 

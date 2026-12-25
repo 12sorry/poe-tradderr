@@ -10,9 +10,16 @@ pub(crate) const PANEL_MARGIN: i32 = 8;
 /// Right/left sidebar (Inventory / Stash) width as a fraction of viewport height (`986 / 1600`).
 const POE_SIDEBAR_RATIO: f64 = 986.0 / 1600.0;
 
-fn target_panel_width(avail_w: i32) -> i32 {
-    ((avail_w as f32 * 0.36).round() as i32)
-        .clamp(420, PANEL_WIDTH)
+fn target_panel_width(avail_w: i32, ui_scale: f32) -> i32 {
+    let s = if ui_scale.is_finite() {
+        ui_scale.clamp(0.85, 1.35)
+    } else {
+        1.0
+    };
+    let max_w = (PANEL_WIDTH as f32 * s).round() as i32;
+    let min_w = (420.0 * s).round() as i32;
+    ((avail_w as f32 * (0.36 * s.max(1.0))).round() as i32)
+        .clamp(min_w, max_w)
         .min((avail_w - PANEL_MARGIN * 2).max(360))
 }
 
@@ -101,6 +108,7 @@ pub(crate) fn compute_surface_config(
     output_name: Option<String>,
     game: Option<WindowGeometry>,
     compositor: Option<&CompositorWindow>,
+    ui_scale: f32,
 ) -> SurfaceConfig {
     let (out_w, out_h, scale) = output.unwrap_or((1920, 1080, 1.0));
     let scale = if scale.is_finite() && scale > 0.25 {
@@ -122,7 +130,7 @@ pub(crate) fn compute_surface_config(
         let vis_w = right_edge - left;
         let vis_h = bottom_edge - top;
 
-        let width = target_panel_width(vis_w);
+        let width = target_panel_width(vis_w, ui_scale);
         let right_gap = (out_w - right_edge).max(0);
         let left_gap = left.max(0);
         let raw_sidebar = (f64::from(vis_h) * POE_SIDEBAR_RATIO).round() as i32;
@@ -212,7 +220,7 @@ pub(crate) fn compute_surface_config(
         avail_h = out_h.min(game_h).max(300);
     }
 
-    let width = target_panel_width(avail_w);
+    let width = target_panel_width(avail_w, ui_scale);
     let raw_sidebar = (f64::from(avail_h) * POE_SIDEBAR_RATIO).round() as i32;
     let edge_inset = if out_w > game_w && out_w - game_w <= 64 {
         (out_w - game_w) / 2
@@ -315,6 +323,7 @@ mod tests {
             Some(String::from("HDMI-A-2")),
             None,
             Some(&cw),
+            1.0,
         );
         assert_eq!(cfg.width, 461);
         assert_eq!(cfg.height, 810);
@@ -339,6 +348,7 @@ mod tests {
             Some(String::from("DP-1")),
             Some(full),
             None,
+            1.0,
         );
         assert_eq!(cfg.width, 520);
         assert_eq!(cfg.height, 0);
@@ -347,5 +357,38 @@ mod tests {
         assert_eq!(cfg.margin.bottom, PANEL_MARGIN);
         assert_eq!(cfg.margin.right, 684);
         assert_eq!(cfg.exclusive_zone, 0);
+    }
+
+    #[test]
+    fn ui_scale_widens_panel_without_overflow() {
+        let cw = CompositorWindow {
+            output_name: Some(String::from("HDMI-A-2")),
+            x: Some(326),
+            y: Some(235),
+            width: 1280,
+            height: 810,
+            is_floating: true,
+        };
+        let normal = compute_surface_config(
+            PanelAnchor::Inventory,
+            None,
+            Some((1920, 1080, 1.0)),
+            Some(String::from("HDMI-A-2")),
+            None,
+            Some(&cw),
+            1.0,
+        );
+        let scaled = compute_surface_config(
+            PanelAnchor::Inventory,
+            None,
+            Some((1920, 1080, 1.0)),
+            Some(String::from("HDMI-A-2")),
+            None,
+            Some(&cw),
+            1.25,
+        );
+        assert!(scaled.width > normal.width);
+        assert!(scaled.margin.right >= 0);
+        assert!(scaled.width as i32 + scaled.margin.right <= 1920);
     }
 }

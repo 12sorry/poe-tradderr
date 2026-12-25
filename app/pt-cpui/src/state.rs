@@ -13,7 +13,10 @@ use pt_core::cache::{
 };
 pub(crate) use pt_core::cli::{GAME_TITLE, LISTINGS_SHOWN, Preview, host_game_to_data};
 use pt_core::compositor::{self, CompositorWindow};
-use pt_core::config::{ClipboardConfig, Config, CopyMode, PanelAnchor, PanelConfig, PanelOutput};
+use pt_core::config::{
+    ClipboardConfig, Config, CopyMode, MAX_SCALE_PCT, MIN_SCALE_PCT, PanelAnchor, PanelConfig,
+    PanelOutput,
+};
 use pt_core::format::{bound, bound_text, error_text, loosened, sentence_case};
 use pt_core::instance::{self, ControlCommand, ControlReply};
 use pt_core::lang::{self, Lang};
@@ -120,6 +123,7 @@ pub(crate) struct SettingsDraft {
     pub(crate) poesessid: String,
     pub(crate) anchor: PanelAnchor,
     pub(crate) output: String,
+    pub(crate) scale_pct: u16,
     pub(crate) restore_clipboard: bool,
     pub(crate) error: Option<String>,
 }
@@ -157,6 +161,7 @@ impl SettingsDraft {
             poesessid: cfg.poesessid.clone().unwrap_or_default(),
             anchor: cfg.panel.anchor,
             output,
+            scale_pct: cfg.panel.effective_scale_pct(),
             restore_clipboard: cfg.clipboard.restore,
             error: None,
         }
@@ -210,6 +215,7 @@ impl SettingsDraft {
             panel: PanelConfig {
                 anchor: self.anchor,
                 output,
+                scale_pct: self.scale_pct,
             },
             clipboard: ClipboardConfig {
                 restore: self.restore_clipboard,
@@ -312,6 +318,7 @@ pub(crate) struct AppState {
     pub(crate) hide_after_settings: bool,
     pub(crate) recording_hotkey: Option<HotkeyField>,
     pub(crate) suppress_escape_once: bool,
+    pub(crate) applied_scale_pct: u16,
     pub(crate) settings_draft: SettingsDraft,
 }
 
@@ -394,6 +401,7 @@ impl AppState {
             hide_after_settings: false,
             recording_hotkey: None,
             suppress_escape_once: false,
+            applied_scale_pct: config.panel.effective_scale_pct(),
             settings_draft: SettingsDraft::from_config(&config),
             config,
         };
@@ -612,10 +620,52 @@ impl AppState {
             output_name,
             self.game_geometry,
             self.compositor_window.as_ref(),
+            f32::from(self.effective_scale_pct()) / 100.0,
         );
         if force_show || self.handle.is_visible() {
             self.handle.show_with(cfg);
         }
+    }
+
+    pub(crate) fn effective_scale_pct(&self) -> u16 {
+        if self.settings_open {
+            self.settings_draft
+                .scale_pct
+                .clamp(MIN_SCALE_PCT, MAX_SCALE_PCT)
+        } else {
+            self.config.panel.effective_scale_pct()
+        }
+    }
+
+    pub(crate) fn adjust_scale(&mut self, delta: i16) {
+        let current = self.effective_scale_pct() as i16;
+        let next = (current + delta).clamp(MIN_SCALE_PCT as i16, MAX_SCALE_PCT as i16) as u16;
+        if self.settings_open {
+            self.settings_draft.scale_pct = next;
+        } else {
+            self.config.panel.scale_pct = next;
+            if self.live {
+                let _ = self.config.save();
+            }
+        }
+        self.notice = Some(self.lang.f1("pt.scale_changed", next));
+        self.notice_is_error = false;
+        self.notice_is_wait = false;
+    }
+
+    pub(crate) fn reset_scale(&mut self) {
+        let next = pt_core::config::DEFAULT_SCALE_PCT;
+        if self.settings_open {
+            self.settings_draft.scale_pct = next;
+        } else {
+            self.config.panel.scale_pct = next;
+            if self.live {
+                let _ = self.config.save();
+            }
+        }
+        self.notice = Some(self.lang.f1("pt.scale_changed", next));
+        self.notice_is_error = false;
+        self.notice_is_wait = false;
     }
 
     pub(crate) fn show_panel(&mut self) {
@@ -1343,6 +1393,34 @@ impl AppState {
                 row.min = bound_text(Some(loosened(min)));
             }
         }
+        self.start_search(false);
+    }
+
+    pub(crate) fn clear_filters(&mut self) {
+        self.quick_mode = None;
+        for row in &mut self.filters {
+            row.include = false;
+        }
+        self.start_search(false);
+    }
+
+    pub(crate) fn reset_default_filters(&mut self) {
+        let Some(Ok(item)) = self.parsed.as_ref() else {
+            return;
+        };
+        let lang_code = self
+            .captured
+            .as_ref()
+            .map(|c| c.language)
+            .unwrap_or_else(|| self.lang.code());
+        let data = match game_data(self.game, lang_code) {
+            Ok(data) => data,
+            Err(_) => return,
+        };
+        let (stats, pseudo) = pt_trade::default_choices(item, &data);
+        self.filters = filter_rows(item, stats, &pseudo, &self.lang);
+        self.pseudo = pseudo;
+        self.quick_mode = None;
         self.start_search(false);
     }
 
