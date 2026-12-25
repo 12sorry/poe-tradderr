@@ -406,6 +406,9 @@ impl AppState {
             state.filters_open = std::env::var("PT_FILTERS_OPEN")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
+            state.settings_open = std::env::var("PT_SETTINGS_OPEN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
             state.relayout(true);
             state.start_search(false);
         } else {

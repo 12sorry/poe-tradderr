@@ -1196,6 +1196,11 @@ impl App {
         trigger_keysym: Option<u32>,
         hold_combo: Option<Combo>,
     ) -> Task<Message> {
+        if self.busy {
+            self.capture_gen += 1;
+            self.pending_capture = Some((trigger_keysym, hold_combo));
+            return Task::none();
+        }
         if self.host.is_none() {
             // The lookup is asynchronous now, so the capture waits for its answer instead of
             // failing while the connection is still being made.
@@ -1206,11 +1211,6 @@ impl App {
         let Some(host) = self.host.as_ref().map(Arc::clone) else {
             return Task::none();
         };
-        if self.busy {
-            self.capture_gen += 1;
-            self.pending_capture = Some((trigger_keysym, hold_combo));
-            return Task::none();
-        }
         self.capture_gen += 1;
         let capture_gen = self.capture_gen;
         self.busy = true;

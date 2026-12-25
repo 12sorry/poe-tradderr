@@ -1,8 +1,9 @@
 #!/bin/sh
 # Installs Poe Traderr for the current user: binary, icon and a desktop entry.
 #
-#   packaging/install.sh              # ~/.local (binary in ~/.local/bin)
-#   cargo build --release -p poetradderr
+#   packaging/install.sh              # ~/.local (binary in ~/.local/bin, poetradderr-cpui)
+#   packaging/install.sh --iced       # install the legacy iced frontend (poetradderr) instead
+#   cargo build --release -p poetradderr-cpui
 #   sudo PREFIX=/usr/local packaging/install.sh --no-build   # system-wide
 #   packaging/install.sh --link       # symlink game data instead of copying it
 #   packaging/install.sh --dev        # symlink the binary to this checkout too: a launcher click
@@ -20,8 +21,10 @@ link_data=0
 link_binary=0
 no_build=0
 uninstall=0
+package="poetradderr-cpui"
 for arg in "$@"; do
 	case "$arg" in
+	--iced) package="poetradderr" ;;
 	--link) link_data=1 ;;
 	--no-build) no_build=1 ;;
 	--uninstall) uninstall=1 ;;
@@ -81,16 +84,16 @@ if [ "$no_build" = 0 ]; then
 		echo "warning: building as root leaves root-owned files in target/" >&2
 		echo "         build as $SUDO_USER first, then re-run with --no-build" >&2
 	fi
-	echo "building the release binary"
-	cargo build --release -p poetradderr --manifest-path "$root/Cargo.toml"
+	echo "building the release binary ($package)"
+	cargo build --release -p "$package" --manifest-path "$root/Cargo.toml"
 fi
 
 if [ "$link_binary" = 1 ]; then
 	mkdir -p "$bindir"
-	ln -sfn "$root/target/release/poetradderr" "$bindir/poetradderr"
+	ln -sfn "$root/target/release/$package" "$bindir/poetradderr"
 else
 	# A copy, not a link: the binary keeps working if the checkout is moved or cleaned.
-	install -Dm755 "$root/target/release/poetradderr" "$bindir/poetradderr"
+	install -Dm755 "$root/target/release/$package" "$bindir/poetradderr"
 fi
 
 echo "installing game data into $datadir/data"
@@ -125,7 +128,7 @@ command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t 
 
 echo "installed $bindir/poetradderr"
 if [ "$link_binary" = 1 ]; then
-	echo "dev install: it is a link to $root/target/release/poetradderr"
+	echo "dev install: it is a link to $root/target/release/$package"
 	echo "  cargo xt dev        rebuild and restart the overlay"
 	echo "  cargo xt preview item.txt [lang]   draw the panel in this terminal"
 else

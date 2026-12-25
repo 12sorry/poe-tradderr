@@ -731,14 +731,17 @@ impl OverlayApp {
                     };
                     ui.container(row_style).children(|ui| {
                         if !row.searchable {
-                            ui.text(format!("· {}", row.label))
+                            let label = shorten(&row.label, 44);
+                            ui.text(format!("· {label}"))
                                 .text_sm()
                                 .text_color(TEXT_SUBTLE);
                             ui.spacer();
                             ui.text(&not_searchable).text_sm().text_color(TEXT_SUBTLE);
                         } else {
                             let prev = row.include;
-                            ui.checkbox(&mut row.include, &row.label);
+                            let max_chars = if row.ranged { 44 } else { 56 };
+                            let label = shorten(&row.label, max_chars);
+                            ui.checkbox(&mut row.include, label);
                             if row.include != prev {
                                 toggled = Some((idx, row.include));
                             }
@@ -954,103 +957,117 @@ impl OverlayApp {
             });
 
             settings_card(ui, &lang.text("pt.settings.section_trade"), |ui| {
-                setting_row(ui, &lang.text("pt.settings.copy_mode"), |ui| {
-                    ui.container(Style::row().gap(4)).children(|ui| {
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.copy_advanced"),
-                            draft.copy_mode == CopyMode::Advanced,
-                            || draft.copy_mode = CopyMode::Advanced,
-                        );
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.copy_plain"),
-                            draft.copy_mode == CopyMode::Plain,
-                            || draft.copy_mode = CopyMode::Plain,
-                        );
-                    });
+                setting_block(ui, &lang.text("pt.settings.copy_mode"), |ui| {
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.copy_advanced"),
+                        draft.copy_mode == CopyMode::Advanced,
+                        || draft.copy_mode = CopyMode::Advanced,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.copy_plain"),
+                        draft.copy_mode == CopyMode::Plain,
+                        || draft.copy_mode = CopyMode::Plain,
+                    );
                 });
-                setting_row(ui, &lang.text("pt.settings.poe2_buyout"), |ui| {
-                    ui.container(Style::row().gap(4)).children(|ui| {
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.buyout_all"),
-                            !draft.poe2_instant_buyout,
-                            || draft.poe2_instant_buyout = false,
-                        );
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.buyout_instant"),
-                            draft.poe2_instant_buyout,
-                            || draft.poe2_instant_buyout = true,
-                        );
-                    });
+                setting_block(ui, &lang.text("pt.settings.poe2_buyout"), |ui| {
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.buyout_all"),
+                        !draft.poe2_instant_buyout,
+                        || draft.poe2_instant_buyout = false,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.buyout_instant"),
+                        draft.poe2_instant_buyout,
+                        || draft.poe2_instant_buyout = true,
+                    );
                 });
                 setting_block(ui, &lang.text("pt.settings.poe2_currency"), |ui| {
                     seg_btn(
                         ui,
-                        "Ex/Div",
+                        &lang.text("pt.currency.exalted_divine"),
                         draft.poe2_currency == PriceCurrency::ExaltedDivine,
                         || draft.poe2_currency = PriceCurrency::ExaltedDivine,
                     );
                     seg_btn(
                         ui,
-                        "Ex",
+                        &lang.text("pt.currency.exalted"),
                         draft.poe2_currency == PriceCurrency::Exalted,
                         || draft.poe2_currency = PriceCurrency::Exalted,
                     );
                     seg_btn(
                         ui,
-                        "Chaos",
+                        &lang.text("pt.currency.chaos"),
                         draft.poe2_currency == PriceCurrency::Chaos,
                         || draft.poe2_currency = PriceCurrency::Chaos,
                     );
                     seg_btn(
                         ui,
-                        "Div",
+                        &lang.text("pt.currency.divine"),
                         draft.poe2_currency == PriceCurrency::Divine,
                         || draft.poe2_currency = PriceCurrency::Divine,
                     );
-                    seg_btn(ui, "Any", draft.poe2_currency == PriceCurrency::Any, || {
-                        draft.poe2_currency = PriceCurrency::Any
-                    });
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.currency.any"),
+                        draft.poe2_currency == PriceCurrency::Any,
+                        || draft.poe2_currency = PriceCurrency::Any,
+                    );
                 });
                 setting_block(ui, &lang.text("pt.settings.poe1_currency"), |ui| {
                     seg_btn(
                         ui,
-                        "Chaos/Div",
+                        &lang.text("pt.currency.chaos_divine"),
                         draft.poe1_currency == PriceCurrency::ChaosDivine,
                         || draft.poe1_currency = PriceCurrency::ChaosDivine,
                     );
                     seg_btn(
                         ui,
-                        "Chaos",
+                        &lang.text("pt.currency.chaos"),
                         draft.poe1_currency == PriceCurrency::Chaos,
                         || draft.poe1_currency = PriceCurrency::Chaos,
                     );
                     seg_btn(
                         ui,
-                        "Div",
+                        &lang.text("pt.currency.divine"),
                         draft.poe1_currency == PriceCurrency::Divine,
                         || draft.poe1_currency = PriceCurrency::Divine,
                     );
-                    seg_btn(ui, "Any", draft.poe1_currency == PriceCurrency::Any, || {
-                        draft.poe1_currency = PriceCurrency::Any
-                    });
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.currency.any"),
+                        draft.poe1_currency == PriceCurrency::Any,
+                        || draft.poe1_currency = PriceCurrency::Any,
+                    );
                 });
                 setting_block(ui, &lang.text("pt.settings.listing_age"), |ui| {
-                    seg_btn(ui, "Any", draft.listing_age == ListingAge::Any, || {
-                        draft.listing_age = ListingAge::Any
-                    });
-                    seg_btn(ui, "1d", draft.listing_age == ListingAge::Day1, || {
-                        draft.listing_age = ListingAge::Day1
-                    });
-                    seg_btn(ui, "3d", draft.listing_age == ListingAge::Days3, || {
-                        draft.listing_age = ListingAge::Days3
-                    });
-                    seg_btn(ui, "1w", draft.listing_age == ListingAge::Week1, || {
-                        draft.listing_age = ListingAge::Week1
-                    });
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.age_filter.any"),
+                        draft.listing_age == ListingAge::Any,
+                        || draft.listing_age = ListingAge::Any,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.age_filter.1day"),
+                        draft.listing_age == ListingAge::Day1,
+                        || draft.listing_age = ListingAge::Day1,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.age_filter.3days"),
+                        draft.listing_age == ListingAge::Days3,
+                        || draft.listing_age = ListingAge::Days3,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.age_filter.1week"),
+                        draft.listing_age == ListingAge::Week1,
+                        || draft.listing_age = ListingAge::Week1,
+                    );
                 });
                 setting_row(ui, &lang.text("pt.settings.poesessid"), |ui| {
                     ui.text_input(&mut draft.poesessid)
@@ -1063,33 +1080,31 @@ impl OverlayApp {
             });
 
             settings_card(ui, &lang.text("pt.settings.section_panel"), |ui| {
-                setting_row(ui, &lang.text("pt.settings.anchor"), |ui| {
-                    ui.container(Style::row().gap(4)).children(|ui| {
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.anchor_inventory"),
-                            draft.anchor == PanelAnchor::Inventory,
-                            || draft.anchor = PanelAnchor::Inventory,
-                        );
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.auto"),
-                            draft.anchor == PanelAnchor::Auto,
-                            || draft.anchor = PanelAnchor::Auto,
-                        );
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.anchor_left"),
-                            draft.anchor == PanelAnchor::Left,
-                            || draft.anchor = PanelAnchor::Left,
-                        );
-                        seg_btn(
-                            ui,
-                            &lang.text("pt.settings.anchor_right"),
-                            draft.anchor == PanelAnchor::Right,
-                            || draft.anchor = PanelAnchor::Right,
-                        );
-                    });
+                setting_block(ui, &lang.text("pt.settings.anchor"), |ui| {
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.anchor_inventory"),
+                        draft.anchor == PanelAnchor::Inventory,
+                        || draft.anchor = PanelAnchor::Inventory,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.auto"),
+                        draft.anchor == PanelAnchor::Auto,
+                        || draft.anchor = PanelAnchor::Auto,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.anchor_left"),
+                        draft.anchor == PanelAnchor::Left,
+                        || draft.anchor = PanelAnchor::Left,
+                    );
+                    seg_btn(
+                        ui,
+                        &lang.text("pt.settings.anchor_right"),
+                        draft.anchor == PanelAnchor::Right,
+                        || draft.anchor = PanelAnchor::Right,
+                    );
                 });
                 setting_row(ui, &lang.text("pt.settings.output"), |ui| {
                     ui.text_input(&mut draft.output)
@@ -1216,8 +1231,7 @@ fn setting_block(ui: &mut Ui<'_>, label: &str, controls: impl FnOnce(&mut Ui<'_>
     ui.container(Style::column().w_fill().gap(4))
         .children(|ui| {
             ui.text(label).text_sm().text_color(MUTED);
-            ui.container(Style::row().gap(4).items_center())
-                .children(controls);
+            ui.flow().w_fill().gap(4).children(controls);
         });
 }
 

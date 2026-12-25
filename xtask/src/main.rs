@@ -524,12 +524,15 @@ fn preview(args: Vec<String>) -> anyhow::Result<()> {
 fn build(debug: bool) -> anyhow::Result<PathBuf> {
     let profile = if debug { "debug" } else { "release" };
     let mut build = cargo();
-    build.args(["build", "-p", "poetradderr"]);
+    build.args(["build", "-p", "poetradderr-cpui"]);
     if !debug {
         build.arg("--release");
     }
     status(&mut build, "the build")?;
-    Ok(repo_root().join("target").join(profile).join("poetradderr"))
+    Ok(repo_root()
+        .join("target")
+        .join(profile)
+        .join("poetradderr-cpui"))
 }
 
 /// Starts the overlay in its own session, so it outlives the shell that ran `xtask dev` — the
@@ -577,8 +580,11 @@ fn stop_running() {
     if !running() {
         return;
     }
-    // SIGTERM by name: `-x` matches the executable, not the shell that happens to mention it.
-    let _ = Command::new("pkill").args(["-x", "poetradderr"]).status();
+    // SIGTERM by name: `-x` matches the executable comm name. Linux truncates `/proc/<pid>/comm`
+    // to 15 chars, so `poetradderr-cpui` appears as `poetradderr-cpu`.
+    for name in ["poetradderr", "poetradderr-cpu"] {
+        let _ = Command::new("pkill").args(["-x", name]).status();
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     while running() && Instant::now() < deadline {
         sleep(Duration::from_millis(50));
@@ -595,13 +601,15 @@ fn stop_running() {
 }
 
 fn running() -> bool {
-    Command::new("pgrep")
-        .args(["-x", "poetradderr"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    ["poetradderr", "poetradderr-cpu"].iter().any(|name| {
+        Command::new("pgrep")
+            .args(["-x", name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
 }
 
 /// `check`: the gates CI runs, in the order that fails fastest.

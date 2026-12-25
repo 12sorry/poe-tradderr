@@ -1,16 +1,18 @@
-//! Tuff Mono brutalist palette, typography, and `cpui::Theme` definition.
+//! Tuff Mono brutalist palette (matching `tuff-cpui`), typography, and `cpui::Theme` definition.
 
 use cpui::{Color, FontSet, FontSpec, Theme};
 
-pub(crate) const BG: Color = Color::hex(0x1c1d1b);
-pub(crate) const CARD: Color = Color::hex(0x242523);
-pub(crate) const SURFACE_ACTIVE: Color = Color::hex(0x2d2f2b);
-pub(crate) const BORDER_SUBTLE: Color = Color::hex(0x363834);
-pub(crate) const BORDER: Color = Color::hex(0x757871);
-pub(crate) const TEXT: Color = Color::hex(0xc9cbc4);
-pub(crate) const TEXT_SUBTLE: Color = Color::hex(0x696c65);
-pub(crate) const MUTED: Color = Color::hex(0x8d9088);
-pub(crate) const ACCENT: Color = Color::hex(0xe0875a);
+pub(crate) const BG: Color = Color::hex(0x1c1c1c);
+pub(crate) const CARD: Color = Color::hex(0x272727);
+pub(crate) const SURFACE_ACTIVE: Color = Color::hex(0x333333);
+pub(crate) const BORDER_SUBTLE: Color = Color::hex(0x3a3a3a);
+pub(crate) const BORDER: Color = Color::hex(0x666666);
+pub(crate) const TEXT: Color = Color::hex(0xd4d4d4);
+pub(crate) const TEXT_SUBTLE: Color = Color::hex(0x767676);
+pub(crate) const MUTED: Color = Color::hex(0xa0a0a0);
+pub(crate) const ACCENT_FILL: Color = Color::hex(0x983145);
+pub(crate) const ACCENT_FG: Color = Color::hex(0xe4e4e4);
+pub(crate) const ACCENT: Color = Color::hex(0xd0566f);
 
 pub(crate) fn tuff_mono_theme() -> Theme {
     let mut theme = Theme::dark();
@@ -21,14 +23,15 @@ pub(crate) fn tuff_mono_theme() -> Theme {
     theme.muted_foreground = MUTED;
     theme.border = BORDER_SUBTLE;
     theme.border_strong = BORDER;
-    theme.accent = ACCENT;
-    theme.accent_hover = Color::hex(0xea986f);
-    theme.accent_active = Color::hex(0xcf7649);
-    theme.accent_foreground = BG;
-    theme.ring = ACCENT;
+    theme.accent = ACCENT_FILL;
+    theme.accent_hover = Color::hex(0xb03c53);
+    theme.accent_active = Color::hex(0x822839);
+    theme.accent_foreground = ACCENT_FG;
+    theme.ring = ACCENT_FILL;
     theme.secondary = CARD;
     theme.secondary_foreground = TEXT;
-    theme.selection = Color::hex(0x4a4c47);
+    theme.selection = Color::hex(0x444444);
+    theme.shadow = Color::hex(0x000000).alpha(0.0);
     theme.font_size = 11.5;
     theme.font_size_sm = 10.0;
     theme.font_size_heading = 15.0;
