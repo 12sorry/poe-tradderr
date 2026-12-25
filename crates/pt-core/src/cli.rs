@@ -511,6 +511,7 @@ pub fn run_price(args: &[String], config: &config::Config) -> anyhow::Result<()>
             max_age: config.listing_age,
             price_currency: Some(currency),
             exact_base: false,
+            corrupted: pt_trade::CorruptedFilter::Auto,
         },
     );
     println!("--- query ---");

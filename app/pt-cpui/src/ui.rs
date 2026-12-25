@@ -6,11 +6,13 @@ use cpui::{App, Key, Shortcut, Style, Ui};
 use pt_core::cache::{MarketRate, cached_divine_rate, cached_poe2_market_rate};
 use pt_core::config::{CopyMode, MAX_SCALE_PCT, MIN_SCALE_PCT, PanelAnchor};
 use pt_core::format::{
-    amount_text, format_listing_price, headline_price, median_with_sellers_text, price_amount_text,
-    rate_text, shorten, stat_name,
+    amount_text, format_listing_price, headline_price, item_summary_badges,
+    median_with_sellers_text, price_amount_text, rate_text, shorten, stat_name,
 };
 use pt_data::Game;
-use pt_trade::{AccountStatus, ListingAge, PriceCurrency};
+use pt_trade::{
+    AccountStatus, CorruptedFilter, ListingAge, PriceCurrency, supports_corrupted_filter,
+};
 
 use crate::state::{
     AppState, BULK_LISTINGS_SHOWN, HotkeyField, LISTINGS_SHOWN, RowKind, SettingsDraft, TradeState,
@@ -155,6 +157,24 @@ impl OverlayApp {
                     }
                 }
             });
+
+        if !self.state.settings_open
+            && let Some(Ok(item)) = &self.state.parsed
+        {
+            let badges = item_summary_badges(item, &self.state.lang);
+            if !badges.is_empty() {
+                ui.flow().w_fill().gap(4).children(|ui| {
+                    for badge in badges {
+                        let border_color = if badge.accent { ACCENT } else { BORDER_SUBTLE };
+                        let text_color = if badge.accent { ACCENT } else { MUTED };
+                        ui.container(Style::row().px(5).py(1).bg(CARD).border(1.0, border_color))
+                            .children(|ui| {
+                                ui.text(badge.text).text_sm().text_color(text_color);
+                            });
+                    }
+                });
+            }
+        }
     }
 
     fn draw_main(&mut self, ui: &mut Ui<'_>) {
@@ -521,6 +541,11 @@ impl OverlayApp {
                                     .text_color(ACCENT);
                             }
                             ui.spacer();
+                            if listing.corrupted {
+                                ui.text(self.state.lang.text("pt.listing_corrupted"))
+                                    .text_sm()
+                                    .text_color(ACCENT);
+                            }
                             if let Some(ilvl) = listing.item_level {
                                 ui.text(format!("ilvl {ilvl}"))
                                     .text_sm()
@@ -626,6 +651,12 @@ impl OverlayApp {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .is_some_and(pt_trade::query::uses_category_search);
+        let can_filter_corrupted = self
+            .state
+            .parsed
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(supports_corrupted_filter);
 
         ui.flow().w_fill().gap(6).children(|ui| {
             let cur_active = self.state.price_currency != PriceCurrency::Any;
@@ -711,6 +742,30 @@ impl OverlayApp {
                 if btn.clicked() {
                     self.state.quick_mode = None;
                     self.state.instant_buyout = !self.state.instant_buyout;
+                    search_now = true;
+                }
+            }
+
+            if can_filter_corrupted {
+                let (key, active) = match self.state.corrupted_filter {
+                    CorruptedFilter::Uncorrupted => ("pt.corrupted_filter.uncorrupted", true),
+                    CorruptedFilter::Corrupted => ("pt.corrupted_filter.corrupted", true),
+                    CorruptedFilter::Any | CorruptedFilter::Auto => {
+                        ("pt.corrupted_filter.any", false)
+                    }
+                };
+                let label = self.state.lang.text(key);
+                let btn = ui
+                    .button(if active {
+                        format!("• {label}")
+                    } else {
+                        label
+                    })
+                    .small();
+                let btn = if active { btn.primary() } else { btn.outline() };
+                if btn.clicked() {
+                    self.state.quick_mode = None;
+                    self.state.corrupted_filter = self.state.corrupted_filter.next_preset();
                     search_now = true;
                 }
             }

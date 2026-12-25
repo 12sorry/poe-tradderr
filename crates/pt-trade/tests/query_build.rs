@@ -1094,6 +1094,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
             max_age: pt_trade::ListingAge::Any,
             price_currency: None,
             exact_base: false,
+            corrupted: pt_trade::CorruptedFilter::Auto,
         },
     );
     assert!(
@@ -1113,6 +1114,7 @@ fn listing_age_option_sets_or_omits_indexed_filter() {
             max_age: pt_trade::ListingAge::Days3,
             price_currency: None,
             exact_base: false,
+            corrupted: pt_trade::CorruptedFilter::Auto,
         },
     );
     assert_eq!(three_days.query.status.option, "securable");
@@ -1159,6 +1161,7 @@ fn price_currency_option_applies_per_game_filter() {
                 max_age: pt_trade::ListingAge::Any,
                 price_currency: Some(currency),
                 exact_base: false,
+                corrupted: pt_trade::CorruptedFilter::Auto,
             },
         );
         assert_eq!(price_opt(&req).as_deref(), expected, "poe1 {currency:?}");
@@ -1192,6 +1195,7 @@ fn price_currency_option_applies_per_game_filter() {
                 max_age: pt_trade::ListingAge::Any,
                 price_currency: Some(currency),
                 exact_base: false,
+                corrupted: pt_trade::CorruptedFilter::Auto,
             },
         );
         assert_eq!(price_opt(&req).as_deref(), expected, "poe2 {currency:?}");
@@ -1333,6 +1337,7 @@ Item Level: 82
             max_age: pt_trade::ListingAge::Any,
             price_currency: Some(pt_trade::PriceCurrency::ExaltedDivine),
             exact_base: false,
+            corrupted: pt_trade::CorruptedFilter::Auto,
         },
     );
     assert!(relaxed.query.base_type.is_none());
@@ -1357,6 +1362,7 @@ Item Level: 82
             max_age: pt_trade::ListingAge::Any,
             price_currency: Some(pt_trade::PriceCurrency::ExaltedDivine),
             exact_base: true,
+            corrupted: pt_trade::CorruptedFilter::Auto,
         },
     );
     assert_eq!(exact.query.base_type.as_deref(), Some("Gold Ring"));
@@ -1409,4 +1415,196 @@ Item Level: 82
             && c.include
     });
     assert!(!local_es_enabled, "local ES mod must not double-count");
+}
+
+#[test]
+fn corrupted_filter_overrides_default_for_poe1_and_poe2() {
+    let corrupted_opt = |req: &pt_trade::SearchRequest| {
+        req.query
+            .filters
+            .groups
+            .get("misc_filters")
+            .and_then(|g| g.filters.get("corrupted"))
+            .and_then(|v| v.option.as_ref())
+            .and_then(pt_trade::FilterOption::as_str)
+            .map(str::to_owned)
+    };
+
+    if let Some((data_poe2, armour)) = item_poe2("en", "rare_armour.txt") {
+        assert!(pt_trade::supports_corrupted_filter(&armour));
+        assert_eq!(
+            pt_trade::CorruptedFilter::initial_for(&armour),
+            pt_trade::CorruptedFilter::Uncorrupted
+        );
+        let (stats, pseudo) = pt_trade::default_choices(&armour, &data_poe2);
+        let props = pt_trade::property_choices(&armour);
+
+        for (filter, expected) in [
+            (pt_trade::CorruptedFilter::Auto, Some("false")),
+            (pt_trade::CorruptedFilter::Any, None),
+            (pt_trade::CorruptedFilter::Uncorrupted, Some("false")),
+            (pt_trade::CorruptedFilter::Corrupted, Some("true")),
+        ] {
+            let req = pt_trade::build_query_with_options(
+                &armour,
+                "Standard",
+                &stats,
+                &props,
+                &pseudo,
+                pt_trade::QueryOptions {
+                    corrupted: filter,
+                    ..pt_trade::QueryOptions::default()
+                },
+            );
+            assert_eq!(
+                corrupted_opt(&req).as_deref(),
+                expected,
+                "poe2 rare_armour {filter:?}"
+            );
+            if filter == pt_trade::CorruptedFilter::Corrupted {
+                let misc = &req.query.filters.groups["misc_filters"].filters;
+                assert!(!misc.contains_key("mirrored"));
+            }
+        }
+    }
+
+    if let Some((data_poe1, ring)) = item("en", "rare_ring.txt") {
+        assert!(pt_trade::supports_corrupted_filter(&ring));
+        assert_eq!(
+            pt_trade::CorruptedFilter::initial_for(&ring),
+            pt_trade::CorruptedFilter::Any
+        );
+        let (stats, pseudo) = pt_trade::default_choices(&ring, &data_poe1);
+        let props = pt_trade::property_choices(&ring);
+
+        for (filter, expected) in [
+            (pt_trade::CorruptedFilter::Auto, None),
+            (pt_trade::CorruptedFilter::Any, None),
+            (pt_trade::CorruptedFilter::Uncorrupted, Some("false")),
+            (pt_trade::CorruptedFilter::Corrupted, Some("true")),
+        ] {
+            let req = pt_trade::build_query_with_options(
+                &ring,
+                "Covens",
+                &stats,
+                &props,
+                &pseudo,
+                pt_trade::QueryOptions {
+                    corrupted: filter,
+                    ..pt_trade::QueryOptions::default()
+                },
+            );
+            assert_eq!(
+                corrupted_opt(&req).as_deref(),
+                expected,
+                "poe1 corrupted rare_ring {filter:?}"
+            );
+        }
+    }
+
+    if let Some((_, unique)) = item("en", "unique_belt.txt") {
+        assert!(pt_trade::supports_corrupted_filter(&unique));
+        assert_eq!(
+            pt_trade::CorruptedFilter::initial_for(&unique),
+            pt_trade::CorruptedFilter::Uncorrupted
+        );
+    }
+    if let Some((_, gem)) = item("en", "gem.txt") {
+        assert!(pt_trade::supports_corrupted_filter(&gem));
+        assert_eq!(
+            pt_trade::CorruptedFilter::initial_for(&gem),
+            pt_trade::CorruptedFilter::Any
+        );
+    }
+    if let Some((_, currency)) = item("en", "currency.txt") {
+        assert!(!pt_trade::supports_corrupted_filter(&currency));
+        assert_eq!(
+            pt_trade::CorruptedFilter::initial_for(&currency),
+            pt_trade::CorruptedFilter::Any
+        );
+    }
+}
+
+#[test]
+fn property_display_value_reports_q20_scaling() {
+    let root = data_root();
+    if !snapshot_dir(&root, Game::Poe2, "en")
+        .join("items.ndjson")
+        .exists()
+    {
+        return;
+    }
+    let data = Data::load_for(root, Game::Poe2, "en").expect("poe2 en loads");
+
+    let unqual_armour_text = "\
+Item Class: Boots
+Rarity: Rare
+Wind Striders
+Bangled Sandals
+--------
+Energy Shield: 200 (augmented)
+--------
+Item Level: 82";
+    let unqual_armour = pt_item::parse(unqual_armour_text, &data).expect("armour parses");
+    let (es, q20) =
+        pt_trade::property_display_value(&unqual_armour, pt_trade::PropertyKind::EnergyShield)
+            .expect("es value");
+    assert!((es - 240.0).abs() < 1e-6);
+    assert!(q20);
+
+    let corrupted_armour_text = "\
+Item Class: Boots
+Rarity: Rare
+Wind Striders
+Bangled Sandals
+--------
+Energy Shield: 200 (augmented)
+--------
+Item Level: 82
+--------
+Corrupted";
+    let corrupted_armour =
+        pt_item::parse(corrupted_armour_text, &data).expect("corrupted armour parses");
+    let (es_c, q20_c) =
+        pt_trade::property_display_value(&corrupted_armour, pt_trade::PropertyKind::EnergyShield)
+            .expect("es value");
+    assert!((es_c - 200.0).abs() < 1e-6);
+    assert!(!q20_c);
+
+    if let Some((_, crossbow)) = item_poe2("en", "rare_crossbow.txt") {
+        let (total, q20_w) =
+            pt_trade::property_display_value(&crossbow, pt_trade::PropertyKind::TotalDps)
+                .expect("dps value");
+        // 20% quality already: (60 + 20 + 15) * 1.6 = 152
+        assert!((total - 152.0).abs() < 1e-6);
+        assert!(!q20_w);
+    }
+
+    let unqual_weapon_text = "\
+Item Class: Crossbows
+Rarity: Rare
+Test Volley
+Makeshift Crossbow
+--------
+Physical Damage: 50-50
+Fire Damage: 10-10
+Attacks per Second: 2.00
+--------
+Item Level: 75";
+    let unqual_weapon = pt_item::parse(unqual_weapon_text, &data).expect("weapon parses");
+    let (pdps, pdps_q20) =
+        pt_trade::property_display_value(&unqual_weapon, pt_trade::PropertyKind::PhysicalDps)
+            .expect("pdps value");
+    assert!((pdps - 120.0).abs() < 1e-6);
+    assert!(pdps_q20);
+    let (edps, edps_q20) =
+        pt_trade::property_display_value(&unqual_weapon, pt_trade::PropertyKind::ElementalDps)
+            .expect("edps value");
+    assert!((edps - 20.0).abs() < 1e-6);
+    assert!(!edps_q20);
+    let (tdps, tdps_q20) =
+        pt_trade::property_display_value(&unqual_weapon, pt_trade::PropertyKind::TotalDps)
+            .expect("tdps value");
+    assert!((tdps - 140.0).abs() < 1e-6);
+    assert!(tdps_q20);
 }

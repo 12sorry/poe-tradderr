@@ -292,6 +292,62 @@ impl PriceCurrency {
     }
 }
 
+/// Explicit filter state for `misc_filters.filters.corrupted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CorruptedFilter {
+    /// Preserve the legacy item-derived default (`corrupted: false` for uncorrupted items).
+    #[default]
+    Auto,
+    /// Do not filter by corrupted state.
+    Any,
+    /// Require uncorrupted items (`corrupted: "false"`).
+    Uncorrupted,
+    /// Require corrupted items (`corrupted: "true"`).
+    Corrupted,
+}
+
+impl CorruptedFilter {
+    /// Initial toolbar state matching the trade site's default for `item`.
+    pub fn initial_for(item: &Item) -> Self {
+        let unique = item.rarity == Some(Rarity::Unique);
+        let craftable = item.info.craftable.is_some();
+        let is_poe2_waystone = item.game == Game::Poe2 && item.category.as_deref() == Some("Map");
+        if !item.is_unmodifiable
+            && !is_poe2_waystone
+            && (craftable || unique)
+            && item.corruption.is_none()
+            && (item.game == Game::Poe1 || !item.is_sanctified)
+        {
+            Self::Uncorrupted
+        } else {
+            Self::Any
+        }
+    }
+
+    pub fn next_preset(self) -> Self {
+        match self {
+            Self::Uncorrupted => Self::Any,
+            Self::Any | Self::Auto => Self::Corrupted,
+            Self::Corrupted => Self::Uncorrupted,
+        }
+    }
+}
+
+/// Whether the panel should offer the `Uncorrupted` / `Any` / `Corrupted` toggle for `item`.
+pub fn supports_corrupted_filter(item: &Item) -> bool {
+    if item.is_unmodifiable {
+        return false;
+    }
+    let unique = item.rarity == Some(Rarity::Unique);
+    let craftable = item.info.craftable.is_some();
+    let is_gem = matches!(
+        item.category.as_deref(),
+        Some("Gem" | "Active Skill Gem" | "Support Skill Gem" | "MetaSkillGem" | "UncutSkillGem")
+    );
+    let is_poe2_waystone = item.game == Game::Poe2 && item.category.as_deref() == Some("Map");
+    craftable || unique || is_gem || is_poe2_waystone
+}
+
 /// Trade-level search modifiers applied outside item stats and properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueryOptions {
@@ -302,6 +358,8 @@ pub struct QueryOptions {
     pub price_currency: Option<PriceCurrency>,
     /// When `true`, search the exact item base type (`type`) instead of relaxing to its category.
     pub exact_base: bool,
+    /// Optional override for `misc_filters.filters.corrupted`.
+    pub corrupted: CorruptedFilter,
 }
 
 /// Option value in a filter payload: string flags/categories or numeric option ids (anointments).
@@ -715,11 +773,15 @@ impl PropertyKind {
     }
 
     /// Attack speed, crit chance, and reload time are printed with two decimals.
-    fn dp(self) -> bool {
+    pub fn is_decimal(self) -> bool {
         matches!(
             self,
             PropertyKind::AttackSpeed | PropertyKind::CriticalChance | PropertyKind::ReloadTime
         )
+    }
+
+    fn dp(self) -> bool {
+        self.is_decimal()
     }
 }
 
@@ -746,6 +808,64 @@ fn scale_to_q20(value: f64, item: &Item) -> f64 {
         }
     }
     value
+}
+
+fn is_q20_scaled(item: &Item) -> bool {
+    is_modifiable_for_q20(item) && item.quality.unwrap_or(0) < 20
+}
+
+/// Returns the effective value shown alongside a property filter row and whether it was scaled
+/// to 20% quality to match [`property_choices`].
+pub fn property_display_value(item: &Item, kind: PropertyKind) -> Option<(f64, bool)> {
+    let props = item.properties;
+    let q20 = is_q20_scaled(item);
+    let positive = |v: Option<f64>| v.filter(|v| *v > 0.0);
+
+    match kind {
+        PropertyKind::Armour => positive(props.armour).map(|v| (scale_to_q20(v, item), q20)),
+        PropertyKind::Evasion => positive(props.evasion).map(|v| (scale_to_q20(v, item), q20)),
+        PropertyKind::EnergyShield => {
+            positive(props.energy_shield).map(|v| (scale_to_q20(v, item), q20))
+        }
+        PropertyKind::Ward => positive(props.ward).map(|v| (v, false)),
+        PropertyKind::Spirit => positive(props.spirit).map(|v| (v, false)),
+        PropertyKind::Block => positive(props.block).map(|v| (v, false)),
+        PropertyKind::TotalDps => {
+            let speed = positive(props.attack_speed)?;
+            let phys = positive(props.physical_damage);
+            let elem = positive(props.elemental_damage);
+            if phys.is_none() && elem.is_none() {
+                return None;
+            }
+            let total = (phys.map_or(0.0, |v| scale_to_q20(v, item)) + elem.unwrap_or(0.0)) * speed;
+            (total > 0.0).then_some((total, q20 && phys.is_some()))
+        }
+        PropertyKind::PhysicalDps => {
+            let speed = positive(props.attack_speed)?;
+            let phys = positive(props.physical_damage)?;
+            let pdps = scale_to_q20(phys, item) * speed;
+            (pdps > 0.0).then_some((pdps, q20))
+        }
+        PropertyKind::ElementalDps => {
+            let speed = positive(props.attack_speed)?;
+            let elem = positive(props.elemental_damage)?;
+            let edps = elem * speed;
+            (edps > 0.0).then_some((edps, false))
+        }
+        PropertyKind::AttackSpeed => positive(props.attack_speed).map(|v| (v, false)),
+        PropertyKind::CriticalChance => positive(props.crit_chance).map(|v| (v, false)),
+        PropertyKind::ReloadTime => positive(props.reload_time).map(|v| (v, false)),
+        PropertyKind::RuneSockets => item
+            .rune_sockets
+            .filter(|v| *v > 0)
+            .map(|v| (f64::from(v), false)),
+        PropertyKind::WaystoneTier => item.waystone_tier.map(|v| (f64::from(v), false)),
+        PropertyKind::ItemLevel => item.item_level.map(|v| (f64::from(v), false)),
+        PropertyKind::Quality => item
+            .quality
+            .filter(|v| *v > 0)
+            .map(|v| (f64::from(v), false)),
+    }
 }
 
 fn is_pdps_important(category: Option<&str>) -> bool {
@@ -970,6 +1090,7 @@ pub fn build_query_with_status(
             max_age: ListingAge::Any,
             price_currency: None,
             exact_base: false,
+            corrupted: CorruptedFilter::Auto,
         },
     )
 }
@@ -1052,13 +1173,27 @@ pub fn build_query_with_options(
     }
 
     let is_poe2_waystone = item.game == Game::Poe2 && item.category.as_deref() == Some("Map");
-    if !item.is_unmodifiable && !is_poe2_waystone && (craftable || unique) {
-        if let Some(corruption) = item.corruption {
-            if item.game == Game::Poe1 && !corruption.twice {
+    match options.corrupted {
+        CorruptedFilter::Auto => {
+            if !item.is_unmodifiable && !is_poe2_waystone && (craftable || unique) {
+                if let Some(corruption) = item.corruption {
+                    if item.game == Game::Poe1 && !corruption.twice {
+                        filters.set_bool("misc_filters", "twice_corrupted", false);
+                    }
+                } else if item.game == Game::Poe1 || !item.is_sanctified {
+                    filters.set_bool("misc_filters", "corrupted", false);
+                }
+            }
+        }
+        CorruptedFilter::Any => {}
+        CorruptedFilter::Uncorrupted => {
+            filters.set_bool("misc_filters", "corrupted", false);
+        }
+        CorruptedFilter::Corrupted => {
+            filters.set_bool("misc_filters", "corrupted", true);
+            if item.game == Game::Poe1 && item.corruption.is_some_and(|c| !c.twice) {
                 filters.set_bool("misc_filters", "twice_corrupted", false);
             }
-        } else if item.game == Game::Poe1 || !item.is_sanctified {
-            filters.set_bool("misc_filters", "corrupted", false);
         }
     }
     if item.game == Game::Poe2 && item.is_sanctified {
@@ -1069,7 +1204,7 @@ pub fn build_query_with_options(
 
     // Items that are neither corrupted nor mirrored are not mirrored/fractured/split. In normal
     // price checks (`!exact_base`), fractured rares stay valid comparables (matching EE2).
-    if craftable && !corrupted {
+    if craftable && !corrupted && options.corrupted != CorruptedFilter::Corrupted {
         if !item.is_mirrored {
             filters.set_bool("misc_filters", "mirrored", false);
         }

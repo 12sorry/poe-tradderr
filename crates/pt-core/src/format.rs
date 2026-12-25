@@ -316,6 +316,179 @@ pub fn amount_text(amount: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// Compact badge shown in the header summary strip under the item title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemSummaryBadge {
+    pub text: String,
+    pub accent: bool,
+}
+
+/// Builds concise EE2-style stat and state chips for the item summary strip.
+///
+/// Weapon DPS uses the actual tooltip values (never Q20-scaled).
+pub fn item_summary_badges(item: &pt_item::Item, lang: &Lang) -> Vec<ItemSummaryBadge> {
+    let mut badges = Vec::new();
+    let props = item.properties;
+
+    if let Some(aps) = props.attack_speed.filter(|v| *v > 0.0)
+        && (props.physical_damage.is_some() || props.elemental_damage.is_some())
+    {
+        let pdps = props.physical_damage.filter(|v| *v > 0.0).unwrap_or(0.0) * aps;
+        let edps = props.elemental_damage.filter(|v| *v > 0.0).unwrap_or(0.0) * aps;
+        let total = pdps + edps;
+        if pdps > 0.0 && edps > 0.0 {
+            badges.push(ItemSummaryBadge {
+                text: lang.f1("pt.badge.dps", format!("{total:.0}")),
+                accent: false,
+            });
+            badges.push(ItemSummaryBadge {
+                text: lang.f1("pt.badge.pdps", format!("{pdps:.0}")),
+                accent: false,
+            });
+            badges.push(ItemSummaryBadge {
+                text: lang.f1("pt.badge.edps", format!("{edps:.0}")),
+                accent: false,
+            });
+        } else if pdps > 0.0 {
+            badges.push(ItemSummaryBadge {
+                text: lang.f1("pt.badge.pdps", format!("{pdps:.0}")),
+                accent: false,
+            });
+        } else if edps > 0.0 {
+            badges.push(ItemSummaryBadge {
+                text: lang.f1("pt.badge.edps", format!("{edps:.0}")),
+                accent: false,
+            });
+        }
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.aps", amount_text(aps)),
+            accent: false,
+        });
+        if let Some(crit) = props.crit_chance.filter(|v| *v > 0.0) {
+            badges.push(ItemSummaryBadge {
+                text: lang.f1("pt.badge.crit", amount_text(crit)),
+                accent: false,
+            });
+        }
+    }
+
+    for (val, key) in [
+        (props.armour, "pt.badge.armour"),
+        (props.evasion, "pt.badge.evasion"),
+        (props.energy_shield, "pt.badge.es"),
+        (props.ward, "pt.badge.ward"),
+        (props.block, "pt.badge.block"),
+        (props.spirit, "pt.badge.spirit"),
+    ] {
+        if let Some(v) = val.filter(|v| *v > 0.0) {
+            badges.push(ItemSummaryBadge {
+                text: lang.f1(key, format!("{v:.0}")),
+                accent: false,
+            });
+        }
+    }
+
+    if let Some(level) = item.gem_level {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.level", level),
+            accent: false,
+        });
+    }
+    if let Some(tier) = item.waystone_tier {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.tier", tier),
+            accent: false,
+        });
+    }
+    if let Some(gem_sockets) = item.gem_sockets.filter(|v| *v > 0) {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.sockets", gem_sockets),
+            accent: false,
+        });
+    }
+    if let Some(charms) = item.charm_slots.filter(|v| *v > 0) {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.charms", charms),
+            accent: false,
+        });
+    }
+    if let Some(rune_sockets) = item.rune_sockets.filter(|v| *v > 0) {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.sockets", rune_sockets),
+            accent: false,
+        });
+    }
+    if let Some(links) = item.sockets.and_then(|s| s.linked) {
+        badges.push(ItemSummaryBadge {
+            text: format!("{links}L"),
+            accent: true,
+        });
+    }
+
+    if let Some(quality) = item.quality.filter(|v| *v > 0) {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.quality", quality),
+            accent: false,
+        });
+    }
+    if let Some(ilvl) = item.item_level {
+        badges.push(ItemSummaryBadge {
+            text: lang.f1("pt.badge.ilvl", ilvl),
+            accent: false,
+        });
+    }
+
+    if let Some(corruption) = item.corruption {
+        let key = if corruption.twice {
+            "pt.badge.twice_corrupted"
+        } else {
+            "pt.badge.corrupted"
+        };
+        badges.push(ItemSummaryBadge {
+            text: lang.text(key),
+            accent: true,
+        });
+    }
+    if item.is_sanctified {
+        badges.push(ItemSummaryBadge {
+            text: lang.text("pt.badge.sanctified"),
+            accent: true,
+        });
+    }
+    if item.is_mirrored {
+        badges.push(ItemSummaryBadge {
+            text: lang.text("pt.badge.mirrored"),
+            accent: true,
+        });
+    }
+    if item.is_fractured {
+        badges.push(ItemSummaryBadge {
+            text: lang.text("pt.badge.fractured"),
+            accent: true,
+        });
+    }
+    if item.is_split {
+        badges.push(ItemSummaryBadge {
+            text: lang.text("pt.badge.split"),
+            accent: false,
+        });
+    }
+    if item.is_synthesised {
+        badges.push(ItemSummaryBadge {
+            text: lang.text("pt.badge.synthesised"),
+            accent: false,
+        });
+    }
+    if item.is_unidentified {
+        badges.push(ItemSummaryBadge {
+            text: lang.text("pt.badge.unidentified"),
+            accent: true,
+        });
+    }
+
+    badges
+}
+
 /// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
 /// answer whose wait time matters, so it is spelled out instead of being retried silently.
 pub fn error_text(error: &pt_trade::Error, lang: &Lang) -> String {
@@ -588,6 +761,140 @@ mod tests {
             b.warning.as_deref().unwrap_or("").contains("price-fix"),
             "expected price-fix warning: {:?}",
             b.warning
+        );
+    }
+
+    fn base_item(game: Game) -> pt_item::Item {
+        pt_item::Item {
+            game,
+            rarity: Some(pt_item::Rarity::Rare),
+            category: Some(String::from("Crossbow")),
+            name: String::from("Test"),
+            base_type: None,
+            info: pt_data::BaseType {
+                name: String::from("Test"),
+                ref_name: String::from("Test"),
+                namespace: String::from("ITEM"),
+                icon: String::new(),
+                w: None,
+                h: None,
+                trade_tag: None,
+                exchangeable: false,
+                craftable: None,
+                unique: None,
+                gem: None,
+                disc: None,
+            },
+            item_level: None,
+            quality: None,
+            gem_level: None,
+            stack_size: None,
+            sockets: None,
+            rune_sockets: None,
+            gem_sockets: None,
+            waystone_tier: None,
+            charm_slots: None,
+            properties: pt_item::Properties::default(),
+            influences: Vec::new(),
+            is_unidentified: false,
+            corruption: None,
+            is_unmodifiable: false,
+            is_mirrored: false,
+            is_split: false,
+            is_synthesised: false,
+            is_fractured: false,
+            is_sanctified: false,
+            is_veiled: false,
+            is_foil: false,
+            talisman_tier: None,
+            mods: Vec::new(),
+            leftover_sections: Vec::new(),
+            raw: String::new(),
+        }
+    }
+
+    #[test]
+    fn item_summary_badges_cover_weapon_armour_and_states() {
+        let en = Lang::english();
+        let ru = Lang::load(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data")),
+            "ru",
+        );
+
+        let mut weapon = base_item(Game::Poe2);
+        weapon.properties.physical_damage = Some(60.0);
+        weapon.properties.elemental_damage = Some(35.0);
+        weapon.properties.attack_speed = Some(1.6);
+        weapon.properties.crit_chance = Some(6.5);
+        weapon.rune_sockets = Some(2);
+        weapon.quality = Some(20);
+        weapon.item_level = Some(79);
+        let wb: Vec<String> = item_summary_badges(&weapon, &en)
+            .into_iter()
+            .map(|b| b.text)
+            .collect();
+        assert_eq!(
+            wb,
+            vec![
+                "DPS 152",
+                "pDPS 96",
+                "eDPS 56",
+                "APS 1.6",
+                "Crit 6.5%",
+                "2S",
+                "Q20%",
+                "ilvl 79"
+            ]
+        );
+
+        let mut armour = base_item(Game::Poe2);
+        armour.properties.armour = Some(420.0);
+        armour.properties.energy_shield = Some(120.0);
+        armour.properties.spirit = Some(45.0);
+        armour.rune_sockets = Some(2);
+        armour.quality = Some(20);
+        armour.item_level = Some(82);
+        armour.is_fractured = true;
+        let ab = item_summary_badges(&armour, &ru);
+        let at: Vec<&str> = ab.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(
+            at,
+            vec![
+                "Броня 420",
+                "ЭЩ 120",
+                "Дух 45",
+                "2 гн.",
+                "К-во 20%",
+                "ур. 82",
+                "Расколот"
+            ]
+        );
+        assert!(ab.last().unwrap().accent);
+
+        let mut six_link = base_item(Game::Poe1);
+        six_link.sockets = Some(pt_item::Sockets {
+            linked: Some(6),
+            white: 0,
+        });
+        six_link.corruption = Some(pt_item::Corruption { twice: true });
+        six_link.is_mirrored = true;
+        let sb = item_summary_badges(&six_link, &en);
+        assert_eq!(
+            sb,
+            vec![
+                ItemSummaryBadge {
+                    text: String::from("6L"),
+                    accent: true,
+                },
+                ItemSummaryBadge {
+                    text: String::from("2× Corrupted"),
+                    accent: true,
+                },
+                ItemSummaryBadge {
+                    text: String::from("Mirrored"),
+                    accent: true,
+                },
+            ]
         );
     }
 }

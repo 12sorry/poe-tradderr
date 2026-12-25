@@ -17,7 +17,7 @@ use pt_core::config::{
     ClipboardConfig, Config, CopyMode, MAX_SCALE_PCT, MIN_SCALE_PCT, PanelAnchor, PanelConfig,
     PanelOutput,
 };
-use pt_core::format::{bound, bound_text, error_text, loosened, sentence_case};
+use pt_core::format::{amount_text, bound, bound_text, error_text, loosened, sentence_case};
 use pt_core::instance::{self, ControlCommand, ControlReply};
 use pt_core::lang::{self, Lang};
 use pt_core::tray::{self, TrayAction, TrayStatus};
@@ -26,8 +26,9 @@ use pt_host::hotkey::{Combo, HotkeyEvent, HotkeyPress, Hotkeys, HotkeysGuard};
 use pt_host::{CaptureOptions, CapturedItem, GameKind, Host, ScreenSide, WindowGeometry};
 use pt_item::Item;
 use pt_trade::{
-    BulkOutcome, CancelToken, ListingAge, ListingStatus, NinjaQuote, Poe2Rates, PriceCurrency,
-    PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SearchOutcome, StatChoice,
+    BulkOutcome, CancelToken, CorruptedFilter, ListingAge, ListingStatus, NinjaQuote, Poe2Rates,
+    PriceCurrency, PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SearchOutcome,
+    StatChoice, property_display_value,
 };
 
 use crate::layout::{compute_surface_config, output_for_game};
@@ -304,6 +305,7 @@ pub(crate) struct AppState {
     pub(crate) active_cancel: Option<CancelToken>,
     pub(crate) instant_buyout: bool,
     pub(crate) exact_base: bool,
+    pub(crate) corrupted_filter: CorruptedFilter,
     pub(crate) listing_age: ListingAge,
     pub(crate) price_currency: PriceCurrency,
     pub(crate) busy: bool,
@@ -387,6 +389,7 @@ impl AppState {
             active_cancel: None,
             instant_buyout: config.poe2_instant_buyout,
             exact_base: false,
+            corrupted_filter: CorruptedFilter::Auto,
             listing_age: config.listing_age,
             price_currency: config.currency_for(initial_game),
             busy: false,
@@ -410,6 +413,7 @@ impl AppState {
             let (stats, pseudo) = pt_trade::default_choices(&preview.item, &preview.data);
             state.filters = filter_rows(&preview.item, stats, &pseudo, &state.lang);
             state.pseudo = pseudo;
+            state.corrupted_filter = CorruptedFilter::initial_for(&preview.item);
             state.parsed = Some(Ok(preview.item));
             state.filters_open = std::env::var("PT_FILTERS_OPEN")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -978,6 +982,7 @@ impl AppState {
                             self.pseudo = pseudo;
                             self.filters_open = true;
                             self.exact_base = false;
+                            self.corrupted_filter = CorruptedFilter::initial_for(item);
                             self.trade = TradeState::Idle;
                         } else {
                             self.cancel_search();
@@ -1134,6 +1139,7 @@ impl AppState {
                         self.pseudo = pseudo;
                         self.filters_open = true;
                         self.exact_base = false;
+                        self.corrupted_filter = CorruptedFilter::initial_for(&item);
                         self.compositor_window = compositor::query_game_window();
                         self.settings_open = false;
                         self.hide_after_settings = false;
@@ -1420,6 +1426,8 @@ impl AppState {
         let (stats, pseudo) = pt_trade::default_choices(item, &data);
         self.filters = filter_rows(item, stats, &pseudo, &self.lang);
         self.pseudo = pseudo;
+        self.exact_base = false;
+        self.corrupted_filter = CorruptedFilter::initial_for(item);
         self.quick_mode = None;
         self.start_search(false);
     }
@@ -1493,6 +1501,7 @@ impl AppState {
             max_age: self.listing_age,
             price_currency: Some(self.price_currency),
             exact_base: self.exact_base,
+            corrupted: self.corrupted_filter,
         };
         let league_override = self.config.league_override(game).map(str::to_owned);
         let (search, cancel) = self.next_search();
@@ -1597,17 +1606,33 @@ pub(crate) fn filter_rows(
     pseudo: &[PseudoChoice],
     lang: &Lang,
 ) -> Vec<FilterRow> {
-    let properties = pt_trade::property_choices(item)
-        .into_iter()
-        .map(|choice| FilterRow {
+    let properties = pt_trade::property_choices(item).into_iter().map(|choice| {
+        let base = sentence_case(&lang.property(choice.kind));
+        let label = match property_display_value(item, choice.kind) {
+            Some((val, q20)) => {
+                let num = if choice.kind.is_decimal() {
+                    amount_text(val)
+                } else {
+                    format!("{val:.0}")
+                };
+                if q20 {
+                    format!("{base}: {num} (Q20)")
+                } else {
+                    format!("{base}: {num}")
+                }
+            }
+            None => base,
+        };
+        FilterRow {
             kind: RowKind::Property(choice.kind),
-            label: sentence_case(&lang.property(choice.kind)),
+            label,
             searchable: true,
             include: choice.include,
             ranged: true,
             min: bound_text(choice.min),
             max: bound_text(choice.max),
-        });
+        }
+    });
     let totals = pseudo.iter().enumerate().map(|(index, choice)| FilterRow {
         kind: RowKind::Pseudo { index },
         label: choice.label.clone(),

@@ -1141,6 +1141,7 @@ impl App {
             max_age: self.listing_age,
             price_currency: Some(self.price_currency),
             exact_base: self.exact_base,
+            corrupted: pt_trade::CorruptedFilter::Auto,
         };
         let league_override = self.config.league_override(item.game).map(str::to_owned);
         let (search, cancel) = self.next_search();
