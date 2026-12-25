@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 iced_exwlshell.workspace = true
 ksni.workspace = true
+pt-core.workspace = true
 pt-data.workspace = true
 pt-host.workspace = true
 pt-item.workspace = true

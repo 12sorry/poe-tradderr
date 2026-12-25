@@ -1,0 +1,1215 @@
+//! Application state, background workers, hotkeys, capture queue, and settings draft for
+//! `poetradderr-cpui`.
+
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use cpui_layer_shell::{KeyReleaseEvent, LayerShellHandle};
+use pt_core::cache::{
+    data_root, divine_rate, game_data, ninja_quote_for, parse_item, poe2_overview_cached,
+    search_cache, search_league, unsupported_language_error,
+};
+use pt_core::compositor::{self, CompositorWindow};
+use pt_core::config::{ClipboardConfig, Config, CopyMode, PanelAnchor, PanelConfig, PanelOutput};
+use pt_core::format::{bound, bound_text, error_text, loosened, sentence_case};
+use pt_core::lang::{self, Lang};
+use pt_data::Game;
+use pt_host::hotkey::{Combo, HotkeyEvent, HotkeyPress, Hotkeys, HotkeysGuard};
+use pt_host::{CaptureOptions, CapturedItem, GameKind, Host, ScreenSide, WindowGeometry};
+use pt_item::Item;
+use pt_trade::{
+    BulkOutcome, CancelToken, ListingAge, ListingStatus, NinjaQuote, Poe2Rates, PriceCurrency,
+    PropertyChoice, PropertyKind, PseudoChoice, QueryOptions, SearchOutcome, StatChoice,
+};
+
+use crate::layout::{compute_surface_config, output_for_game};
+
+pub(crate) const GAME_TITLE: &str = "Path of Exile";
+pub(crate) const DEBOUNCE_MS: u64 = 350;
+pub(crate) const WATCHDOG_SECS: u64 = 3;
+pub(crate) const LISTINGS_SHOWN: usize = 8;
+pub(crate) const BULK_LISTINGS_SHOWN: usize = 4;
+
+pub(crate) fn host_game_to_data(game: GameKind) -> Game {
+    match game {
+        GameKind::Poe1 => Game::Poe1,
+        GameKind::Poe2 => Game::Poe2,
+    }
+}
+
+pub(crate) fn open_url(url: &str) {
+    if let Ok(mut child) = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = std::thread::Builder::new()
+            .name("pt-open-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    Stat { modifier: usize, stat: usize },
+    Pseudo { index: usize },
+    Property(PropertyKind),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FilterRow {
+    pub(crate) kind: RowKind,
+    pub(crate) label: String,
+    pub(crate) searchable: bool,
+    pub(crate) include: bool,
+    pub(crate) ranged: bool,
+    pub(crate) min: String,
+    pub(crate) max: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TradeState {
+    Idle,
+    Matched { total: u32, url: String },
+    Ready(Box<SearchOutcome>),
+    Bulk(Box<BulkOutcome>),
+    Ninja(Box<NinjaQuote>),
+    Failed(String),
+}
+
+pub(crate) struct CaptureResult {
+    pub(crate) item: CapturedItem,
+    pub(crate) parsed: Result<Item, String>,
+    pub(crate) hold_still_down: bool,
+    pub(crate) compositor_window: Option<CompositorWindow>,
+}
+
+pub(crate) enum Event {
+    Connected(Result<(Arc<Mutex<Host>>, Option<CompositorWindow>), String>),
+    HostChecked(Option<WindowGeometry>, Option<CompositorWindow>),
+    HotkeyReady,
+    HotkeyPressed(HotkeyPress),
+    HotkeyReleased(Combo),
+    SurfaceKeyReleased(KeyReleaseEvent),
+    Captured(u64, Box<Result<CaptureResult, String>>),
+    SearchMatched(u64, pt_trade::SearchProgress),
+    Searched(u64, Result<SearchOutcome, String>),
+    Exchanged(u64, Result<BulkOutcome, String>),
+    NinjaQuoted(u64, Result<NinjaQuote, String>),
+    TradeNotice(u64, pt_trade::Notice),
+    RateUpdated,
+    Copied,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SettingsDraft {
+    pub(crate) hotkey: String,
+    pub(crate) lock_hotkey: String,
+    pub(crate) settings_hotkey: String,
+    pub(crate) language: Option<String>,
+    pub(crate) poe1_league: String,
+    pub(crate) poe2_league: String,
+    pub(crate) poe1_currency: PriceCurrency,
+    pub(crate) poe2_currency: PriceCurrency,
+    pub(crate) copy_mode: CopyMode,
+    pub(crate) poe2_instant_buyout: bool,
+    pub(crate) listing_age: ListingAge,
+    pub(crate) poesessid: String,
+    pub(crate) anchor: PanelAnchor,
+    pub(crate) output: String,
+    pub(crate) restore_clipboard: bool,
+    pub(crate) error: Option<String>,
+}
+
+impl SettingsDraft {
+    pub(crate) fn from_config(cfg: &Config) -> Self {
+        let poe1_league = cfg
+            .poe1_league
+            .as_deref()
+            .or(cfg.league.as_deref())
+            .unwrap_or("")
+            .to_owned();
+        let poe2_league = cfg
+            .poe2_league
+            .as_deref()
+            .or(cfg.league.as_deref())
+            .unwrap_or("")
+            .to_owned();
+        let output = match &cfg.panel.output {
+            PanelOutput::Active => String::new(),
+            PanelOutput::Named(name) => name.clone(),
+        };
+        Self {
+            hotkey: cfg.hotkey.to_string(),
+            lock_hotkey: cfg.lock_hotkey.to_string(),
+            settings_hotkey: cfg.settings_hotkey.to_string(),
+            language: cfg.language.clone(),
+            poe1_league,
+            poe2_league,
+            poe1_currency: cfg.poe1_currency,
+            poe2_currency: cfg.poe2_currency,
+            copy_mode: cfg.copy_mode,
+            poe2_instant_buyout: cfg.poe2_instant_buyout,
+            listing_age: cfg.listing_age,
+            poesessid: cfg.poesessid.clone().unwrap_or_default(),
+            anchor: cfg.panel.anchor,
+            output,
+            restore_clipboard: cfg.clipboard.restore,
+            error: None,
+        }
+    }
+
+    pub(crate) fn defaults() -> Self {
+        Self::from_config(&Config::default())
+    }
+
+    pub(crate) fn build_config(&self, lang: &Lang) -> Result<Config, String> {
+        let hotkey = Combo::parse(&self.hotkey)?;
+        let lock_hotkey = Combo::parse(&self.lock_hotkey)?;
+        let settings_hotkey = Combo::parse(&self.settings_hotkey)?;
+        if hotkey == lock_hotkey || hotkey == settings_hotkey || lock_hotkey == settings_hotkey {
+            return Err(lang.text("pt.settings.duplicate_hotkeys"));
+        }
+        let clean_opt = |value: &str| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        let output = {
+            let trimmed = self.output.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("active")
+                || trimmed.eq_ignore_ascii_case("auto")
+                || trimmed.eq_ignore_ascii_case("focused")
+            {
+                PanelOutput::Active
+            } else {
+                PanelOutput::Named(trimmed.to_owned())
+            }
+        };
+        Ok(Config {
+            hotkey,
+            lock_hotkey,
+            settings_hotkey,
+            copy_mode: self.copy_mode,
+            listing_age: self.listing_age,
+            league: None,
+            poe1_league: clean_opt(&self.poe1_league),
+            poe2_league: clean_opt(&self.poe2_league),
+            poe1_currency: self.poe1_currency,
+            poe2_currency: self.poe2_currency,
+            language: self.language.clone(),
+            poe2_instant_buyout: self.poe2_instant_buyout,
+            poesessid: clean_opt(&self.poesessid).filter(|s| !s.eq_ignore_ascii_case("none")),
+            panel: PanelConfig {
+                anchor: self.anchor,
+                output,
+            },
+            clipboard: ClipboardConfig {
+                restore: self.restore_clipboard,
+            },
+        })
+    }
+}
+
+pub(crate) struct PreviewItem {
+    pub(crate) game: Game,
+    pub(crate) item: Item,
+    pub(crate) data: Arc<pt_data::Data>,
+    pub(crate) lang: String,
+}
+
+pub(crate) struct AppState {
+    pub(crate) handle: LayerShellHandle,
+    pub(crate) tx: Sender<Event>,
+    pub(crate) rx: Receiver<Event>,
+    pub(crate) live: bool,
+    pub(crate) config: Config,
+    pub(crate) lang: Lang,
+    pub(crate) lang_forced: bool,
+    pub(crate) game: Game,
+    pub(crate) host: Option<Arc<Mutex<Host>>>,
+    pub(crate) host_slot: Arc<Mutex<Option<Arc<Mutex<Host>>>>>,
+    pub(crate) display: Option<String>,
+    pub(crate) hotkey_guard: Option<HotkeysGuard>,
+    pub(crate) hotkey_key: Option<(String, Combo, Combo, Combo)>,
+    pub(crate) connection_error: Option<String>,
+    pub(crate) hotkey_error: Option<String>,
+    pub(crate) capture_error: Option<String>,
+    pub(crate) notice: Option<String>,
+    pub(crate) notice_is_error: bool,
+    pub(crate) notice_is_wait: bool,
+    pub(crate) captured: Option<CapturedItem>,
+    pub(crate) parsed: Option<Result<Item, String>>,
+    pub(crate) client: pt_trade::Client,
+    pub(crate) filters: Vec<FilterRow>,
+    pub(crate) pseudo: Vec<PseudoChoice>,
+    pub(crate) filters_open: bool,
+    pub(crate) debounce_deadline: Option<Instant>,
+    pub(crate) trade: TradeState,
+    pub(crate) searching: bool,
+    pub(crate) search: u64,
+    pub(crate) active_cancel: Option<CancelToken>,
+    pub(crate) instant_buyout: bool,
+    pub(crate) exact_base: bool,
+    pub(crate) listing_age: ListingAge,
+    pub(crate) price_currency: PriceCurrency,
+    pub(crate) busy: bool,
+    pub(crate) capture_gen: u64,
+    pub(crate) pending_capture: Option<(Option<u32>, Option<Combo>)>,
+    pub(crate) reveal_after_capture: bool,
+    pub(crate) quick_mode: Option<Combo>,
+    pub(crate) last_pointer_side: Option<ScreenSide>,
+    pub(crate) game_geometry: Option<WindowGeometry>,
+    pub(crate) compositor_window: Option<CompositorWindow>,
+    pub(crate) settings_open: bool,
+    pub(crate) hide_after_settings: bool,
+    pub(crate) settings_draft: SettingsDraft,
+}
+
+impl AppState {
+    pub(crate) fn new(
+        handle: LayerShellHandle,
+        tx: Sender<Event>,
+        rx: Receiver<Event>,
+        config: Config,
+        warnings: Vec<String>,
+        preview: Option<PreviewItem>,
+    ) -> Self {
+        let forced = lang::forced();
+        let initial_game = preview.as_ref().map_or(Game::Poe1, |p| p.game);
+        let ui_tag = forced
+            .clone()
+            .or_else(|| config.language.clone())
+            .or_else(|| preview.as_ref().map(|p| p.lang.clone()))
+            .unwrap_or_else(|| String::from("en"));
+        let ui_lang = lang::cached_for(initial_game, &ui_tag);
+        lang::set_current(ui_lang.clone());
+
+        let client = pt_trade::Client::new();
+        client.set_poesessid(config.effective_poesessid());
+        let (notice, notice_is_error) = if warnings.is_empty() {
+            (None, false)
+        } else {
+            (Some(warnings.join("; ")), true)
+        };
+        let live = preview.is_none();
+        let display = if live {
+            pt_host::display::candidates().into_iter().next()
+        } else {
+            None
+        };
+        let host_slot = Arc::new(Mutex::new(None));
+        let mut state = Self {
+            handle,
+            tx,
+            rx,
+            live,
+            lang: ui_lang,
+            lang_forced: forced.is_some() || config.language.is_some(),
+            game: initial_game,
+            host: None,
+            host_slot,
+            display,
+            hotkey_guard: None,
+            hotkey_key: None,
+            connection_error: None,
+            hotkey_error: None,
+            capture_error: None,
+            notice,
+            notice_is_error,
+            notice_is_wait: false,
+            captured: None,
+            parsed: None,
+            client,
+            filters: Vec::new(),
+            pseudo: Vec::new(),
+            filters_open: true,
+            debounce_deadline: None,
+            trade: TradeState::Idle,
+            searching: false,
+            search: 0,
+            active_cancel: None,
+            instant_buyout: config.poe2_instant_buyout,
+            exact_base: false,
+            listing_age: config.listing_age,
+            price_currency: config.currency_for(initial_game),
+            busy: false,
+            capture_gen: 0,
+            pending_capture: None,
+            reveal_after_capture: false,
+            quick_mode: None,
+            last_pointer_side: None,
+            game_geometry: None,
+            compositor_window: compositor::query_game_window(),
+            settings_open: false,
+            hide_after_settings: false,
+            settings_draft: SettingsDraft::from_config(&config),
+            config,
+        };
+
+        if let Some(preview) = preview {
+            let (stats, pseudo) = pt_trade::default_choices(&preview.item, &preview.data);
+            state.filters = filter_rows(&preview.item, stats, &pseudo, &state.lang);
+            state.pseudo = pseudo;
+            state.parsed = Some(Ok(preview.item));
+            state.filters_open = std::env::var("PT_FILTERS_OPEN")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            state.relayout(true);
+            state.start_search(false);
+        } else {
+            state.spawn_watchdog();
+            state.ensure_hotkeys();
+        }
+        state
+    }
+
+    fn emit_sender(&self) -> (Sender<Event>, LayerShellHandle) {
+        (self.tx.clone(), self.handle.clone())
+    }
+
+    fn spawn_watchdog(&self) {
+        let (tx, handle) = self.emit_sender();
+        let host_slot = Arc::clone(&self.host_slot);
+        std::thread::spawn(move || {
+            loop {
+                let current_host = host_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                match current_host {
+                    None => {
+                        let result = Host::connect(GAME_TITLE)
+                            .map(|h| (Arc::new(Mutex::new(h)), compositor::query_game_window()))
+                            .map_err(|e| e.to_string());
+                        if tx.send(Event::Connected(result)).is_err() {
+                            return;
+                        }
+                        handle.request_redraw();
+                    }
+                    Some(host) => {
+                        let geom = host
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .game()
+                            .ok()
+                            .map(|g| g.geometry);
+                        let cw = geom.and_then(|_| compositor::query_game_window());
+                        if tx.send(Event::HostChecked(geom, cw)).is_err() {
+                            return;
+                        }
+                        handle.request_redraw();
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(WATCHDOG_SECS));
+            }
+        });
+    }
+
+    pub(crate) fn ensure_hotkeys(&mut self) {
+        if !self.live {
+            return;
+        }
+        let Some(display) = self.display.clone() else {
+            return;
+        };
+        let key = (
+            display.clone(),
+            self.config.hotkey,
+            self.config.lock_hotkey,
+            self.config.settings_hotkey,
+        );
+        if self.hotkey_key.as_ref() == Some(&key) {
+            return;
+        }
+        // Drop old guard first so XGrabKey releases cleanly before re-grabbing.
+        self.hotkey_guard = None;
+        self.hotkey_key = Some(key);
+
+        let mut combos = vec![self.config.hotkey];
+        if !combos.contains(&self.config.lock_hotkey) {
+            combos.push(self.config.lock_hotkey);
+        }
+        if !combos.contains(&self.config.settings_hotkey) {
+            combos.push(self.config.settings_hotkey);
+        }
+        let (tx, handle) = self.emit_sender();
+        match Hotkeys::spawn_for_game(&display, &combos) {
+            Ok(hotkeys) => {
+                let (guard, receiver) = hotkeys.into_parts();
+                self.hotkey_guard = Some(guard);
+                let _ = tx.send(Event::HotkeyReady);
+                std::thread::spawn(move || {
+                    for event in receiver {
+                        let msg = match event {
+                            HotkeyEvent::Pressed(press) => Event::HotkeyPressed(press),
+                            HotkeyEvent::Released(combo) => Event::HotkeyReleased(combo),
+                        };
+                        if tx.send(msg).is_err() {
+                            return;
+                        }
+                        handle.request_redraw();
+                    }
+                });
+            }
+            Err(error) => {
+                self.hotkey_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn spawn_warm_caches(&self) {
+        let client = self.client.clone();
+        let game = self.game;
+        let league_override = self.config.league_override(game).map(str::to_owned);
+        let preferred_lang = lang::forced().or_else(|| self.config.language.clone());
+        std::thread::spawn(move || {
+            let _ = game_data(game, "en");
+            if let Some(tag) = preferred_lang.as_deref()
+                && tag != "en"
+                && pt_data::is_supported_language(tag)
+            {
+                let _ = game_data(game, tag);
+            }
+            if preferred_lang.as_deref() != Some("ru")
+                && pt_data::snapshot_dir(&data_root(), game, "ru")
+                    .join("items.ndjson")
+                    .exists()
+            {
+                let _ = game_data(game, "ru");
+            }
+            let Ok(league) = search_league(&client, game, league_override.as_deref()) else {
+                return;
+            };
+            if game == Game::Poe2 {
+                let _ = poe2_overview_cached(&client, &league, "Currency");
+            }
+        });
+    }
+
+    pub(crate) fn relayout(&self, force_show: bool) {
+        let outputs = self.handle.outputs();
+        let chosen = if let PanelOutput::Named(name) = &self.config.panel.output {
+            outputs
+                .iter()
+                .find(|o| o.name.as_deref() == Some(name.as_str()))
+                .or_else(|| outputs.first())
+        } else {
+            output_for_game(
+                &outputs,
+                self.compositor_window.as_ref(),
+                self.game_geometry,
+            )
+        };
+        let output_metrics = chosen.map(|o| (o.logical_width, o.logical_height, o.scale_factor));
+        let output_name = match &self.config.panel.output {
+            PanelOutput::Named(name) => Some(name.clone()),
+            PanelOutput::Active if !self.settings_open => {
+                chosen.and_then(|o| o.name.clone()).or_else(|| {
+                    self.compositor_window
+                        .as_ref()
+                        .and_then(|cw| cw.output_name.clone())
+                })
+            }
+            PanelOutput::Active => None,
+        };
+        let cfg = compute_surface_config(
+            self.config.panel.anchor,
+            self.last_pointer_side,
+            output_metrics,
+            output_name,
+            self.game_geometry,
+            self.compositor_window.as_ref(),
+        );
+        if force_show || self.handle.is_visible() {
+            self.handle.show_with(cfg);
+        }
+    }
+
+    pub(crate) fn hide_panel(&mut self) {
+        self.quick_mode = None;
+        self.reveal_after_capture = false;
+        self.settings_open = false;
+        self.hide_after_settings = false;
+        self.capture_gen += 1;
+        self.pending_capture = None;
+        self.cancel_search();
+        self.handle.hide();
+    }
+
+    pub(crate) fn open_settings(&mut self) {
+        self.quick_mode = None;
+        self.hide_after_settings = !self.handle.is_visible();
+        self.settings_draft = SettingsDraft::from_config(&self.config);
+        self.settings_open = true;
+        self.relayout(true);
+    }
+
+    pub(crate) fn close_settings(&mut self) {
+        self.settings_open = false;
+        if self.hide_after_settings {
+            self.hide_after_settings = false;
+            self.handle.hide();
+        } else {
+            self.relayout(false);
+        }
+    }
+
+    pub(crate) fn save_settings(&mut self) {
+        let new_config = match self.settings_draft.build_config(&self.lang) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.settings_draft.error = Some(error);
+                return;
+            }
+        };
+        if let Err(error) = new_config.save() {
+            self.settings_draft.error = Some(error);
+            return;
+        }
+        self.instant_buyout = new_config.poe2_instant_buyout;
+        self.listing_age = new_config.listing_age;
+        self.price_currency = new_config.currency_for(self.game);
+        let env_lang = lang::forced();
+        self.lang_forced = env_lang.is_some() || new_config.language.is_some();
+        if let Some(tag) = env_lang.or_else(|| new_config.language.clone()) {
+            let ui_lang = lang::cached_for(self.game, &tag);
+            lang::set_current(ui_lang.clone());
+            self.lang = ui_lang;
+        }
+        self.client.set_poesessid(new_config.effective_poesessid());
+        self.config = new_config;
+        self.ensure_hotkeys();
+        self.notice = Some(self.lang.text("pt.settings.saved"));
+        self.notice_is_error = false;
+        self.notice_is_wait = false;
+        self.close_settings();
+    }
+
+    pub(crate) fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.handle_event(event);
+        }
+        if let Some(deadline) = self.debounce_deadline
+            && Instant::now() >= deadline
+        {
+            self.debounce_deadline = None;
+            self.start_search(false);
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) {
+        match event {
+            Event::Connected(result) => match result {
+                Ok((host, cw)) => {
+                    {
+                        let guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.display = Some(guard.display().to_owned());
+                        if let Some(kind) = guard.game_kind() {
+                            let new_game = host_game_to_data(kind);
+                            if self.game != new_game {
+                                self.game = new_game;
+                                self.price_currency = self.config.currency_for(new_game);
+                            }
+                        }
+                        self.game_geometry = guard.game_geometry();
+                    }
+                    self.compositor_window = cw;
+                    self.connection_error = None;
+                    *self
+                        .host_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&host));
+                    self.host = Some(host);
+                    self.ensure_hotkeys();
+                    self.spawn_warm_caches();
+                    self.relayout(false);
+                }
+                Err(error) => {
+                    self.connection_error = Some(error);
+                    *self
+                        .host_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
+                    self.host = None;
+                    self.compositor_window = None;
+                }
+            },
+            Event::HostChecked(geom, cw) => {
+                if let Some(geom) = geom {
+                    let changed = self.game_geometry != Some(geom) || self.compositor_window != cw;
+                    self.game_geometry = Some(geom);
+                    self.compositor_window = cw;
+                    if changed {
+                        self.relayout(false);
+                    }
+                } else {
+                    *self
+                        .host_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = None;
+                    self.host = None;
+                    self.game_geometry = None;
+                    self.compositor_window = None;
+                    self.connection_error = Some(String::from("the game window is gone"));
+                }
+            }
+            Event::HotkeyReady => {
+                self.hotkey_error = None;
+            }
+            Event::HotkeyPressed(press) => {
+                let combo = press.combo;
+                if combo == self.config.settings_hotkey {
+                    if self.handle.is_visible() && self.settings_open {
+                        self.close_settings();
+                    } else {
+                        self.open_settings();
+                    }
+                    return;
+                }
+                let is_pin = combo == self.config.lock_hotkey;
+                if !is_pin
+                    && self.quick_mode == Some(combo)
+                    && (self.busy || self.handle.is_visible() || self.reveal_after_capture)
+                {
+                    return;
+                }
+                let hold_combo = (!is_pin).then_some(combo);
+                self.quick_mode = hold_combo;
+                self.settings_open = false;
+                self.hide_after_settings = false;
+                if !self.handle.is_visible() {
+                    self.reveal_after_capture = true;
+                }
+                let trigger_keysym =
+                    (!(press.consumed && combo.modifiers == 0)).then_some(combo.keysym);
+                self.start_capture(trigger_keysym, hold_combo);
+            }
+            Event::HotkeyReleased(combo) => {
+                if self.quick_mode == Some(combo) {
+                    self.hide_panel();
+                }
+            }
+            Event::SurfaceKeyReleased(ev) => {
+                if let Some(combo) = self.quick_mode {
+                    let matched = if combo.modifiers != 0 {
+                        (combo.modifiers & Combo::CONTROL != 0 && !ev.ctrl)
+                            || (combo.modifiers & Combo::SHIFT != 0 && !ev.shift)
+                            || (combo.modifiers & Combo::ALT != 0 && !ev.alt)
+                    } else {
+                        ev.keysym == combo.keysym
+                    };
+                    if matched {
+                        self.hide_panel();
+                    }
+                }
+            }
+            Event::Captured(capture_gen, result) => {
+                self.busy = false;
+                if let Some((trig, hold)) = self.pending_capture.take() {
+                    if hold.is_none() || self.quick_mode == hold {
+                        self.start_capture(trig, hold);
+                    }
+                    return;
+                }
+                if capture_gen != self.capture_gen {
+                    return;
+                }
+                let reveal = std::mem::take(&mut self.reveal_after_capture);
+                match *result {
+                    Ok(captured) => {
+                        if self.quick_mode.is_some() && !captured.hold_still_down {
+                            self.hide_panel();
+                            return;
+                        }
+                        let game = host_game_to_data(captured.item.game);
+                        let game_changed = self.game != game;
+                        self.game = game;
+                        if game_changed {
+                            self.price_currency = self.config.currency_for(game);
+                        }
+                        self.game_geometry = Some(captured.item.game_geometry);
+                        self.compositor_window = captured.compositor_window;
+                        self.last_pointer_side = captured.item.pointer_side;
+                        let language = captured.item.language;
+                        if !self.lang_forced {
+                            let ui_lang = lang::cached_for(game, language);
+                            if game_changed || ui_lang.code() != self.lang.code() {
+                                self.lang = ui_lang;
+                                lang::set_current(self.lang.clone());
+                            }
+                        }
+                        let parsed = captured.parsed;
+                        self.capture_error = parsed.as_ref().err().cloned();
+                        if let Ok(item) = &parsed
+                            && let Ok(data) = game_data(game, language)
+                        {
+                            let (stats, pseudo) = pt_trade::default_choices(item, &data);
+                            self.filters = filter_rows(item, stats, &pseudo, &self.lang);
+                            self.pseudo = pseudo;
+                            self.filters_open = true;
+                            self.exact_base = false;
+                            self.trade = TradeState::Idle;
+                        } else {
+                            self.cancel_search();
+                            self.trade = TradeState::Idle;
+                        }
+                        let ok = parsed.is_ok();
+                        self.parsed = Some(parsed);
+                        self.captured = Some(captured.item);
+                        self.relayout(reveal);
+                        if ok {
+                            self.start_search(false);
+                        }
+                    }
+                    Err(error) => {
+                        self.capture_error = Some(error);
+                        if reveal {
+                            self.relayout(true);
+                        }
+                    }
+                }
+            }
+            Event::SearchMatched(id, progress) if id == self.search => {
+                if !matches!(self.trade, TradeState::Ready(_)) {
+                    self.trade = TradeState::Matched {
+                        total: progress.total,
+                        url: progress.url,
+                    };
+                }
+            }
+            Event::Searched(id, result) if id == self.search => {
+                self.searching = false;
+                self.active_cancel = None;
+                if self.notice_is_wait {
+                    self.notice = None;
+                    self.notice_is_wait = false;
+                }
+                match result {
+                    Ok(outcome) => self.trade = TradeState::Ready(Box::new(outcome)),
+                    Err(error) => self.trade = TradeState::Failed(error),
+                }
+            }
+            Event::Exchanged(id, result) if id == self.search => {
+                self.searching = false;
+                self.active_cancel = None;
+                match result {
+                    Ok(outcome) => self.trade = TradeState::Bulk(Box::new(outcome)),
+                    Err(error) => self.trade = TradeState::Failed(error),
+                }
+            }
+            Event::NinjaQuoted(id, result) if id == self.search => {
+                self.searching = false;
+                self.active_cancel = None;
+                match result {
+                    Ok(quote) => self.trade = TradeState::Ninja(Box::new(quote)),
+                    Err(error) => self.trade = TradeState::Failed(error),
+                }
+            }
+            Event::TradeNotice(id, notice) if id == self.search => {
+                let text = match notice {
+                    pt_trade::Notice::RateLimited { wait_seconds } => {
+                        self.lang.f1("pt.rate_limited_wait", wait_seconds)
+                    }
+                    pt_trade::Notice::Pacing { wait_seconds } => {
+                        self.lang.f1("pt.pacing_wait", wait_seconds)
+                    }
+                };
+                self.notice = Some(text);
+                self.notice_is_error = false;
+                self.notice_is_wait = true;
+            }
+            Event::Copied => {
+                self.notice = Some(self.lang.text("pt.copied"));
+                self.notice_is_error = false;
+            }
+            Event::RateUpdated => {}
+            _ => {}
+        }
+    }
+
+    pub(crate) fn start_capture(&mut self, trigger_keysym: Option<u32>, hold_combo: Option<Combo>) {
+        let Some(host) = self.host.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if self.busy {
+            self.capture_gen += 1;
+            self.pending_capture = Some((trigger_keysym, hold_combo));
+            return;
+        }
+        self.capture_gen += 1;
+        let capture_gen = self.capture_gen;
+        self.busy = true;
+        self.capture_error = None;
+        self.notice = None;
+        self.notice_is_error = false;
+        self.notice_is_wait = false;
+
+        let options = CaptureOptions {
+            restore_clipboard: self.config.clipboard.restore,
+            advanced_copy: self.config.copy_mode == CopyMode::Advanced,
+            trigger_keysym,
+        };
+        let ui_lang = self.lang.clone();
+        let (tx, handle) = self.emit_sender();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = (|| {
+                let (item, hold_still_down) = {
+                    let mut guard = host.lock().unwrap_or_else(PoisonError::into_inner);
+                    let item = guard
+                        .capture_item_text(&options)
+                        .map_err(|e| e.to_string())?;
+                    let still = hold_combo.is_none_or(|c| guard.is_combo_held(c));
+                    (item, still)
+                };
+                let capture_ms = started.elapsed().as_millis() as u64;
+                let game = host_game_to_data(item.game);
+                let parse_started = Instant::now();
+                let parsed = if pt_data::is_supported_language(item.language) {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        parse_item(game, &item.text, item.language)
+                    }))
+                    .unwrap_or_else(|_| Err(String::from("the item text could not be parsed")))
+                } else {
+                    Err(unsupported_language_error(item.language, Some(&ui_lang)))
+                };
+                tracing::info!(
+                    capture_ms,
+                    parse_ms = parse_started.elapsed().as_millis() as u64,
+                    hold_still_down,
+                    game = %game.label(),
+                    "item captured (cpui)"
+                );
+                Ok(CaptureResult {
+                    item,
+                    parsed,
+                    hold_still_down,
+                    compositor_window: compositor::query_game_window(),
+                })
+            })();
+            let _ = tx.send(Event::Captured(capture_gen, Box::new(result)));
+            handle.request_redraw();
+        });
+    }
+
+    pub(crate) fn copy_captured(&mut self) {
+        let (Some(host), Some(captured)) = (self.host.clone(), self.captured.clone()) else {
+            return;
+        };
+        let (tx, handle) = self.emit_sender();
+        std::thread::spawn(move || {
+            host.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .write_clipboard(captured.text);
+            let _ = tx.send(Event::Copied);
+            handle.request_redraw();
+        });
+    }
+
+    pub(crate) fn schedule_debounce(&mut self) {
+        self.cancel_search();
+        self.debounce_deadline = Some(Instant::now() + Duration::from_millis(DEBOUNCE_MS));
+    }
+
+    pub(crate) fn cancel_search(&mut self) {
+        if let Some(prev) = self.active_cancel.take() {
+            prev.cancel();
+        }
+        self.search += 1;
+        self.searching = false;
+    }
+
+    fn next_search(&mut self) -> (u64, CancelToken) {
+        if let Some(prev) = self.active_cancel.take() {
+            prev.cancel();
+        }
+        self.debounce_deadline = None;
+        self.search += 1;
+        self.searching = true;
+        let token = CancelToken::new();
+        self.active_cancel = Some(token.clone());
+        (self.search, token)
+    }
+
+    pub(crate) fn loosen_filters(&mut self) {
+        self.quick_mode = None;
+        for row in &mut self.filters {
+            if !(row.searchable && row.include) {
+                continue;
+            }
+            if let Ok(Some(min)) = bound(&row.min, &row.label, &self.lang) {
+                row.min = bound_text(Some(loosened(min)));
+            }
+        }
+        self.start_search(false);
+    }
+
+    pub(crate) fn start_search(&mut self, bypass_cache: bool) {
+        let Some(Ok(item)) = self.parsed.as_ref() else {
+            self.cancel_search();
+            self.trade = TradeState::Idle;
+            return;
+        };
+        if let Some(overview_type) = pt_trade::ninja::overview_type_for(item)
+            && item.game == Game::Poe2
+        {
+            let item = item.clone();
+            let league_override = self.config.league_override(Game::Poe2).map(str::to_owned);
+            let (search, _) = self.next_search();
+            let client = self.client.clone();
+            let (tx, handle) = self.emit_sender();
+            std::thread::spawn(move || {
+                let res = search_league(&client, Game::Poe2, league_override.as_deref())
+                    .and_then(|league| ninja_quote_for(&client, &league, overview_type, &item));
+                let _ = tx.send(Event::NinjaQuoted(search, res));
+                handle.request_redraw();
+            });
+            return;
+        }
+        if let Some(exchange) = pt_trade::build_exchange_request(item) {
+            let league_override = self.config.league_override(Game::Poe1).map(str::to_owned);
+            let (search, cancel) = self.next_search();
+            let client = self.client.clone();
+            let lang = self.lang.clone();
+            let (tx, handle) = self.emit_sender();
+            std::thread::spawn(move || {
+                let tx_n = tx.clone();
+                let h_n = handle.clone();
+                let mut on_notice = move |n| {
+                    let _ = tx_n.send(Event::TradeNotice(search, n));
+                    h_n.request_redraw();
+                };
+                let res = search_league(&client, Game::Poe1, league_override.as_deref()).and_then(
+                    |league| {
+                        client
+                            .exchange_cancellable(&league, &exchange, &cancel, &mut on_notice)
+                            .map_err(|e| error_text(&e, &lang))
+                    },
+                );
+                let _ = tx.send(Event::Exchanged(search, res));
+                handle.request_redraw();
+            });
+            return;
+        }
+
+        let (choices, properties, pseudo) =
+            match choices_of(&self.filters, &self.pseudo, &self.lang) {
+                Ok(c) => c,
+                Err(error) => {
+                    self.notice = Some(error);
+                    self.notice_is_error = true;
+                    return;
+                }
+            };
+        let item = item.clone();
+        let game = item.game;
+        let status = if game == Game::Poe2 && self.instant_buyout {
+            ListingStatus::Securable
+        } else {
+            ListingStatus::Available
+        };
+        let options = QueryOptions {
+            status,
+            max_age: self.listing_age,
+            price_currency: Some(self.price_currency),
+            exact_base: self.exact_base,
+        };
+        let league_override = self.config.league_override(game).map(str::to_owned);
+        let (search, cancel) = self.next_search();
+        let client = self.client.clone();
+        let lang = self.lang.clone();
+        let (tx, handle) = self.emit_sender();
+
+        std::thread::spawn(move || {
+            let res = (|| {
+                let league = search_league(&client, game, league_override.as_deref())?;
+                let request = pt_trade::build_query_with_options(
+                    &item,
+                    &league,
+                    &choices,
+                    &properties,
+                    &pseudo,
+                    options,
+                );
+                let cache_key = serde_json::to_string(&request)
+                    .ok()
+                    .map(|body| (game, league.clone(), body));
+                if !bypass_cache
+                    && let Some(key) = &cache_key
+                    && let Some(cached) = search_cache()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get(key, Instant::now())
+                {
+                    return Ok(cached);
+                }
+                let tx_p = tx.clone();
+                let h_p = handle.clone();
+                let mut on_progress = move |p| {
+                    let _ = tx_p.send(Event::SearchMatched(search, p));
+                    h_p.request_redraw();
+                };
+                let tx_n = tx.clone();
+                let h_n = handle.clone();
+                let mut on_notice = move |n| {
+                    let _ = tx_n.send(Event::TradeNotice(search, n));
+                    h_n.request_redraw();
+                };
+                let outcome = client
+                    .price_check_progressive(
+                        game,
+                        &league,
+                        &request,
+                        &cancel,
+                        &mut on_progress,
+                        &mut on_notice,
+                    )
+                    .map_err(|e| error_text(&e, &lang))?;
+                if let Some(key) = cache_key {
+                    search_cache()
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, outcome.clone(), Instant::now());
+                }
+                Ok(outcome)
+            })();
+            let league = res.as_ref().ok().map(|o| o.league.clone());
+            let _ = tx.send(Event::Searched(search, res));
+            handle.request_redraw();
+            if let Some(league) = league {
+                let got_rate = match game {
+                    Game::Poe1 => divine_rate(&client, &league, &mut |_| {}).is_some(),
+                    Game::Poe2 => poe2_overview_cached(&client, &league, "Currency")
+                        .ok()
+                        .map(|o| o.rates)
+                        .filter(Poe2Rates::is_valid)
+                        .is_some(),
+                };
+                if got_rate {
+                    let _ = tx.send(Event::RateUpdated);
+                    handle.request_redraw();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn item_name(&self) -> Option<&str> {
+        match &self.parsed {
+            Some(Ok(item)) => Some(item.name.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn trade_url(&self) -> Option<&str> {
+        match &self.trade {
+            TradeState::Matched { url, .. } => Some(url.as_str()),
+            TradeState::Ready(o) => Some(o.url.as_str()),
+            TradeState::Bulk(o) => Some(o.url.as_str()),
+            TradeState::Ninja(q) => Some(q.url.as_str()),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn filter_rows(
+    item: &Item,
+    stats: Vec<StatChoice>,
+    pseudo: &[PseudoChoice],
+    lang: &Lang,
+) -> Vec<FilterRow> {
+    let properties = pt_trade::property_choices(item)
+        .into_iter()
+        .map(|choice| FilterRow {
+            kind: RowKind::Property(choice.kind),
+            label: sentence_case(&lang.property(choice.kind)),
+            searchable: true,
+            include: choice.include,
+            ranged: true,
+            min: bound_text(choice.min),
+            max: bound_text(choice.max),
+        });
+    let totals = pseudo.iter().enumerate().map(|(index, choice)| FilterRow {
+        kind: RowKind::Pseudo { index },
+        label: choice.label.clone(),
+        searchable: true,
+        include: choice.include,
+        ranged: choice.min.is_some() || choice.max.is_some(),
+        min: bound_text(choice.min),
+        max: bound_text(choice.max),
+    });
+    let stats = stats.into_iter().map(|choice| {
+        let modifier = &item.mods[choice.modifier];
+        let stat = &modifier.stats[choice.stat];
+        let label = match modifier.tier {
+            Some(tier) => format!("[T{tier}] {}", stat.display_localized()),
+            None => stat.display_localized(),
+        };
+        FilterRow {
+            kind: RowKind::Stat {
+                modifier: choice.modifier,
+                stat: choice.stat,
+            },
+            label,
+            searchable: choice.searchable,
+            include: choice.include,
+            ranged: stat.roll.is_some(),
+            min: bound_text(choice.min),
+            max: bound_text(choice.max),
+        }
+    });
+    properties.chain(totals).chain(stats).collect()
+}
+
+type Choices = (Vec<StatChoice>, Vec<PropertyChoice>, Vec<PseudoChoice>);
+
+pub(crate) fn choices_of(
+    rows: &[FilterRow],
+    pseudo: &[PseudoChoice],
+    lang: &Lang,
+) -> Result<Choices, String> {
+    let mut stats = Vec::new();
+    let mut properties = Vec::new();
+    let mut totals = Vec::new();
+    for row in rows {
+        let min = bound(&row.min, &row.label, lang)?;
+        let max = bound(&row.max, &row.label, lang)?;
+        match row.kind {
+            RowKind::Stat { modifier, stat } => stats.push(StatChoice {
+                modifier,
+                stat,
+                searchable: row.searchable,
+                include: row.include,
+                min,
+                max,
+            }),
+            RowKind::Pseudo { index } => {
+                if let Some(choice) = pseudo.get(index) {
+                    totals.push(PseudoChoice {
+                        include: row.include,
+                        min,
+                        max,
+                        ..choice.clone()
+                    });
+                }
+            }
+            RowKind::Property(kind) => properties.push(PropertyChoice {
+                kind,
+                include: row.include,
+                min,
+                max,
+            }),
+        }
+    }
+    Ok((stats, properties, totals))
+}

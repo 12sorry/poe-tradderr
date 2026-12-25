@@ -14,8 +14,8 @@ use crate::lang::Lang;
 
 /// Short in-memory cache for identical trade search bodies so toggling a filter back and forth
 /// does not spend another GGG search slot.
-pub(crate) const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
-pub(crate) const SEARCH_CACHE_MAX: usize = 64;
+pub const SEARCH_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const SEARCH_CACHE_MAX: usize = 64;
 
 type DataCache = HashMap<(Game, String), Arc<Data>>;
 
@@ -23,12 +23,12 @@ type DataCache = HashMap<(Game, String), Arc<Data>>;
 static GAME_DATA: OnceLock<Mutex<DataCache>> = OnceLock::new();
 
 /// Parses item text for `game` in the client language it was copied in.
-pub(crate) fn parse_item(game: Game, text: &str, lang: &str) -> Result<Item, String> {
+pub fn parse_item(game: Game, text: &str, lang: &str) -> Result<Item, String> {
     let data = game_data(game, lang)?;
     pt_item::parse(text, &data).map_err(|error| error.to_string())
 }
 
-pub(crate) fn unsupported_language_error(lang_tag: &str, ui_lang: Option<&Lang>) -> String {
+pub fn unsupported_language_error(lang_tag: &str, ui_lang: Option<&Lang>) -> String {
     let supported = pt_data::SUPPORTED_LANGUAGES.join(", ");
     match ui_lang {
         Some(lang) => lang.f2("pt.unsupported_language", lang_tag, supported),
@@ -38,7 +38,7 @@ pub(crate) fn unsupported_language_error(lang_tag: &str, ui_lang: Option<&Lang>)
     }
 }
 
-pub(crate) fn game_data(game: Game, lang: &str) -> Result<Arc<Data>, String> {
+pub fn game_data(game: Game, lang: &str) -> Result<Arc<Data>, String> {
     if !pt_data::is_supported_language(lang) {
         return Err(unsupported_language_error(lang, None));
     }
@@ -72,7 +72,7 @@ pub(crate) fn game_data(game: Game, lang: &str) -> Result<Arc<Data>, String> {
 ///
 /// A desktop entry has no working directory to speak of, so the last two are what make a launcher
 /// click work at all; the first two keep `cargo run` and the repository as they were.
-pub(crate) fn data_root() -> PathBuf {
+pub fn data_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("PT_DATA_DIR") {
         return PathBuf::from(dir);
     }
@@ -147,13 +147,13 @@ impl CachedLeague {
 /// for that game stays in use.
 static TRADE_LEAGUE: OnceLock<Mutex<HashMap<Game, CachedLeague>>> = OnceLock::new();
 
-pub(crate) fn clear_league_cache() {
+pub fn clear_league_cache() {
     if let Some(cache) = TRADE_LEAGUE.get() {
         cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
-pub(crate) fn search_league(
+pub fn search_league(
     client: &pt_trade::Client,
     game: Game,
     configured: Option<&str>,
@@ -235,7 +235,7 @@ fn rate_cache() -> &'static Mutex<Option<DivineRate>> {
 /// The rate is what lets the median pool chaos and divine listings. A failed fetch keeps the last
 /// rate for the same league: yesterday's number still beats refusing to show a median, and a rate
 /// from another league would be a wrong number rather than an old one.
-pub(crate) fn divine_rate(
+pub fn divine_rate(
     client: &pt_trade::Client,
     league: &str,
     notice: &mut dyn FnMut(pt_trade::Notice),
@@ -398,7 +398,7 @@ fn store_disk_poe2_rate(league: &str, value: Poe2Rates) {
 
 /// The last divine rate for `league`, read without touching the network: the panel asks for this
 /// while it draws, falling back to the persisted disk cache right after startup.
-pub(crate) fn cached_divine_rate(league: &str) -> Option<f64> {
+pub fn cached_divine_rate(league: &str) -> Option<f64> {
     let in_memory = {
         let cache = rate_cache().lock().unwrap_or_else(PoisonError::into_inner);
         cache
@@ -440,7 +440,7 @@ fn ninja_cache() -> &'static Mutex<NinjaCache> {
 
 /// Loads a `poe.ninja` PoE 2 exchange overview with a 15-minute cache, keeping the last snapshot
 /// if a refresh fails.
-pub(crate) fn poe2_overview_cached(
+pub fn poe2_overview_cached(
     client: &pt_trade::Client,
     league: &str,
     overview_type: &str,
@@ -482,7 +482,7 @@ pub(crate) fn poe2_overview_cached(
 }
 
 /// Cached PoE 2 exalted/chaos per divine rates for `league`, without touching the network.
-pub(crate) fn cached_poe2_rates(league: &str) -> Option<Poe2Rates> {
+pub fn cached_poe2_rates(league: &str) -> Option<Poe2Rates> {
     let in_memory = {
         let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
         let key = (league.to_owned(), String::from("Currency"));
@@ -508,7 +508,7 @@ pub(crate) fn cached_poe2_rates(league: &str) -> Option<Poe2Rates> {
 
 /// Looks up a PoE 2 stackable quote in `poe.ninja`, falling back to `Currency` if a more specific
 /// overview type did not list it.
-pub(crate) fn ninja_quote_for(
+pub fn ninja_quote_for(
     client: &pt_trade::Client,
     league: &str,
     overview_type: &str,
@@ -536,12 +536,12 @@ struct CachedSearch {
 type SearchCacheKey = (Game, String, String);
 
 #[derive(Debug, Default)]
-pub(crate) struct SearchCache {
+pub struct SearchCache {
     entries: HashMap<SearchCacheKey, CachedSearch>,
 }
 
 impl SearchCache {
-    pub(crate) fn get(&mut self, key: &SearchCacheKey, now: Instant) -> Option<SearchOutcome> {
+    pub fn get(&mut self, key: &SearchCacheKey, now: Instant) -> Option<SearchOutcome> {
         let entry = self.entries.get(key)?;
         if now.saturating_duration_since(entry.at) < SEARCH_CACHE_TTL {
             Some(entry.outcome.clone())
@@ -551,7 +551,7 @@ impl SearchCache {
         }
     }
 
-    pub(crate) fn insert(&mut self, key: SearchCacheKey, outcome: SearchOutcome, now: Instant) {
+    pub fn insert(&mut self, key: SearchCacheKey, outcome: SearchOutcome, now: Instant) {
         self.entries
             .retain(|_, entry| now.saturating_duration_since(entry.at) < SEARCH_CACHE_TTL);
         if self.entries.len() >= SEARCH_CACHE_MAX
@@ -568,14 +568,14 @@ impl SearchCache {
     }
 }
 
-pub(crate) fn search_cache() -> &'static Mutex<SearchCache> {
+pub fn search_cache() -> &'static Mutex<SearchCache> {
     static SEARCH_CACHE: OnceLock<Mutex<SearchCache>> = OnceLock::new();
     SEARCH_CACHE.get_or_init(|| Mutex::new(SearchCache::default()))
 }
 
 /// Cached PoE 2 market rate, preferring the full `poe.ninja` `Currency` overview so secondary
 /// currencies (`annul`, `regal`, `alch`, `greater-*`) convert automatically.
-pub(crate) fn cached_poe2_market_rate(league: &str) -> Option<MarketRate> {
+pub fn cached_poe2_market_rate(league: &str) -> Option<MarketRate> {
     let in_memory = {
         let cache = ninja_cache().lock().unwrap_or_else(PoisonError::into_inner);
         let key = (league.to_owned(), String::from("Currency"));
@@ -592,14 +592,14 @@ pub(crate) fn cached_poe2_market_rate(league: &str) -> Option<MarketRate> {
 
 /// Market conversion rate for pooling mixed listing currencies into one median.
 #[derive(Debug, Clone)]
-pub(crate) enum MarketRate {
+pub enum MarketRate {
     Poe1(f64),
     Poe2(Poe2Rates),
     Poe2Overview(Arc<Poe2Overview>),
 }
 
 impl MarketRate {
-    pub(crate) fn is_valid(&self) -> bool {
+    pub fn is_valid(&self) -> bool {
         match self {
             MarketRate::Poe1(rate) => rate.is_finite() && *rate > 0.0,
             MarketRate::Poe2(rates) => rates.is_valid(),
@@ -607,7 +607,7 @@ impl MarketRate {
         }
     }
 
-    pub(crate) fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
+    pub fn convert(&self, amount: f64, from: &str, to: &str) -> Option<f64> {
         if !amount.is_finite() {
             return None;
         }

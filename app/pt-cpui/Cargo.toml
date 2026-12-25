@@ -1,0 +1,27 @@
+[package]
+name = "poetradderr-cpui"
+description = "Native Linux CPU-rendered Wayland layer-shell overlay for Path of Exile (CPUI frontend)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "poetradderr-cpui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cpui = { git = "https://github.com/12sorry/cpui.git", branch = "dev" }
+cpui-layer-shell = { git = "https://github.com/12sorry/cpui.git", branch = "dev" }
+pt-core.workspace = true
+pt-data.workspace = true
+pt-host.workspace = true
+pt-item.workspace = true
+pt-trade.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

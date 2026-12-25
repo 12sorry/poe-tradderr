@@ -1,0 +1,21 @@
+[package]
+name = "pt-core"
+description = "Shared UI-agnostic overlay core for poe-tradderr (config, cache, formatting, i18n, compositor IPC, logging)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pt-data.workspace = true
+pt-host.workspace = true
+pt-item.workspace = true
+pt-trade.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

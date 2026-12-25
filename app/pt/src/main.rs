@@ -3,19 +3,15 @@
 //! A layer-shell panel on top of the game: `Ctrl+D` (or the button) sends `Ctrl+C` / `Ctrl+Alt+C`
 //! to the game, reads the item text it puts into the clipboard, and parses that text with `pt-item`.
 
-mod cache;
 mod cli;
-mod compositor;
-mod config;
-mod format;
 mod instance;
-mod lang;
-mod logging;
 mod settings;
 mod theme;
 mod tray;
 mod view;
 mod workers;
+
+pub(crate) use pt_core::{cache, compositor, config, format, lang, logging};
 
 use std::sync::{Arc, Mutex};
 
@@ -2066,8 +2062,8 @@ impl App {
     }
 
     fn effective_output_option(&self) -> OutputOption {
-        if let config::PanelOutput::Named(_) = &self.config.panel.output {
-            return self.config.panel.output_option();
+        if let config::PanelOutput::Named(name) = &self.config.panel.output {
+            return OutputOption::OutputName(name.clone());
         }
         if !self.settings_open {
             if let Some(cw) = &self.compositor_window

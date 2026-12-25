@@ -7,7 +7,7 @@ use crate::cache::MarketRate;
 use crate::lang::Lang;
 
 /// An empty field means "no bound"; anything else has to be a number.
-pub(crate) fn bound(text: &str, label: &str, lang: &Lang) -> Result<Option<f64>, String> {
+pub fn bound(text: &str, label: &str, lang: &Lang) -> Result<Option<f64>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -17,21 +17,21 @@ pub(crate) fn bound(text: &str, label: &str, lang: &Lang) -> Result<Option<f64>,
         .map_err(|_| lang.f2("pt.not_a_number", format!("{text:?}"), label))
 }
 
-pub(crate) fn bound_text(value: Option<f64>) -> String {
+pub fn bound_text(value: Option<f64>) -> String {
     value.map(|value| format!("{value}")).unwrap_or_default()
 }
 
 /// 20 % further from zero: a lower minimum admits weaker copies, and a negative one has to move
 /// towards minus infinity to do the same. Rounded to two decimals so 100 becomes 80, not
 /// 79.99999999999999.
-pub(crate) fn loosened(min: f64) -> f64 {
+pub fn loosened(min: f64) -> f64 {
     ((min - 0.2 * min.abs()) * 100.0).round() / 100.0
 }
 
 /// A printed modifier starts with its own roll ("+35% to Fire Resistance") and optionally a tier
 /// prefix ("[T1] "); the chip already shows the bound, so the roll and filler words are dropped
 /// while keeping the tier marker concise ("T1 Fire Resistance").
-pub(crate) fn stat_name(printed: &str) -> String {
+pub fn stat_name(printed: &str) -> String {
     let (tier, body) = if let Some(rest) = printed.strip_prefix("[T")
         && let Some((digits, after)) = rest.split_once("] ")
         && !digits.is_empty()
@@ -65,7 +65,7 @@ pub(crate) fn stat_name(printed: &str) -> String {
 
 /// `energy shield` -> `Energy shield`: the property labels are written lowercase so they read as a
 /// value ("armour 420"), but a row label starts a line.
-pub(crate) fn sentence_case(text: &str) -> String {
+pub fn sentence_case(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -74,7 +74,7 @@ pub(crate) fn sentence_case(text: &str) -> String {
 }
 
 /// Trims a label to `limit` characters, with an ellipsis when it had to cut.
-pub(crate) fn shorten(text: &str, limit: usize) -> String {
+pub fn shorten(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_owned();
     }
@@ -85,15 +85,15 @@ pub(crate) fn shorten(text: &str, limit: usize) -> String {
 
 /// Smart headline price matching EE2's `autoCurrency` plus price-fix outlier guard.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HeadlinePrice {
-    pub(crate) primary: String,
-    pub(crate) original: Option<String>,
-    pub(crate) warning: Option<String>,
+pub struct HeadlinePrice {
+    pub primary: String,
+    pub original: Option<String>,
+    pub warning: Option<String>,
 }
 
 /// Formats an amount already expressed in `target` currency, promoting values near or above
 /// 1 divine (≥ 0.94 div) to `divine` when `auto_divine` is enabled (matching EE2 `autoCurrency`).
-pub(crate) fn format_auto_price(
+pub fn format_auto_price(
     amount_in_target: f64,
     target: &str,
     auto_divine: bool,
@@ -128,7 +128,7 @@ pub(crate) fn format_auto_price(
 
 /// Builds the headline price block: uses EE2 `autoCurrency` on the cheapest active listing, or
 /// promotes the median when an extreme outlier / non-standard currency flood looks price-fixed.
-pub(crate) fn headline_price(
+pub fn headline_price(
     lang: &Lang,
     outcome: &SearchOutcome,
     rate: Option<&MarketRate>,
@@ -206,7 +206,7 @@ pub(crate) fn headline_price(
 }
 
 /// The median line under the cheapest price, with unique seller count appended when known.
-pub(crate) fn median_with_sellers_text(
+pub fn median_with_sellers_text(
     lang: &Lang,
     outcome: &SearchOutcome,
     rate: Option<&MarketRate>,
@@ -230,7 +230,7 @@ pub(crate) fn median_with_sellers_text(
 /// With today's rate, listings priced in supported currencies pool into one number in `target`,
 /// and a divine equivalent is added when `target` is not `divine` and the median reaches at least
 /// one divine.
-pub(crate) fn median_text(
+pub fn median_text(
     lang: &Lang,
     outcome: &SearchOutcome,
     rate: Option<&MarketRate>,
@@ -269,7 +269,7 @@ pub(crate) fn median_text(
 
 /// Formats a listing price in `target` currency when a conversion rate is available, returning
 /// `(primary, original_if_converted)`.
-pub(crate) fn format_listing_price(
+pub fn format_listing_price(
     listing: &pt_trade::Pricing,
     target: &str,
     rate: Option<&MarketRate>,
@@ -290,7 +290,7 @@ pub(crate) fn format_listing_price(
 }
 
 /// Formats a price amount, keeping extra precision for small converted fractions (e.g. `0.0055`).
-pub(crate) fn price_amount_text(amount: f64) -> String {
+pub fn price_amount_text(amount: f64) -> String {
     if amount.abs() > 0.0 && amount.abs() < 0.1 {
         rate_text(amount)
     } else {
@@ -300,7 +300,7 @@ pub(crate) fn price_amount_text(amount: f64) -> String {
 
 /// A unit rate needs more precision than a price: one chaos is 0.0055 divine, and rounding that to
 /// "0.01" would be a different trade.
-pub(crate) fn rate_text(rate: f64) -> String {
+pub fn rate_text(rate: f64) -> String {
     let decimals = if rate >= 1.0 { 2 } else { 4 };
     let text = format!("{rate:.decimals$}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -308,7 +308,7 @@ pub(crate) fn rate_text(rate: f64) -> String {
 
 /// `1` instead of `1.00`, and `42.5` instead of `42.50`: prices are read at a glance, so only
 /// meaningful decimals are shown.
-pub(crate) fn amount_text(amount: f64) -> String {
+pub fn amount_text(amount: f64) -> String {
     if (amount - amount.round()).abs() < 0.005 {
         return format!("{amount:.0}");
     }
@@ -318,7 +318,7 @@ pub(crate) fn amount_text(amount: f64) -> String {
 
 /// Turns a trade-site error into the sentence the price block shows. The rate limit is the one
 /// answer whose wait time matters, so it is spelled out instead of being retried silently.
-pub(crate) fn error_text(error: &pt_trade::Error, lang: &Lang) -> String {
+pub fn error_text(error: &pt_trade::Error, lang: &Lang) -> String {
     match error {
         pt_trade::Error::RateLimited {
             retry_after: Some(seconds),

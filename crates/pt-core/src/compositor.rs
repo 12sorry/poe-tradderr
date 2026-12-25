@@ -15,19 +15,19 @@ const NIRI_IO_TIMEOUT: Duration = Duration::from_millis(150);
 
 /// Logical placement and size of the game window reported by the Wayland compositor.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CompositorWindow {
-    pub(crate) output_name: Option<String>,
-    pub(crate) x: Option<i32>,
-    pub(crate) y: Option<i32>,
-    pub(crate) width: i32,
-    pub(crate) height: i32,
-    pub(crate) is_floating: bool,
+pub struct CompositorWindow {
+    pub output_name: Option<String>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: i32,
+    pub height: i32,
+    pub is_floating: bool,
 }
 
 /// Queries the active Wayland compositor for the Path of Exile window geometry.
 ///
 /// Currently supports `niri` via `$NIRI_SOCKET`; returns `None` elsewhere or on any IPC error.
-pub(crate) fn query_game_window() -> Option<CompositorWindow> {
+pub fn query_game_window() -> Option<CompositorWindow> {
     let socket_path = std::env::var_os("NIRI_SOCKET")?;
     if socket_path.is_empty() {
         return None;
@@ -75,7 +75,7 @@ fn parse_pair_f64(value: Option<&Value>) -> Option<(f64, f64)> {
 }
 
 /// Parses `niri` IPC `"Windows"` and `"Workspaces"` responses into a [`CompositorWindow`].
-pub(crate) fn parse_niri_game_window(
+pub fn parse_niri_game_window(
     windows_json: &str,
     workspaces_json: &str,
 ) -> Option<CompositorWindow> {

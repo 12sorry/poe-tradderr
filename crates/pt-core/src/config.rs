@@ -7,7 +7,6 @@
 
 use std::path::PathBuf;
 
-use iced_exwlshell::reexport::OutputOption;
 use pt_data::Game;
 use pt_host::hotkey::Combo;
 use pt_trade::{ListingAge, PriceCurrency};
@@ -410,15 +409,6 @@ fn toml_quote(value: &str) -> String {
 pub struct PanelConfig {
     pub anchor: PanelAnchor,
     pub output: PanelOutput,
-}
-
-impl PanelConfig {
-    pub fn output_option(&self) -> OutputOption {
-        match &self.output {
-            PanelOutput::Active => OutputOption::Active,
-            PanelOutput::Named(name) => OutputOption::OutputName(name.clone()),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

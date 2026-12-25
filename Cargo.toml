@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "app/pt",
+    "app/pt-cpui",
+    "crates/pt-core",
     "crates/pt-data",
     "crates/pt-host",
     "crates/pt-item",
@@ -18,6 +20,7 @@ repository = "https://github.com/12sorry/poe-tradderr"
 authors = ["12sorry"]
 
 [workspace.dependencies]
+pt-core = { path = "crates/pt-core" }
 pt-data = { path = "crates/pt-data" }
 pt-host = { path = "crates/pt-host" }
 pt-item = { path = "crates/pt-item" }
